@@ -21,3 +21,4 @@ nix = { workspace = true, features = ["signal"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
 serde_json = { workspace = true }
+tempfile = { workspace = true }

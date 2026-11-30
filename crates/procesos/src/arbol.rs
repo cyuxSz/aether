@@ -1,4 +1,9 @@
 //! Control del árbol de procesos: Job Object (Windows) o grupo de procesos (Unix).
+//!
+//! Fail-closed: si no se puede garantizar el kill del árbol, `asignar`
+//! devuelve error y el llamador debe matar al hijo recién creado.
+
+use std::io;
 
 use tokio::process::{Child, Command};
 
@@ -7,21 +12,32 @@ pub(crate) struct Arbol {
     job: Option<win32job::Job>,
 }
 
+/// Parte del árbol que usa la tarea de espera al cosechar al hijo.
+#[cfg(windows)]
+pub(crate) struct Vigia;
+
+#[cfg(windows)]
+impl Vigia {
+    /// En Windows el Job Object (kill-on-close) cubre a los residuales al
+    /// soltarse el `Proceso`; no hay nada que hacer al cosechar.
+    pub(crate) fn hijo_cosechado(&self) {}
+}
+
 #[cfg(windows)]
 impl Arbol {
     pub(crate) fn preparar(_cmd: &mut Command) {}
 
-    pub(crate) fn asignar(hijo: &Child) -> Self {
-        let job = (|| {
-            let job = win32job::Job::create_with_limit_info(
-                win32job::ExtendedLimitInfo::new().limit_kill_on_job_close(),
-            )
-            .ok()?;
-            let handle = hijo.raw_handle()?;
-            job.assign_process(handle as isize).ok()?;
-            Some(job)
-        })();
-        Self { job }
+    pub(crate) fn asignar(hijo: &Child) -> io::Result<(Self, Vigia)> {
+        let job = win32job::Job::create_with_limit_info(
+            win32job::ExtendedLimitInfo::new().limit_kill_on_job_close(),
+        )
+        .map_err(|e| io::Error::other(format!("no se pudo crear el Job Object: {e}")))?;
+        let handle = hijo
+            .raw_handle()
+            .ok_or_else(|| io::Error::other("el hijo no tiene handle"))?;
+        job.assign_process(handle as isize)
+            .map_err(|e| io::Error::other(format!("no se pudo asignar al Job Object: {e}")))?;
+        Ok((Self { job: Some(job) }, Vigia))
     }
 
     /// Soltar el Job cierra su handle y el SO mata todo el árbol.
@@ -30,9 +46,49 @@ impl Arbol {
     }
 }
 
+/// pgid compartido entre `Arbol` y `Vigia`; quien lo toma primero señala y
+/// ya nadie vuelve a señalar ese grupo.
+#[cfg(unix)]
+type Pgid = std::sync::Arc<std::sync::Mutex<Option<i32>>>;
+
 #[cfg(unix)]
 pub(crate) struct Arbol {
-    pgid: Option<i32>,
+    pgid: Pgid,
+}
+
+#[cfg(unix)]
+pub(crate) struct Vigia {
+    pgid: Pgid,
+}
+
+#[cfg(unix)]
+fn matar_grupo(pgid: &Pgid) {
+    let mut g = pgid.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pgid) = g.take() {
+        // El grupo ya puede no existir; el error no importa.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+#[cfg(unix)]
+impl Vigia {
+    /// Se llama desde la tarea de espera apenas se cosecha al hijo: mata a
+    /// los residuales del grupo con la ventana mínima y deja el pgid
+    /// consumido, de modo que `matar()`/`Drop` no lo vuelven a señalar.
+    ///
+    /// Ventana que queda: entre que el SO cosecha al hijo (`wait` retorna) y
+    /// este `killpg`, el grupo existe solo si tiene residuales vivos (el pgid
+    /// no se puede reutilizar mientras algún miembro viva). Si el grupo
+    /// quedara vacío y el SO reutilizara ese número como pgid de otro grupo
+    /// en ese intervalo de microsegundos, se señalaría un grupo ajeno; el
+    /// riesgo es teórico pero no nulo. Un `matar()` concurrente que tome el
+    /// pgid antes de esta llamada sufre la misma ventana.
+    pub(crate) fn hijo_cosechado(&self) {
+        matar_grupo(&self.pgid);
+    }
 }
 
 #[cfg(unix)]
@@ -41,19 +97,21 @@ impl Arbol {
         cmd.process_group(0);
     }
 
-    pub(crate) fn asignar(hijo: &Child) -> Self {
-        Self {
-            pgid: hijo.id().and_then(|p| i32::try_from(p).ok()),
-        }
+    pub(crate) fn asignar(hijo: &Child) -> io::Result<(Self, Vigia)> {
+        let pgid = hijo
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .ok_or_else(|| io::Error::other("no se pudo obtener el grupo de procesos del hijo"))?;
+        let pgid: Pgid = std::sync::Arc::new(std::sync::Mutex::new(Some(pgid)));
+        Ok((
+            Self {
+                pgid: std::sync::Arc::clone(&pgid),
+            },
+            Vigia { pgid },
+        ))
     }
 
     pub(crate) fn matar(&mut self) {
-        if let Some(pgid) = self.pgid.take() {
-            // El grupo ya puede no existir; el error no importa.
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pgid),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-        }
+        matar_grupo(&self.pgid);
     }
 }

@@ -12,6 +12,7 @@
 //! - `latido <ruta>`: agrega un byte a `ruta` cada 50 ms, para siempre.
 //! - `nieto <ruta> <terco|amable>`: lanza `latido <ruta>` como nieto, escribe
 //!   `{"nieto":<pid>}` y luego se comporta como `terco` o `amable`.
+//! - `huerfano <ruta>`: lanza `latido <ruta>` como nieto y sale con 0 de inmediato.
 
 use std::io::{self, BufRead, Read, Write};
 use std::process::{Command, Stdio};
@@ -103,6 +104,18 @@ fn main() {
             } else {
                 terco();
             }
+        }
+        "huerfano" => {
+            let ruta = args.get(1).expect("falta la ruta");
+            let yo = std::env::current_exe().expect("ruta del ejecutable");
+            #[allow(clippy::zombie_processes)]
+            let _nieto = Command::new(yo)
+                .args(["latido", ruta])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("lanzar nieto");
         }
         otro => {
             eprintln!("modo desconocido: {otro}");

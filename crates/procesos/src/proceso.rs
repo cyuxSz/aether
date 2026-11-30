@@ -52,13 +52,20 @@ pub struct Proceso {
 
 /// Lanza el proceso. Debe llamarse dentro de un runtime tokio.
 pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
-    let mut cmd = spec.comando();
+    let mut cmd = spec.comando()?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     Arbol::preparar(&mut cmd);
     let mut hijo = cmd.spawn()?;
-    let arbol = Arbol::asignar(&hijo);
+    let (arbol, vigia) = match Arbol::asignar(&hijo) {
+        Ok(v) => v,
+        Err(e) => {
+            // Fail-closed: sin garantía de kill del árbol no se sigue.
+            let _ = hijo.start_kill();
+            return Err(e);
+        }
+    };
     let pid = hijo.id();
     let stdin = hijo.stdin.take();
     let stdout = hijo.stdout.take();
@@ -79,6 +86,8 @@ pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
     let f = Arc::clone(&forzada);
     tokio::spawn(async move {
         let estado = hijo.wait().await;
+        // Hijo cosechado: mata ya a los residuales (Unix) con ventana mínima.
+        vigia.hijo_cosechado();
         let t = Terminacion {
             codigo: estado.as_ref().ok().and_then(|s| s.code()),
             senal: estado.as_ref().ok().and_then(senal),

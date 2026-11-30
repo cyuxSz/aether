@@ -27,11 +27,13 @@ async fn siguiente_json(p: &mut Proceso) -> Value {
     }
 }
 
-fn ruta_latido(nombre: &str) -> PathBuf {
-    let ruta =
-        std::env::temp_dir().join(format!("aether_latido_{}_{}", std::process::id(), nombre));
-    let _ = std::fs::remove_file(&ruta);
-    ruta
+/// Directorio temporal no adivinable; se borra al soltar el `TempDir`.
+fn dir_temporal() -> tempfile::TempDir {
+    tempfile::tempdir().expect("directorio temporal")
+}
+
+fn ruta_latido(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("latido")
 }
 
 fn tam(ruta: &Path) -> u64 {
@@ -96,7 +98,8 @@ async fn entorno_agregar_quitar_y_limpiar() {
 
 #[tokio::test]
 async fn directorio_de_trabajo() {
-    let dir = std::env::temp_dir();
+    let tmp = dir_temporal();
+    let dir = tmp.path().to_path_buf();
     let mut p = lanzar(spec(&["cwd"]).cwd(&dir)).expect("lanzar");
     let v = siguiente_json(&mut p).await;
     let cwd = PathBuf::from(v["cwd"].as_str().expect("cwd"));
@@ -212,7 +215,8 @@ async fn cancelar_forzado_tras_plazo() {
 // Criterio 6: cancelar mata el árbol (hijo terco).
 #[tokio::test]
 async fn cancelar_mata_al_nieto_con_hijo_terco() {
-    let ruta = ruta_latido("terco");
+    let dir = dir_temporal();
+    let ruta = ruta_latido(&dir);
     let ruta_s = ruta.to_string_lossy().into_owned();
     let mut p = lanzar(spec(&["nieto", &ruta_s, "terco"]).plazo_amable(Duration::from_millis(300)))
         .expect("lanzar");
@@ -227,7 +231,8 @@ async fn cancelar_mata_al_nieto_con_hijo_terco() {
 // Criterio 6: cancelar mata el árbol aunque el hijo salga amable.
 #[tokio::test]
 async fn cancelar_mata_al_nieto_con_hijo_amable() {
-    let ruta = ruta_latido("amable");
+    let dir = dir_temporal();
+    let ruta = ruta_latido(&dir);
     let ruta_s = ruta.to_string_lossy().into_owned();
     let mut p = lanzar(spec(&["nieto", &ruta_s, "amable"]).plazo_amable(Duration::from_secs(10)))
         .expect("lanzar");
@@ -242,11 +247,120 @@ async fn cancelar_mata_al_nieto_con_hijo_amable() {
 // Criterio 7: soltar el Proceso mata el árbol.
 #[tokio::test]
 async fn soltar_proceso_mata_el_arbol() {
-    let ruta = ruta_latido("drop");
+    let dir = dir_temporal();
+    let ruta = ruta_latido(&dir);
     let ruta_s = ruta.to_string_lossy().into_owned();
     let mut p = lanzar(spec(&["nieto", &ruta_s, "terco"])).expect("lanzar");
     let _ = siguiente_json(&mut p).await;
     esperar_latido_vivo(&ruta).await;
     drop(p);
     assert_latido_detenido(&ruta).await;
+}
+
+// Hallazgo 2: el programa se resuelve contra PATH, nunca contra el cwd.
+#[tokio::test]
+async fn programa_en_cwd_no_se_ejecuta() {
+    const NOMBRE: &str = "aether_falso_prog";
+    let en_path = dir_temporal();
+    let cwd = dir_temporal();
+    std::fs::copy(
+        ECO,
+        en_path
+            .path()
+            .join(format!("{NOMBRE}{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .expect("copiar eco al PATH");
+    let marca = cwd.path().join("plantado.txt");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let f = cwd.path().join(NOMBRE);
+        std::fs::write(
+            &f,
+            "#!/bin/sh
+touch plantado.txt
+",
+        )
+        .expect("plantar");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(
+            cwd.path().join(format!("{NOMBRE}.bat")),
+            "@echo off
+echo x> plantado.txt
+",
+        )
+        .expect("plantar");
+        std::fs::write(
+            cwd.path().join(format!("{NOMBRE}.cmd")),
+            "@echo off
+echo x> plantado.txt
+",
+        )
+        .expect("plantar");
+    }
+    let mut p = lanzar(
+        Spec::new(NOMBRE)
+            .args(["salir", "5"])
+            .cwd(cwd.path())
+            .env("PATH", en_path.path())
+            .env("PATHEXT", ".EXE;.BAT;.CMD"),
+    )
+    .expect("lanzar");
+    let t = con_limite(p.esperar()).await.expect("esperar");
+    assert_eq!(t.codigo, Some(5), "debió correr el del PATH");
+    assert!(!marca.exists(), "se ejecutó el programa plantado en el cwd");
+}
+
+#[tokio::test]
+async fn programa_solo_en_cwd_no_se_encuentra() {
+    let cwd = dir_temporal();
+    std::fs::copy(
+        ECO,
+        cwd.path()
+            .join(format!("aether_solo_cwd{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .expect("copiar");
+    let vacio = dir_temporal();
+    let r = lanzar(
+        Spec::new("aether_solo_cwd")
+            .cwd(cwd.path())
+            .env("PATH", vacio.path()),
+    );
+    let e = r.err().expect("debe fallar");
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    assert!(e.to_string().contains("aether_solo_cwd"));
+}
+
+#[tokio::test]
+async fn ruta_relativa_con_separador_se_rechaza() {
+    let e = lanzar(Spec::new("./eco_prueba").arg("salir"))
+        .err()
+        .expect("debe fallar");
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+// Hallazgo 3: al cosechar al hijo se mata a los residuales del grupo, sin
+// esperar a cancelar ni a soltar el Proceso.
+#[cfg(unix)]
+#[tokio::test]
+async fn residuales_mueren_al_cosechar_al_hijo() {
+    let dir = dir_temporal();
+    let ruta = ruta_latido(&dir);
+    let ruta_s = ruta.to_string_lossy().into_owned();
+    let mut p = lanzar(spec(&["huerfano", &ruta_s])).expect("lanzar");
+    let t = con_limite(p.esperar()).await.expect("esperar");
+    assert_eq!(t.codigo, Some(0));
+    // `p` sigue vivo: el kill vino de la tarea de espera.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let a = tam(&ruta);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        a,
+        tam(&ruta),
+        "el residual sigue vivo tras cosechar al hijo"
+    );
+    drop(p);
 }
