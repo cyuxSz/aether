@@ -36,15 +36,34 @@ pub fn argumentos_pr(op: &OpcionesPr) -> Result<Vec<String>, GitError> {
 
 impl Repo {
     /// `add -A` + `commit`; devuelve el sha del nuevo commit.
+    ///
+    /// Contrato: debe haber un único escritor por worktree. Si otro proceso mueve HEAD
+    /// durante la operación, el nuevo HEAD no tendrá al HEAD previo como padre y se
+    /// devuelve error en vez de un sha ajeno.
     pub fn commit_todo(&self, mensaje: &str) -> Result<String, GitError> {
         if mensaje.trim().is_empty() {
             return Err(GitError::ArgumentoInvalido("mensaje vacío".into()));
         }
+        let previo = git(
+            &self.raiz,
+            &args!["rev-parse", "--verify", "--quiet", "HEAD"],
+        )
+        .ok()
+        .map(|s| s.trim().to_string());
         git(&self.raiz, &args!["add", "-A"])?;
         git(&self.raiz, &args!["commit", format!("--message={mensaje}")])?;
-        Ok(git(&self.raiz, &args!["rev-parse", "HEAD"])?
-            .trim()
-            .to_string())
+        let linea = git(
+            &self.raiz,
+            &args!["rev-list", "--parents", "-n", "1", "HEAD"],
+        )?;
+        let mut partes = linea.split_whitespace();
+        let sha = partes.next().unwrap_or_default().to_string();
+        if sha.is_empty() || partes.next().map(str::to_string) != previo {
+            return Err(GitError::Salida(
+                "HEAD cambió durante el commit (más de un escritor en el worktree)".into(),
+            ));
+        }
+        Ok(sha)
     }
 
     pub fn push(&self, remoto: &str, rama: &str) -> Result<(), GitError> {

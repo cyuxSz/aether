@@ -11,7 +11,13 @@ macro_rules! args {
 }
 pub(crate) use args;
 
-/// Ejecuta `programa` en `dir` con entorno limpio de variables de git heredadas.
+/// Variables `GIT_*` heredadas que se conservan: configuración legítima de credenciales.
+const GIT_CONSERVADAS: [&str; 3] = ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS"];
+
+/// Ejecuta `programa` en `dir` quitando del entorno heredado todas las variables `GIT_*`
+/// (config inyectada, GIT_DIR, GIT_WORK_TREE, directorios de objetos, etc.) salvo
+/// `GIT_SSH`, `GIT_SSH_COMMAND` y `GIT_ASKPASS`; fija `GIT_TERMINAL_PROMPT=0` y, si se da,
+/// `GIT_INDEX_FILE` al índice temporal.
 /// Devuelve stdout; si falla, `GitError::Comando` con stderr (o stdout si stderr está vacío).
 pub(crate) fn ejecutar(
     programa: &str,
@@ -23,13 +29,14 @@ pub(crate) fn ejecutar(
     if programa == "git" {
         cmd.args(["-c", "core.quotePath=false"]);
     }
-    cmd.args(argumentos)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args(argumentos).current_dir(dir).stdin(Stdio::null());
+    for (clave, _) in std::env::vars_os() {
+        let mayus = clave.to_string_lossy().to_ascii_uppercase();
+        if mayus.starts_with("GIT_") && !GIT_CONSERVADAS.contains(&mayus.as_str()) {
+            cmd.env_remove(&clave);
+        }
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(i) = indice {
         cmd.env("GIT_INDEX_FILE", i);
     }
@@ -72,6 +79,19 @@ pub(crate) struct IndiceTemporal {
     archivo: PathBuf,
 }
 
+/// Crea el directorio (no recursivo); en Unix con permisos 0700.
+fn crear_dir_privado(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
+    }
+}
+
 static CONTADOR: AtomicU64 = AtomicU64::new(0);
 
 impl IndiceTemporal {
@@ -84,7 +104,7 @@ impl IndiceTemporal {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let dir = base.join(format!("aether-git-{}-{n}-{t}", std::process::id()));
-            match std::fs::create_dir(&dir) {
+            match crear_dir_privado(&dir) {
                 Ok(()) => {
                     let archivo = dir.join("indice");
                     return Ok(Self { dir, archivo });
@@ -106,5 +126,21 @@ impl IndiceTemporal {
 impl Drop for IndiceTemporal {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pruebas {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn indice_temporal_es_privado_0700() {
+        let t = IndiceTemporal::nuevo().unwrap();
+        let modo = std::fs::metadata(t.ruta().parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(modo & 0o777, 0o700);
     }
 }

@@ -6,6 +6,7 @@ use crate::validar::validar_hilo;
 use crate::worktree::Repo;
 
 const PREFIJO: &str = "refs/aether/checkpoints";
+const MAX_REINTENTOS: u32 = 32;
 
 /// Instantánea del árbol de trabajo guardada en una ref oculta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,39 +20,68 @@ pub struct Checkpoint {
 impl Repo {
     /// Guarda el árbol de trabajo (con no rastreados, sin ignorados) en
     /// `refs/aether/checkpoints/<hilo>/<n>` sin tocar HEAD, ramas ni el índice del usuario.
+    /// La ref se crea de forma atómica (solo si no existe); ante una carrera reintenta con n+1.
     pub fn guardar_checkpoint(&self, hilo: &str) -> Result<Checkpoint, GitError> {
         validar_hilo(hilo)?;
         let numero = self
             .listar_checkpoints(hilo)?
             .last()
             .map_or(1, |c| c.numero + 1);
-        let referencia = format!("{PREFIJO}/{hilo}/{numero}");
+        self.guardar_checkpoint_desde(hilo, numero)
+    }
+
+    /// Como `guardar_checkpoint` pero empezando a intentar en `inicial`.
+    pub(crate) fn guardar_checkpoint_desde(
+        &self,
+        hilo: &str,
+        inicial: u32,
+    ) -> Result<Checkpoint, GitError> {
         let indice = IndiceTemporal::nuevo()?;
         let i = indice.ruta();
         git_con_indice(&self.raiz, i, &args!["read-tree", "HEAD"])?;
         git_con_indice(&self.raiz, i, &args!["add", "-A"])?;
         let arbol = git_con_indice(&self.raiz, i, &args!["write-tree"])?;
-        let commit = git(
-            &self.raiz,
-            &args![
-                "commit-tree",
-                "--no-gpg-sign",
-                "-p",
-                "HEAD",
-                "-m",
-                format!("checkpoint aether {hilo} {numero}"),
-                arbol.trim()
-            ],
-        )?
-        .trim()
-        .to_string();
-        git(&self.raiz, &args!["update-ref", &referencia, &commit])?;
-        Ok(Checkpoint {
-            hilo: hilo.to_string(),
-            numero,
-            referencia,
-            commit,
-        })
+        for numero in inicial..inicial.saturating_add(MAX_REINTENTOS) {
+            let referencia = format!("{PREFIJO}/{hilo}/{numero}");
+            let commit = git(
+                &self.raiz,
+                &args![
+                    "commit-tree",
+                    "--no-gpg-sign",
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    format!("checkpoint aether {hilo} {numero}"),
+                    arbol.trim()
+                ],
+            )?
+            .trim()
+            .to_string();
+            // old-value vacío: update-ref solo crea la ref si no existe.
+            match git(&self.raiz, &args!["update-ref", &referencia, &commit, ""]) {
+                Ok(_) => {
+                    return Ok(Checkpoint {
+                        hilo: hilo.to_string(),
+                        numero,
+                        referencia,
+                        commit,
+                    });
+                }
+                Err(e) => {
+                    let existe = git(
+                        &self.raiz,
+                        &args!["rev-parse", "--verify", "--quiet", &referencia],
+                    )
+                    .is_ok();
+                    if !existe {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Err(GitError::Salida(format!(
+            "no se pudo crear el checkpoint de {hilo}: {MAX_REINTENTOS} números ocupados"
+        )))
     }
 
     /// Checkpoints del hilo en orden numérico.
@@ -89,6 +119,9 @@ impl Repo {
 
     /// Deja el árbol de trabajo igual a la instantánea: restaura archivos, borra los no
     /// ignorados que no estaban. No toca HEAD, ramas ni el índice del usuario.
+    ///
+    /// Atención: es destructivo. Borra los archivos no ignorados creados después de la
+    /// instantánea; el llamador (core, L3) debe guardar un checkpoint antes de restaurar.
     pub fn restaurar_checkpoint(&self, cp: &Checkpoint) -> Result<(), GitError> {
         if cp.commit.is_empty() || !cp.commit.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(GitError::ArgumentoInvalido(format!(
@@ -130,5 +163,74 @@ impl Repo {
             padre = p.parent();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use std::process::Command;
+
+    fn g(dir: &Path, a: &[&str]) {
+        let o = Command::new("git")
+            .args(a)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{a:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    fn repo() -> (tempfile::TempDir, Repo) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let r = tmp.path().join("r");
+        std::fs::create_dir(&r).unwrap();
+        g(&r, &["init", "-q"]);
+        for (k, v) in [
+            ("user.name", "P"),
+            ("user.email", "p@e.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            g(&r, &["config", k, v]);
+        }
+        std::fs::write(r.join("a"), "1").unwrap();
+        g(&r, &["add", "-A"]);
+        g(&r, &["commit", "-q", "-m", "i"]);
+        let repo = Repo::abrir(&r).unwrap();
+        (tmp, repo)
+    }
+
+    #[test]
+    fn carrera_no_pierde_instantaneas() {
+        let (_t, repo) = repo();
+        let c1 = repo.guardar_checkpoint("h").unwrap();
+        // Escritores que calcularon un número ya ocupado: ninguno pisa a otro.
+        let a = repo.guardar_checkpoint_desde("h", 2).unwrap();
+        let b = repo.guardar_checkpoint_desde("h", 2).unwrap();
+        let c = repo.guardar_checkpoint_desde("h", 1).unwrap();
+        assert_eq!((c1.numero, a.numero, b.numero, c.numero), (1, 2, 3, 4));
+        let lista = repo.listar_checkpoints("h").unwrap();
+        assert_eq!(lista.len(), 4);
+        assert_eq!(lista[0].commit, c1.commit);
+        assert_eq!(lista[1].commit, a.commit);
+        assert_eq!(lista[2].commit, b.commit);
+    }
+
+    #[test]
+    fn agotar_reintentos_da_error_claro() {
+        let (_t, repo) = repo();
+        let c1 = repo.guardar_checkpoint("h").unwrap();
+        for n in 2..1 + MAX_REINTENTOS {
+            g(
+                &repo.raiz,
+                &["update-ref", &format!("{PREFIJO}/h/{n}"), &c1.commit],
+            );
+        }
+        // 1..=MAX_REINTENTOS ocupados.
+        let e = repo.guardar_checkpoint_desde("h", 1).unwrap_err();
+        assert!(matches!(e, GitError::Salida(_)), "{e:?}");
     }
 }

@@ -425,3 +425,43 @@ fn commit_sin_cambios_es_error() {
     assert!(repo.commit_todo("nada").is_err());
     assert_eq!(git(&raiz, &["rev-list", "--count", "HEAD"]), "1");
 }
+
+// ---------- Entorno GIT_* heredado ----------
+
+#[test]
+fn config_git_heredada_por_entorno_no_tiene_efecto() {
+    const MARCA: &str = "AETHER_PRUEBA_HIJO";
+    if std::env::var_os(MARCA).is_none() {
+        // Re-ejecuta este mismo test con la config inyectada vía GIT_CONFIG_*.
+        let salida = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config_git_heredada_por_entorno_no_tiene_efecto",
+                "--nocapture",
+            ])
+            .env(MARCA, "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.name")
+            .env("GIT_CONFIG_VALUE_0", "Intruso")
+            .output()
+            .unwrap();
+        assert!(
+            salida.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&salida.stdout),
+            String::from_utf8_lossy(&salida.stderr)
+        );
+        return;
+    }
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    fs::write(raiz.join("b.txt"), "x").unwrap();
+    repo.commit_todo("con entorno heredado").unwrap();
+    let autor = Command::new("git")
+        .args(["log", "-1", "--format=%an"])
+        .current_dir(&raiz)
+        .env_remove("GIT_CONFIG_COUNT")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&autor.stdout).trim(), "Prueba");
+}
