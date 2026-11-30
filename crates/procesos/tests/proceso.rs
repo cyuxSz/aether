@@ -1,4 +1,4 @@
-//! Tests de integración del runner de procesos (lote L2).
+//! Tests de integración del runner de procesos.
 //! Usan el binario auxiliar `eco_prueba` (src/bin/eco_prueba.rs).
 
 use std::future::Future;
@@ -62,7 +62,7 @@ async fn assert_latido_detenido(ruta: &Path) {
     assert_eq!(a, b, "el nieto sigue vivo: el archivo de latidos creció");
 }
 
-// Criterio 1: programa, args, cwd y entorno.
+// programa, args, cwd y entorno.
 #[tokio::test]
 async fn lanzar_programa_inexistente_falla() {
     let r = lanzar(Spec::new("aether_programa_que_no_existe_xyz"));
@@ -110,7 +110,7 @@ async fn directorio_de_trabajo() {
     con_limite(p.esperar()).await.expect("esperar");
 }
 
-// Criterio 2: NDJSON ida y vuelta.
+// NDJSON ida y vuelta.
 #[tokio::test]
 async fn eco_ndjson_ida_y_vuelta() {
     let mut p = lanzar(spec(&["eco"])).expect("lanzar");
@@ -131,7 +131,7 @@ async fn eco_ndjson_ida_y_vuelta() {
     assert!(con_limite(p.siguiente_linea()).await.is_none());
 }
 
-// Criterio 2: líneas no JSON se conservan, en orden.
+// líneas no JSON se conservan, en orden.
 #[tokio::test]
 async fn linea_no_json_se_conserva() {
     let mut p = lanzar(spec(&["mixto"])).expect("lanzar");
@@ -146,7 +146,7 @@ async fn linea_no_json_se_conserva() {
     assert!(con_limite(p.siguiente_linea()).await.is_none());
 }
 
-// Criterio 3: stderr en buffer circular acotado.
+// stderr en buffer circular acotado.
 #[tokio::test]
 async fn stderr_acotado_conserva_lo_ultimo() {
     assert_eq!(CAPACIDAD_STDERR_DEFECTO, 64 * 1024);
@@ -162,7 +162,7 @@ async fn stderr_acotado_conserva_lo_ultimo() {
     assert!(err.ends_with("FIN"), "falta el final de stderr");
 }
 
-// Criterio 4: código de salida y evento de terminación.
+// código de salida y evento de terminación.
 #[tokio::test]
 async fn codigo_de_salida() {
     let mut p = lanzar(spec(&["salir", "7"])).expect("lanzar");
@@ -185,7 +185,7 @@ async fn evento_de_terminacion_sin_llamar_esperar() {
     assert!(!t.forzada);
 }
 
-// Criterio 5: cancelación amable.
+// cancelación amable.
 #[tokio::test]
 async fn cancelar_amable_cierra_stdin_y_espera() {
     let mut p = lanzar(spec(&["amable"]).plazo_amable(Duration::from_secs(10))).expect("lanzar");
@@ -200,7 +200,7 @@ async fn cancelar_amable_cierra_stdin_y_espera() {
     assert_eq!(siguiente_json(&mut p).await, json!({"adios": true}));
 }
 
-// Criterio 6: cancelación forzada tras el plazo.
+// cancelación forzada tras el plazo.
 #[tokio::test]
 async fn cancelar_forzado_tras_plazo() {
     let mut p = lanzar(spec(&["terco"]).plazo_amable(Duration::from_millis(300))).expect("lanzar");
@@ -212,7 +212,7 @@ async fn cancelar_forzado_tras_plazo() {
     assert!(inicio.elapsed() < Duration::from_secs(5));
 }
 
-// Criterio 6: cancelar mata el árbol (hijo terco).
+// cancelar mata el árbol (hijo terco).
 #[tokio::test]
 async fn cancelar_mata_al_nieto_con_hijo_terco() {
     let dir = dir_temporal();
@@ -228,7 +228,7 @@ async fn cancelar_mata_al_nieto_con_hijo_terco() {
     assert_latido_detenido(&ruta).await;
 }
 
-// Criterio 6: cancelar mata el árbol aunque el hijo salga amable.
+// cancelar mata el árbol aunque el hijo salga amable.
 #[tokio::test]
 async fn cancelar_mata_al_nieto_con_hijo_amable() {
     let dir = dir_temporal();
@@ -244,7 +244,7 @@ async fn cancelar_mata_al_nieto_con_hijo_amable() {
     assert_latido_detenido(&ruta).await;
 }
 
-// Criterio 7: soltar el Proceso mata el árbol.
+// soltar el Proceso mata el árbol.
 #[tokio::test]
 async fn soltar_proceso_mata_el_arbol() {
     let dir = dir_temporal();
