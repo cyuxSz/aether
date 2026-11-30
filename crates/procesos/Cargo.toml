@@ -9,3 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
+serde_json = { workspace = true }
