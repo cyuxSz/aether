@@ -174,11 +174,10 @@ async fn codigo_de_salida() {
 async fn evento_de_terminacion_sin_llamar_esperar() {
     let p = lanzar(spec(&["salir", "3"])).expect("lanzar");
     let mut rx = p.terminacion();
-    let t = con_limite(rx.wait_for(Option::is_some))
+    let t = (*con_limite(rx.wait_for(Option::is_some))
         .await
-        .expect("canal de terminación")
-        .clone()
-        .expect("terminación");
+        .expect("canal de terminación"))
+    .expect("terminación");
     assert_eq!(t.codigo, Some(3));
     assert!(!t.forzada);
 }
