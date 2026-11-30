@@ -437,3 +437,87 @@ fn suscriptores_reciben_eventos_confirmados_en_orden() {
     );
     assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));
 }
+
+// ---------- Hallazgos de revision: acotado al padre y triggers ----------
+
+/// Agrega un segundo hilo con su turno corriendo.
+fn segundo_hilo(almacen: &mut Almacen, proyecto: ProyectoId) -> (HiloId, TurnoId) {
+    let hilo = HiloId::nuevo();
+    let turno = TurnoId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::CrearHilo {
+                id: hilo,
+                proyecto,
+                titulo: "Segundo".into(),
+                proveedor: "claude".into(),
+            },
+            T2,
+        )
+        .unwrap();
+    almacen
+        .ejecutar(Comando::IniciarTurno { id: turno, hilo }, T2)
+        .unwrap();
+    (hilo, turno)
+}
+
+#[test]
+fn turno_terminado_de_otro_hilo_es_inconsistente_y_hace_rollback() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+    let (otro_hilo, _) = segundo_hilo(&mut almacen, ids.proyecto);
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let r = almacen.commit(
+        vec![Evento::TurnoTerminado {
+            turno: ids.turno,
+            hilo: otro_hilo,
+            estado: EstadoTurno::Completado,
+            fin: T2,
+        }],
+        T2,
+    );
+    assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    assert_ne!(
+        almacen.turno_activo(ids.hilo).unwrap().map(|t| t.estado),
+        Some(EstadoTurno::Completado)
+    );
+}
+
+#[test]
+fn aprobacion_resuelta_con_turno_ajeno_es_inconsistente_y_hace_rollback() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+    let (_, otro_turno) = segundo_hilo(&mut almacen, ids.proyecto);
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let r = almacen.commit(
+        vec![Evento::AprobacionResuelta {
+            aprobacion: ids.aprobacion,
+            turno: otro_turno,
+            estado: EstadoAprobacion::Aprobada,
+        }],
+        T2,
+    );
+    assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+}
+
+#[test]
+fn eventos_rechaza_update_y_delete_directos() {
+    let bd = BdTemporal::nueva("append_only");
+    let mut almacen = Almacen::abrir(&bd.0).unwrap();
+    poblar(&mut almacen);
+    let conn = rusqlite::Connection::open(&bd.0).unwrap();
+    let e = conn
+        .execute("UPDATE eventos SET tipo = 'x' WHERE seq = 1", [])
+        .unwrap_err();
+    assert!(e.to_string().contains("append-only"), "{e}");
+    let e = conn
+        .execute("DELETE FROM eventos WHERE seq = 1", [])
+        .unwrap_err();
+    assert!(e.to_string().contains("append-only"), "{e}");
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM eventos", [], |f| f.get(0))
+        .unwrap();
+    assert!(n > 0);
+}

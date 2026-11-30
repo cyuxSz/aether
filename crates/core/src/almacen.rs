@@ -4,7 +4,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::dominio::{
     Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje, Proyecto, Rol,
@@ -275,18 +275,20 @@ impl Almacen {
 }
 
 fn migrar(conn: &mut Connection) -> Result<(), ErrorAlmacen> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |f| f.get(0))?;
+    // IMMEDIATE: toma el lock de escritura antes de leer la version, para que
+    // dos procesos no migren a la vez; la version se revalida dentro.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |f| f.get(0))?;
     if version > VERSION_ESQUEMA {
         return Err(ErrorAlmacen::DatoInvalido(format!(
             "esquema v{version} es mas nuevo que el soportado (v{VERSION_ESQUEMA})"
         )));
     }
     if version < 1 {
-        let tx = conn.transaction()?;
         tx.execute_batch(ESQUEMA_V1)?;
         tx.pragma_update(None, "user_version", 1)?;
-        tx.commit()?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -491,8 +493,12 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             estado,
         } => {
             let n = tx.execute(
-                "UPDATE aprobaciones SET estado = ?1 WHERE id = ?2",
-                params![estado.como_texto(), aprobacion.to_string()],
+                "UPDATE aprobaciones SET estado = ?1 WHERE id = ?2 AND turno = ?3",
+                params![
+                    estado.como_texto(),
+                    aprobacion.to_string(),
+                    turno.to_string()
+                ],
             )?;
             una_fila(n, "aprobacion resuelta")?;
             // Solo vuelve a `corriendo` si estaba esperando (espejo de `aplicar`).
@@ -512,8 +518,13 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             fin,
         } => {
             let n = tx.execute(
-                "UPDATE turnos SET estado = ?1, fin = ?2 WHERE id = ?3",
-                params![estado.como_texto(), fin.0, turno.to_string()],
+                "UPDATE turnos SET estado = ?1, fin = ?2 WHERE id = ?3 AND hilo = ?4",
+                params![
+                    estado.como_texto(),
+                    fin.0,
+                    turno.to_string(),
+                    hilo.to_string()
+                ],
             )?;
             una_fila(n, "turno terminado")?;
             let n = tx.execute(

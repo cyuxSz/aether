@@ -319,6 +319,11 @@ pub fn decidir(
                 return Err(E::AprobacionYaExiste(*id));
             }
             turno_corriendo(estado, *turno, E::TurnoNoCorriendo(*turno))?;
+            if vacio(descripcion) {
+                return Err(E::ContenidoVacio {
+                    campo: "descripcion",
+                });
+            }
             Ok(vec![Evento::AprobacionSolicitada {
                 aprobacion: Aprobacion {
                     id: *id,

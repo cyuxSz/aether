@@ -657,3 +657,19 @@ fn rechaza_terminar_o_cancelar_un_turno_ya_terminado() {
     );
     assert!(matches!(e, ErrorDecision::TurnoNoExiste { .. }), "{e:?}");
 }
+
+#[test]
+fn rechaza_aprobacion_con_descripcion_vacia_o_en_blanco() {
+    let (estado, _, turno) = con_turno();
+    for descripcion in ["", "  \n\t "] {
+        let e = error(
+            &estado,
+            Comando::PedirAprobacion {
+                id: AprobacionId::nuevo(),
+                turno,
+                descripcion: descripcion.into(),
+            },
+        );
+        assert!(matches!(e, ErrorDecision::ContenidoVacio { .. }), "{e:?}");
+    }
+}
