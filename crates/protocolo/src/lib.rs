@@ -1,1 +1,1 @@
-//! Pendiente: se implementa en su lote (ver docs/plan.md).
+//! Tipos serde del protocolo entre la app, el servidor remoto y el cliente web.
