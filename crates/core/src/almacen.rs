@@ -1,0 +1,527 @@
+//! Almacen SQLite: log de eventos + proyecciones en una sola transaccion.
+
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use rusqlite::{Connection, Transaction, params};
+
+use crate::dominio::{
+    Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje, Proyecto, Rol,
+    Turno,
+};
+use crate::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
+use crate::orquestador::{Comando, ErrorDecision, Estado, Evento, aplicar, decidir};
+
+const VERSION_ESQUEMA: i64 = 1;
+
+const ESQUEMA_V1: &str = "
+CREATE TABLE eventos (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    tipo TEXT NOT NULL,
+    json TEXT NOT NULL,
+    creado INTEGER NOT NULL
+);
+CREATE TRIGGER eventos_sin_update BEFORE UPDATE ON eventos
+BEGIN SELECT RAISE(ABORT, 'eventos es append-only'); END;
+CREATE TRIGGER eventos_sin_delete BEFORE DELETE ON eventos
+BEGIN SELECT RAISE(ABORT, 'eventos es append-only'); END;
+CREATE TABLE proyectos (
+    id TEXT PRIMARY KEY,
+    nombre TEXT NOT NULL,
+    ruta TEXT NOT NULL
+);
+CREATE TABLE hilos (
+    id TEXT PRIMARY KEY,
+    proyecto TEXT NOT NULL REFERENCES proyectos(id),
+    titulo TEXT NOT NULL,
+    proveedor TEXT NOT NULL,
+    estado TEXT NOT NULL
+);
+CREATE TABLE turnos (
+    id TEXT PRIMARY KEY,
+    hilo TEXT NOT NULL REFERENCES hilos(id),
+    estado TEXT NOT NULL,
+    inicio INTEGER NOT NULL,
+    fin INTEGER
+);
+CREATE TABLE mensajes (
+    id TEXT PRIMARY KEY,
+    hilo TEXT NOT NULL REFERENCES hilos(id),
+    turno TEXT REFERENCES turnos(id),
+    rol TEXT NOT NULL,
+    contenido TEXT NOT NULL,
+    creado INTEGER NOT NULL
+);
+CREATE TABLE aprobaciones (
+    id TEXT PRIMARY KEY,
+    turno TEXT NOT NULL REFERENCES turnos(id),
+    descripcion TEXT NOT NULL,
+    estado TEXT NOT NULL
+);
+CREATE INDEX idx_hilos_proyecto ON hilos(proyecto);
+CREATE INDEX idx_turnos_hilo ON turnos(hilo);
+CREATE INDEX idx_mensajes_hilo ON mensajes(hilo);
+CREATE INDEX idx_aprobaciones_turno ON aprobaciones(turno);
+";
+
+/// Errores del almacen.
+#[derive(Debug, thiserror::Error)]
+pub enum ErrorAlmacen {
+    #[error("comando rechazado: {0}")]
+    Decision(#[from] ErrorDecision),
+    #[error("error de SQLite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("error de JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("dato invalido en la base de datos: {0}")]
+    DatoInvalido(String),
+    #[error("proyeccion inconsistente: {0}")]
+    Inconsistente(String),
+}
+
+/// Evento ya persistido, con su posicion en el log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventoConfirmado {
+    pub seq: i64,
+    pub creado: Instante,
+    pub evento: Evento,
+}
+
+pub struct Almacen {
+    conn: Connection,
+    estado: Estado,
+    suscriptores: Vec<Sender<EventoConfirmado>>,
+}
+
+impl Almacen {
+    /// Abre (o crea) la base en `ruta` con WAL y llaves foraneas.
+    pub fn abrir(ruta: impl AsRef<Path>) -> Result<Self, ErrorAlmacen> {
+        let conn = Connection::open(ruta)?;
+        // `journal_mode` devuelve una fila; se lee y se descarta.
+        conn.query_row("PRAGMA journal_mode = WAL", [], |f| f.get::<_, String>(0))?;
+        Self::iniciar(conn)
+    }
+
+    /// Base en memoria (pruebas).
+    pub fn en_memoria() -> Result<Self, ErrorAlmacen> {
+        Self::iniciar(Connection::open_in_memory()?)
+    }
+
+    fn iniciar(mut conn: Connection) -> Result<Self, ErrorAlmacen> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        migrar(&mut conn)?;
+        let estado = cargar_estado(&conn)?;
+        Ok(Self {
+            conn,
+            estado,
+            suscriptores: Vec::new(),
+        })
+    }
+
+    pub fn estado(&self) -> &Estado {
+        &self.estado
+    }
+
+    /// Escribe eventos y proyecciones en una transaccion; luego actualiza el estado y notifica.
+    pub fn commit(
+        &mut self,
+        eventos: Vec<Evento>,
+        ahora: Instante,
+    ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
+        let mut nuevo_estado = self.estado.clone();
+        let mut confirmados = Vec::with_capacity(eventos.len());
+        let tx = self.conn.transaction()?;
+        for evento in eventos {
+            let json = serde_json::to_string(&evento)?;
+            tx.execute(
+                "INSERT INTO eventos (tipo, json, creado) VALUES (?1, ?2, ?3)",
+                params![evento.tipo(), json, ahora.0],
+            )?;
+            let seq = tx.last_insert_rowid();
+            proyectar(&tx, &evento)?;
+            aplicar(&mut nuevo_estado, &evento);
+            confirmados.push(EventoConfirmado {
+                seq,
+                creado: ahora,
+                evento,
+            });
+        }
+        tx.commit()?;
+        self.estado = nuevo_estado;
+        for confirmado in &confirmados {
+            self.suscriptores
+                .retain(|s| s.send(confirmado.clone()).is_ok());
+        }
+        Ok(confirmados)
+    }
+
+    /// `decidir` + `commit`.
+    pub fn ejecutar(
+        &mut self,
+        comando: Comando,
+        ahora: Instante,
+    ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
+        let eventos = decidir(&self.estado, &comando, ahora)?;
+        self.commit(eventos, ahora)
+    }
+
+    /// Suscripcion en memoria a los eventos confirmados.
+    pub fn suscribir(&mut self) -> Receiver<EventoConfirmado> {
+        let (tx, rx) = channel();
+        self.suscriptores.push(tx);
+        rx
+    }
+
+    /// Eventos con `seq` mayor al indicado, en orden.
+    pub fn eventos_desde(&self, seq: i64) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT seq, creado, json FROM eventos WHERE seq > ?1 ORDER BY seq")?;
+        let filas = stmt
+            .query_map(params![seq], |f| {
+                Ok((
+                    f.get::<_, i64>(0)?,
+                    f.get::<_, i64>(1)?,
+                    f.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        filas
+            .into_iter()
+            .map(|(seq, creado, json)| {
+                Ok(EventoConfirmado {
+                    seq,
+                    creado: Instante(creado),
+                    evento: serde_json::from_str(&json)?,
+                })
+            })
+            .collect()
+    }
+
+    pub fn listar_proyectos(&self) -> Result<Vec<Proyecto>, ErrorAlmacen> {
+        leer_proyectos(&self.conn)
+    }
+
+    pub fn hilos_de_proyecto(&self, proyecto: ProyectoId) -> Result<Vec<Hilo>, ErrorAlmacen> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, proyecto, titulo, proveedor, estado FROM hilos
+             WHERE proyecto = ?1 ORDER BY rowid",
+        )?;
+        let filas = stmt
+            .query_map(params![proyecto.to_string()], fila_hilo)?
+            .collect::<Result<Vec<_>, _>>()?;
+        filas.into_iter().map(hilo_desde_fila).collect()
+    }
+
+    pub fn mensajes_de_hilo(&self, hilo: HiloId) -> Result<Vec<Mensaje>, ErrorAlmacen> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, hilo, turno, rol, contenido, creado FROM mensajes
+             WHERE hilo = ?1 ORDER BY rowid",
+        )?;
+        let filas = stmt
+            .query_map(params![hilo.to_string()], |f| {
+                Ok((
+                    f.get::<_, String>(0)?,
+                    f.get::<_, String>(1)?,
+                    f.get::<_, Option<String>>(2)?,
+                    f.get::<_, String>(3)?,
+                    f.get::<_, String>(4)?,
+                    f.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        filas
+            .into_iter()
+            .map(|(id, hilo, turno, rol, contenido, creado)| {
+                Ok(Mensaje {
+                    id: parsear(&id)?,
+                    hilo: parsear(&hilo)?,
+                    turno: turno.as_deref().map(parsear).transpose()?,
+                    rol: Rol::desde_texto(&rol)
+                        .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("rol {rol}")))?,
+                    contenido,
+                    creado: Instante(creado),
+                })
+            })
+            .collect()
+    }
+
+    /// Turno no terminal del hilo, leido de la tabla proyectada.
+    pub fn turno_activo(&self, hilo: HiloId) -> Result<Option<Turno>, ErrorAlmacen> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, hilo, estado, inicio, fin FROM turnos
+             WHERE hilo = ?1 AND estado NOT IN ('completado', 'fallido', 'cancelado')
+             ORDER BY rowid LIMIT 1",
+        )?;
+        let fila = stmt
+            .query_map(params![hilo.to_string()], fila_turno)?
+            .next()
+            .transpose()?;
+        fila.map(turno_desde_fila).transpose()
+    }
+
+    pub fn version_esquema(&self) -> Result<i64, ErrorAlmacen> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |f| f.get(0))?)
+    }
+
+    pub fn modo_diario(&self) -> Result<String, ErrorAlmacen> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "journal_mode", |f| f.get(0))?)
+    }
+}
+
+fn migrar(conn: &mut Connection) -> Result<(), ErrorAlmacen> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |f| f.get(0))?;
+    if version > VERSION_ESQUEMA {
+        return Err(ErrorAlmacen::DatoInvalido(format!(
+            "esquema v{version} es mas nuevo que el soportado (v{VERSION_ESQUEMA})"
+        )));
+    }
+    if version < 1 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(ESQUEMA_V1)?;
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn parsear<T: FromStr>(texto: &str) -> Result<T, ErrorAlmacen> {
+    texto
+        .parse()
+        .map_err(|_| ErrorAlmacen::DatoInvalido(format!("id {texto}")))
+}
+
+type FilaHilo = (String, String, String, String, String);
+type FilaTurno = (String, String, String, i64, Option<i64>);
+
+fn fila_hilo(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaHilo> {
+    Ok((f.get(0)?, f.get(1)?, f.get(2)?, f.get(3)?, f.get(4)?))
+}
+
+fn fila_turno(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaTurno> {
+    Ok((f.get(0)?, f.get(1)?, f.get(2)?, f.get(3)?, f.get(4)?))
+}
+
+fn hilo_desde_fila(
+    (id, proyecto, titulo, proveedor, estado): FilaHilo,
+) -> Result<Hilo, ErrorAlmacen> {
+    Ok(Hilo {
+        id: parsear(&id)?,
+        proyecto: parsear(&proyecto)?,
+        titulo,
+        proveedor,
+        estado: EstadoHilo::desde_texto(&estado)
+            .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("estado de hilo {estado}")))?,
+    })
+}
+
+fn turno_desde_fila((id, hilo, estado, inicio, fin): FilaTurno) -> Result<Turno, ErrorAlmacen> {
+    Ok(Turno {
+        id: parsear(&id)?,
+        hilo: parsear(&hilo)?,
+        estado: EstadoTurno::desde_texto(&estado)
+            .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("estado de turno {estado}")))?,
+        inicio: Instante(inicio),
+        fin: fin.map(Instante),
+    })
+}
+
+fn leer_proyectos(conn: &Connection) -> Result<Vec<Proyecto>, ErrorAlmacen> {
+    let mut stmt = conn.prepare("SELECT id, nombre, ruta FROM proyectos ORDER BY rowid")?;
+    let filas = stmt
+        .query_map([], |f| {
+            Ok((
+                f.get::<_, String>(0)?,
+                f.get::<_, String>(1)?,
+                f.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    filas
+        .into_iter()
+        .map(|(id, nombre, ruta)| {
+            Ok(Proyecto {
+                id: parsear(&id)?,
+                nombre,
+                ruta,
+            })
+        })
+        .collect()
+}
+
+/// Reconstruye el `Estado` desde las tablas proyectadas.
+fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
+    let proyectos = leer_proyectos(conn)?;
+
+    let mut stmt = conn.prepare("SELECT id, proyecto, titulo, proveedor, estado FROM hilos")?;
+    let hilos = stmt
+        .query_map([], fila_hilo)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(hilo_desde_fila)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut stmt = conn.prepare("SELECT id, hilo, estado, inicio, fin FROM turnos")?;
+    let turnos = stmt
+        .query_map([], fila_turno)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(turno_desde_fila)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut stmt = conn.prepare("SELECT id, turno, descripcion, estado FROM aprobaciones")?;
+    let aprobaciones = stmt
+        .query_map([], |f| {
+            Ok((
+                f.get::<_, String>(0)?,
+                f.get::<_, String>(1)?,
+                f.get::<_, String>(2)?,
+                f.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|(id, turno, descripcion, estado)| {
+            Ok(Aprobacion {
+                id: parsear::<AprobacionId>(&id)?,
+                turno: parsear::<TurnoId>(&turno)?,
+                descripcion,
+                estado: EstadoAprobacion::desde_texto(&estado).ok_or_else(|| {
+                    ErrorAlmacen::DatoInvalido(format!("estado de aprobacion {estado}"))
+                })?,
+            })
+        })
+        .collect::<Result<Vec<_>, ErrorAlmacen>>()?;
+
+    Ok(Estado::cargar(proyectos, hilos, turnos, aprobaciones))
+}
+
+/// Exige que un UPDATE haya tocado exactamente una fila.
+fn una_fila(afectadas: usize, que: &str) -> Result<(), ErrorAlmacen> {
+    if afectadas == 1 {
+        Ok(())
+    } else {
+        Err(ErrorAlmacen::Inconsistente(format!(
+            "{que}: se esperaba 1 fila y fueron {afectadas}"
+        )))
+    }
+}
+
+/// Escribe en las tablas proyectadas el efecto de un evento.
+fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> {
+    match evento {
+        Evento::ProyectoCreado { proyecto } => {
+            tx.execute(
+                "INSERT INTO proyectos (id, nombre, ruta) VALUES (?1, ?2, ?3)",
+                params![proyecto.id.to_string(), proyecto.nombre, proyecto.ruta],
+            )?;
+        }
+        Evento::HiloCreado { hilo } => {
+            tx.execute(
+                "INSERT INTO hilos (id, proyecto, titulo, proveedor, estado)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    hilo.id.to_string(),
+                    hilo.proyecto.to_string(),
+                    hilo.titulo,
+                    hilo.proveedor,
+                    hilo.estado.como_texto()
+                ],
+            )?;
+        }
+        Evento::MensajeAgregado { mensaje } => {
+            tx.execute(
+                "INSERT INTO mensajes (id, hilo, turno, rol, contenido, creado)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    mensaje.id.to_string(),
+                    mensaje.hilo.to_string(),
+                    mensaje.turno.map(|t| t.to_string()),
+                    mensaje.rol.como_texto(),
+                    mensaje.contenido,
+                    mensaje.creado.0
+                ],
+            )?;
+        }
+        Evento::TurnoIniciado { turno } => {
+            tx.execute(
+                "INSERT INTO turnos (id, hilo, estado, inicio, fin) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    turno.id.to_string(),
+                    turno.hilo.to_string(),
+                    turno.estado.como_texto(),
+                    turno.inicio.0,
+                    turno.fin.map(|i| i.0)
+                ],
+            )?;
+            let n = tx.execute(
+                "UPDATE hilos SET estado = ?1 WHERE id = ?2",
+                params![EstadoHilo::Ocupado.como_texto(), turno.hilo.to_string()],
+            )?;
+            una_fila(n, "hilo del turno iniciado")?;
+        }
+        Evento::AprobacionSolicitada { aprobacion } => {
+            tx.execute(
+                "INSERT INTO aprobaciones (id, turno, descripcion, estado)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    aprobacion.id.to_string(),
+                    aprobacion.turno.to_string(),
+                    aprobacion.descripcion,
+                    aprobacion.estado.como_texto()
+                ],
+            )?;
+            let n = tx.execute(
+                "UPDATE turnos SET estado = ?1 WHERE id = ?2",
+                params![
+                    EstadoTurno::EsperandoAprobacion.como_texto(),
+                    aprobacion.turno.to_string()
+                ],
+            )?;
+            una_fila(n, "turno de la aprobacion solicitada")?;
+        }
+        Evento::AprobacionResuelta {
+            aprobacion,
+            turno,
+            estado,
+        } => {
+            let n = tx.execute(
+                "UPDATE aprobaciones SET estado = ?1 WHERE id = ?2",
+                params![estado.como_texto(), aprobacion.to_string()],
+            )?;
+            una_fila(n, "aprobacion resuelta")?;
+            // Solo vuelve a `corriendo` si estaba esperando (espejo de `aplicar`).
+            tx.execute(
+                "UPDATE turnos SET estado = ?1 WHERE id = ?2 AND estado = ?3",
+                params![
+                    EstadoTurno::Corriendo.como_texto(),
+                    turno.to_string(),
+                    EstadoTurno::EsperandoAprobacion.como_texto()
+                ],
+            )?;
+        }
+        Evento::TurnoTerminado {
+            turno,
+            hilo,
+            estado,
+            fin,
+        } => {
+            let n = tx.execute(
+                "UPDATE turnos SET estado = ?1, fin = ?2 WHERE id = ?3",
+                params![estado.como_texto(), fin.0, turno.to_string()],
+            )?;
+            una_fila(n, "turno terminado")?;
+            let n = tx.execute(
+                "UPDATE hilos SET estado = ?1 WHERE id = ?2",
+                params![EstadoHilo::Inactivo.como_texto(), hilo.to_string()],
+            )?;
+            una_fila(n, "hilo del turno terminado")?;
+        }
+    }
+    Ok(())
+}

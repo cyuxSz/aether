@@ -185,7 +185,7 @@ fn eventos_serializan_con_campo_tipo() {
 
 #[test]
 fn decidir_es_puro_y_determinista() {
-    let (estado, _, hilo) = con_turno();
+    let (estado, hilo, _) = con_turno();
     let copia = estado.clone();
     let comando = Comando::EnviarMensajeUsuario {
         id: MensajeId::nuevo(),

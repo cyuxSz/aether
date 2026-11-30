@@ -1,0 +1,149 @@
+//! Tipos de dominio: entidades, estados e instantes.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
+
+/// Milisegundos UTC desde la época Unix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Instante(pub i64);
+
+impl Instante {
+    /// Instante actual según el reloj del sistema.
+    pub fn ahora() -> Self {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        Self(ms)
+    }
+}
+
+/// Estado de un hilo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstadoHilo {
+    Inactivo,
+    Ocupado,
+}
+
+/// Estado de un turno.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstadoTurno {
+    Pendiente,
+    Corriendo,
+    EsperandoAprobacion,
+    Completado,
+    Fallido,
+    Cancelado,
+}
+
+impl EstadoTurno {
+    /// Un turno terminal ya no cambia de estado.
+    pub fn es_terminal(self) -> bool {
+        matches!(self, Self::Completado | Self::Fallido | Self::Cancelado)
+    }
+}
+
+/// Autor de un mensaje.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rol {
+    Usuario,
+    Asistente,
+    Sistema,
+    Herramienta,
+}
+
+/// Estado de una aprobación.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstadoAprobacion {
+    Pendiente,
+    Aprobada,
+    Rechazada,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proyecto {
+    pub id: ProyectoId,
+    pub nombre: String,
+    pub ruta: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hilo {
+    pub id: HiloId,
+    pub proyecto: ProyectoId,
+    pub titulo: String,
+    pub proveedor: String,
+    pub estado: EstadoHilo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turno {
+    pub id: TurnoId,
+    pub hilo: HiloId,
+    pub estado: EstadoTurno,
+    pub inicio: Instante,
+    pub fin: Option<Instante>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mensaje {
+    pub id: MensajeId,
+    pub hilo: HiloId,
+    pub turno: Option<TurnoId>,
+    pub rol: Rol,
+    pub contenido: String,
+    pub creado: Instante,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Aprobacion {
+    pub id: AprobacionId,
+    pub turno: TurnoId,
+    pub descripcion: String,
+    pub estado: EstadoAprobacion,
+}
+
+/// Convierte un enum de estado a su texto `snake_case` (el mismo que usa serde).
+macro_rules! texto_de_enum {
+    ($tipo:ident { $($variante:ident => $texto:literal),+ $(,)? }) => {
+        impl $tipo {
+            /// Texto estable usado en la base de datos.
+            pub fn como_texto(self) -> &'static str {
+                match self { $(Self::$variante => $texto),+ }
+            }
+
+            /// Inverso de `como_texto`.
+            pub fn desde_texto(texto: &str) -> Option<Self> {
+                match texto { $($texto => Some(Self::$variante),)+ _ => None }
+            }
+        }
+    };
+}
+
+texto_de_enum!(EstadoHilo { Inactivo => "inactivo", Ocupado => "ocupado" });
+texto_de_enum!(EstadoTurno {
+    Pendiente => "pendiente",
+    Corriendo => "corriendo",
+    EsperandoAprobacion => "esperando_aprobacion",
+    Completado => "completado",
+    Fallido => "fallido",
+    Cancelado => "cancelado",
+});
+texto_de_enum!(Rol {
+    Usuario => "usuario",
+    Asistente => "asistente",
+    Sistema => "sistema",
+    Herramienta => "herramienta",
+});
+texto_de_enum!(EstadoAprobacion {
+    Pendiente => "pendiente",
+    Aprobada => "aprobada",
+    Rechazada => "rechazada",
+});
