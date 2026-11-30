@@ -15,6 +15,9 @@ use crate::orquestador::{Comando, ErrorDecision, Estado, Evento, aplicar, decidi
 
 const VERSION_ESQUEMA: i64 = 1;
 
+/// Espera maxima por un lock de escritura ajeno al abrir/migrar.
+const ESPERA_BLOQUEO: std::time::Duration = std::time::Duration::from_secs(5);
+
 const ESQUEMA_V1: &str = "
 CREATE TABLE eventos (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,6 +101,7 @@ impl Almacen {
     /// Abre (o crea) la base en `ruta` con WAL y llaves foraneas.
     pub fn abrir(ruta: impl AsRef<Path>) -> Result<Self, ErrorAlmacen> {
         let conn = Connection::open(ruta)?;
+        conn.busy_timeout(ESPERA_BLOQUEO)?;
         // `journal_mode` devuelve una fila; se lee y se descarta.
         conn.query_row("PRAGMA journal_mode = WAL", [], |f| f.get::<_, String>(0))?;
         Self::iniciar(conn)
@@ -275,14 +279,20 @@ impl Almacen {
 }
 
 fn migrar(conn: &mut Connection) -> Result<(), ErrorAlmacen> {
-    // IMMEDIATE: toma el lock de escritura antes de leer la version, para que
-    // dos procesos no migren a la vez; la version se revalida dentro.
+    // Lectura normal: una BD ya migrada no toma el lock de escritura.
+    let version: i64 = conn.pragma_query_value(None, "user_version", |f| f.get(0))?;
+    if version > VERSION_ESQUEMA {
+        return Err(version_nueva(version));
+    }
+    if version >= VERSION_ESQUEMA {
+        return Ok(());
+    }
+    // IMMEDIATE: toma el lock de escritura y revalida la version dentro, para
+    // que dos procesos no migren a la vez.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |f| f.get(0))?;
     if version > VERSION_ESQUEMA {
-        return Err(ErrorAlmacen::DatoInvalido(format!(
-            "esquema v{version} es mas nuevo que el soportado (v{VERSION_ESQUEMA})"
-        )));
+        return Err(version_nueva(version));
     }
     if version < 1 {
         tx.execute_batch(ESQUEMA_V1)?;
@@ -290,6 +300,12 @@ fn migrar(conn: &mut Connection) -> Result<(), ErrorAlmacen> {
     }
     tx.commit()?;
     Ok(())
+}
+
+fn version_nueva(version: i64) -> ErrorAlmacen {
+    ErrorAlmacen::DatoInvalido(format!(
+        "esquema v{version} es mas nuevo que el soportado (v{VERSION_ESQUEMA})"
+    ))
 }
 
 fn parsear<T: FromStr>(texto: &str) -> Result<T, ErrorAlmacen> {

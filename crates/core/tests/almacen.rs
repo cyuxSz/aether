@@ -478,9 +478,9 @@ fn turno_terminado_de_otro_hilo_es_inconsistente_y_hace_rollback() {
     );
     assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
     assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
-    assert_ne!(
+    assert_eq!(
         almacen.turno_activo(ids.hilo).unwrap().map(|t| t.estado),
-        Some(EstadoTurno::Completado)
+        Some(EstadoTurno::EsperandoAprobacion)
     );
 }
 
@@ -520,4 +520,18 @@ fn eventos_rechaza_update_y_delete_directos() {
         .query_row("SELECT COUNT(*) FROM eventos", [], |f| f.get(0))
         .unwrap();
     assert!(n > 0);
+}
+
+#[test]
+fn abrir_bd_migrada_no_toma_lock_de_escritura() {
+    let bd = BdTemporal::nueva("migrada_con_lock");
+    drop(Almacen::abrir(&bd.0).unwrap());
+    // Segunda conexion con una transaccion de escritura abierta.
+    let mut otra = rusqlite::Connection::open(&bd.0).unwrap();
+    let tx = otra
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let almacen = Almacen::abrir(&bd.0).expect("abrir sin esperar el lock");
+    assert_eq!(almacen.version_esquema().unwrap(), 1);
+    drop(tx);
 }
