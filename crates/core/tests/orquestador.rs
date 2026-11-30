@@ -1,4 +1,4 @@
-//! Tests del dominio y del orquestador puro (lote L1, criterios 1-3).
+//! Tests del dominio y del orquestador puro.
 
 use aether_core::dominio::{
     Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Instante, Mensaje, Rol, Turno,
@@ -72,7 +72,7 @@ fn con_aprobacion() -> (Estado, HiloId, TurnoId, AprobacionId) {
     (estado, hilo, turno, aprobacion)
 }
 
-// ---------- Criterio 1: ids, tiempos y tipos de dominio ----------
+// ---------- ids, tiempos y tipos de dominio ----------
 
 #[test]
 fn ids_son_uuid_v7_distintos_y_serializan_como_texto() {
@@ -181,7 +181,7 @@ fn eventos_serializan_con_campo_tipo() {
     assert_eq!(vuelta, eventos[0]);
 }
 
-// ---------- Criterio 2: decidir puro + aplicar ----------
+// ---------- decidir puro + aplicar ----------
 
 #[test]
 fn decidir_es_puro_y_determinista() {
@@ -383,7 +383,7 @@ fn tras_terminar_se_puede_iniciar_otro_turno() {
     assert_eq!(estado.turno_activo(hilo).map(|t| t.id), Some(otro));
 }
 
-// ---------- Criterio 3: reglas de validacion ----------
+// ---------- reglas de validacion ----------
 
 fn error(estado: &Estado, comando: Comando) -> ErrorDecision {
     decidir(estado, &comando, T1).expect_err("el comando debe rechazarse")

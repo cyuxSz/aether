@@ -1,4 +1,4 @@
-//! Tests del almacen SQLite y la suscripcion (lote L1, criterios 4-8).
+//! Tests del almacen SQLite y la suscripcion.
 
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
@@ -106,7 +106,7 @@ fn poblar(almacen: &mut Almacen) -> Ids {
     ids
 }
 
-// ---------- Criterio 4: abrir, WAL y migraciones ----------
+// ---------- abrir, WAL y migraciones ----------
 
 #[test]
 fn en_memoria_aplica_migraciones() {
@@ -129,7 +129,7 @@ fn archivo_usa_wal_y_migrar_dos_veces_no_falla() {
     assert_eq!(almacen.modo_diario().unwrap().to_lowercase(), "wal");
 }
 
-// ---------- Criterio 5: log de eventos append-only ----------
+// ---------- log de eventos append-only ----------
 
 #[test]
 fn commit_agrega_eventos_con_seq_creciente_y_json_decodificable() {
@@ -177,7 +177,7 @@ fn commit_agrega_eventos_con_seq_creciente_y_json_decodificable() {
     assert_eq!(despues[0].seq, todos[1].seq);
 }
 
-// ---------- Criterio 5: transaccion atomica ----------
+// ---------- transaccion atomica ----------
 
 #[test]
 fn commit_es_atomico_si_falla_una_proyeccion() {
@@ -206,7 +206,7 @@ fn commit_es_atomico_si_falla_una_proyeccion() {
         },
     ];
     let resultado = almacen.commit(eventos, T0);
-    assert!(resultado.is_err(), "el lote debe fallar completo");
+    assert!(resultado.is_err(), "la transaccion debe fallar completa");
     assert!(almacen.eventos_desde(0).unwrap().is_empty(), "sin eventos");
     assert!(
         almacen.listar_proyectos().unwrap().is_empty(),
@@ -217,7 +217,7 @@ fn commit_es_atomico_si_falla_una_proyeccion() {
 }
 
 #[test]
-fn mensaje_con_id_duplicado_revierte_el_lote() {
+fn mensaje_con_id_duplicado_revierte_la_transaccion() {
     let mut almacen = Almacen::en_memoria().unwrap();
     let ids = poblar(&mut almacen);
     let n_eventos = almacen.eventos_desde(0).unwrap().len();
@@ -259,7 +259,7 @@ fn comando_invalido_devuelve_error_de_decision_y_no_escribe() {
     assert_eq!(almacen.eventos_desde(0).unwrap().len(), n_eventos);
 }
 
-// ---------- Criterio 6: consultas ----------
+// ---------- consultas ----------
 
 #[test]
 fn consultas_de_proyectos_hilos_mensajes_y_turno_activo() {
@@ -324,7 +324,7 @@ fn consultas_de_proyectos_hilos_mensajes_y_turno_activo() {
     assert!(almacen.turno_activo(ids.hilo).unwrap().is_none());
 }
 
-// ---------- Criterio 7: reabrir conserva el estado ----------
+// ---------- reabrir conserva el estado ----------
 
 #[test]
 fn reabrir_la_bd_conserva_proyecciones_estado_y_seq() {
@@ -409,7 +409,7 @@ fn reabrir_la_bd_conserva_proyecciones_estado_y_seq() {
     );
 }
 
-// ---------- Criterio 8: suscripcion a eventos confirmados ----------
+// ---------- suscripcion a eventos confirmados ----------
 
 #[test]
 fn suscriptores_reciben_eventos_confirmados_en_orden() {
