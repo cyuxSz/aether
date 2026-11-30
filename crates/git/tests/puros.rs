@@ -5,7 +5,7 @@ use aether_git::{
     validar_hilo, validar_rama,
 };
 
-// ---------- Criterio 1: validación ----------
+// ---------- validación ----------
 
 #[test]
 fn validar_rama_acepta_nombres_normales() {
@@ -51,7 +51,7 @@ fn validar_hilo_solo_permite_ascii_seguro() {
     ));
 }
 
-// ---------- Criterio 3: parser de diff ----------
+// ---------- parser de diff ----------
 
 const DIFF_FIJO: &str = "\
 diff --git a/src/main.rs b/src/main.rs
@@ -247,7 +247,7 @@ fn parsear_diff_binarios() {
     assert_eq!(bin.estado, EstadoArchivo::Modificado);
 }
 
-// ---------- Criterio 8: argumentos de gh pr create ----------
+// ---------- argumentos de gh pr create ----------
 
 fn opciones() -> OpcionesPr {
     OpcionesPr {

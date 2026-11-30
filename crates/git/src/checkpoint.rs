@@ -121,7 +121,7 @@ impl Repo {
     /// ignorados que no estaban. No toca HEAD, ramas ni el índice del usuario.
     ///
     /// Atención: es destructivo. Borra los archivos no ignorados creados después de la
-    /// instantánea; el llamador (core, L3) debe guardar un checkpoint antes de restaurar.
+    /// instantánea; el llamador debe guardar un checkpoint antes de restaurar.
     pub fn restaurar_checkpoint(&self, cp: &Checkpoint) -> Result<(), GitError> {
         if cp.commit.is_empty() || !cp.commit.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(GitError::ArgumentoInvalido(format!(

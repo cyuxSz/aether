@@ -55,7 +55,7 @@ fn leer(p: &Path) -> String {
     fs::read_to_string(p).unwrap()
 }
 
-// ---------- Criterio 2: worktrees ----------
+// ---------- worktrees ----------
 
 #[test]
 fn abrir_falla_fuera_de_un_repo() {
@@ -144,7 +144,7 @@ fn crear_worktree_rechaza_argumentos_con_guion() {
     assert_eq!(repo.listar_worktrees().unwrap().len(), 1);
 }
 
-// ---------- Criterio 9: errores con stderr ----------
+// ---------- errores con stderr ----------
 
 #[test]
 fn error_de_git_incluye_stderr() {
@@ -163,7 +163,7 @@ fn error_de_git_incluye_stderr() {
     }
 }
 
-// ---------- Criterio 4: diff del worktree contra una base ----------
+// ---------- diff del worktree contra una base ----------
 
 #[test]
 fn diff_incluye_sin_seguimiento_respeta_gitignore_y_no_toca_el_indice() {
@@ -203,7 +203,7 @@ fn diff_rechaza_base_con_guion() {
     ));
 }
 
-// ---------- Criterios 5 y 6: checkpoints con refs ocultas ----------
+// ---------- checkpoints con refs ocultas ----------
 
 #[test]
 fn checkpoint_guarda_ref_oculta_sin_tocar_indice_ni_rama() {
@@ -352,7 +352,7 @@ fn checkpoint_rechaza_hilo_invalido() {
     }
 }
 
-// ---------- Criterio 7: commit y push de la rama del hilo ----------
+// ---------- commit y push de la rama del hilo ----------
 
 #[test]
 fn commit_y_push_de_la_rama_del_hilo() {

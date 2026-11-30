@@ -1,5 +1,5 @@
 //! Operaciones git del harness por hilo: worktrees, diff, checkpoints en refs ocultas y
-//! commit/push/PR, con el CLI `git`/`gh` del sistema (ver `.factory/spec.md`).
+//! commit/push/PR, con el CLI `git`/`gh` del sistema.
 
 mod checkpoint;
 mod comando;
