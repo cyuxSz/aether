@@ -1,0 +1,427 @@
+//! Tests de integración contra repos temporales reales (CLI `git` del sistema, sin red).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use aether_git::{EstadoArchivo, GitError, Repo};
+use tempfile::TempDir;
+
+// ---------- utilidades ----------
+
+/// Corre git en `dir`, exige éxito y devuelve stdout sin espacios al final.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let salida = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("git en PATH");
+    assert!(
+        salida.status.success(),
+        "git {args:?} falló: {}",
+        String::from_utf8_lossy(&salida.stderr)
+    );
+    String::from_utf8_lossy(&salida.stdout)
+        .trim_end()
+        .to_string()
+}
+
+/// Repo con rama `main`, identidad local, sin firma ni autocrlf, `.gitignore` con `build/`
+/// y un primer commit con `a.txt` = "uno".
+fn repo_temporal() -> (TempDir, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let raiz = tmp.path().join("repo");
+    fs::create_dir(&raiz).unwrap();
+    git(&raiz, &["init", "-q", "--initial-branch=main"]);
+    for (k, v) in [
+        ("user.name", "Prueba"),
+        ("user.email", "prueba@example.com"),
+        ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
+    ] {
+        git(&raiz, &["config", k, v]);
+    }
+    fs::write(raiz.join(".gitignore"), "build/\n").unwrap();
+    fs::write(raiz.join("a.txt"), "uno").unwrap();
+    git(&raiz, &["add", "-A"]);
+    git(&raiz, &["commit", "-q", "-m", "inicial"]);
+    (tmp, raiz)
+}
+
+fn leer(p: &Path) -> String {
+    fs::read_to_string(p).unwrap()
+}
+
+// ---------- Criterio 2: worktrees ----------
+
+#[test]
+fn abrir_falla_fuera_de_un_repo() {
+    let tmp = TempDir::new().unwrap();
+    assert!(Repo::abrir(tmp.path()).is_err());
+}
+
+#[test]
+fn crear_listar_y_eliminar_worktree() {
+    let (tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let ruta = tmp.path().join("wt-uno");
+
+    let wt = repo.crear_worktree("hilo/uno", "main", &ruta).unwrap();
+    assert_eq!(wt.rama.as_deref(), Some("hilo/uno"));
+    assert!(ruta.join("a.txt").exists());
+    assert_eq!(
+        git(&ruta, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "hilo/uno"
+    );
+    assert_eq!(
+        git(&ruta, &["rev-parse", "HEAD"]),
+        git(&raiz, &["rev-parse", "main"])
+    );
+
+    let lista = repo.listar_worktrees().unwrap();
+    assert_eq!(lista.len(), 2, "principal + hilo: {lista:#?}");
+    let del_hilo = lista
+        .iter()
+        .find(|w| w.rama.as_deref() == Some("hilo/uno"))
+        .expect("worktree del hilo listado");
+    assert_eq!(del_hilo.ruta.file_name().unwrap(), "wt-uno");
+    assert_eq!(
+        del_hilo.head.as_deref(),
+        Some(git(&raiz, &["rev-parse", "main"]).as_str())
+    );
+    assert!(lista.iter().any(|w| w.rama.as_deref() == Some("main")));
+
+    repo.eliminar_worktree(&ruta, false).unwrap();
+    assert!(!ruta.exists());
+    assert_eq!(repo.listar_worktrees().unwrap().len(), 1);
+}
+
+#[test]
+fn eliminar_worktree_sucio_requiere_forzar() {
+    let (tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let ruta = tmp.path().join("wt-sucio");
+    repo.crear_worktree("hilo/sucio", "main", &ruta).unwrap();
+    fs::write(ruta.join("a.txt"), "cambiado").unwrap();
+
+    match repo.eliminar_worktree(&ruta, false) {
+        Err(GitError::Comando { stderr, .. }) => assert!(!stderr.trim().is_empty()),
+        otro => panic!("sin forzar debería fallar con Comando, fue {otro:?}"),
+    }
+    assert!(ruta.exists());
+
+    repo.eliminar_worktree(&ruta, true).unwrap();
+    assert!(!ruta.exists());
+}
+
+#[test]
+fn crear_worktree_rechaza_argumentos_con_guion() {
+    let (tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let ruta = tmp.path().join("wt-x");
+
+    for (rama, base) in [
+        ("--force", "main"),
+        ("hilo/x", "--orphan"),
+        ("a..b", "main"),
+    ] {
+        assert!(
+            matches!(
+                repo.crear_worktree(rama, base, &ruta),
+                Err(GitError::ArgumentoInvalido(_))
+            ),
+            "rama={rama:?} base={base:?}"
+        );
+    }
+    assert!(matches!(
+        repo.crear_worktree("hilo/x", "main", Path::new("-ruta")),
+        Err(GitError::ArgumentoInvalido(_))
+    ));
+    assert!(!ruta.exists());
+    assert_eq!(repo.listar_worktrees().unwrap().len(), 1);
+}
+
+// ---------- Criterio 9: errores con stderr ----------
+
+#[test]
+fn error_de_git_incluye_stderr() {
+    let (tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let err = repo
+        .eliminar_worktree(&tmp.path().join("no-existe"), false)
+        .unwrap_err();
+    match &err {
+        GitError::Comando { stderr, .. } => {
+            let s = stderr.trim();
+            assert!(!s.is_empty());
+            assert!(err.to_string().contains(s), "Display sin stderr: {err}");
+        }
+        otro => panic!("esperaba Comando, fue {otro:?}"),
+    }
+}
+
+// ---------- Criterio 4: diff del worktree contra una base ----------
+
+#[test]
+fn diff_incluye_sin_seguimiento_respeta_gitignore_y_no_toca_el_indice() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+
+    fs::write(raiz.join("a.txt"), "dos").unwrap();
+    fs::write(raiz.join("nuevo.txt"), "hola\n").unwrap();
+    fs::create_dir(raiz.join("build")).unwrap();
+    fs::write(raiz.join("build").join("x.log"), "ignorado").unwrap();
+    let estado_antes = git(&raiz, &["status", "--porcelain"]);
+
+    let archivos = repo.diff("main").unwrap();
+    let mut rutas: Vec<&str> = archivos.iter().map(|a| a.ruta.as_str()).collect();
+    rutas.sort();
+    assert_eq!(rutas, ["a.txt", "nuevo.txt"]);
+
+    let a = archivos.iter().find(|a| a.ruta == "a.txt").unwrap();
+    assert_eq!(a.estado, EstadoArchivo::Modificado);
+    assert_eq!((a.anadidas, a.borradas), (1, 1));
+    let n = archivos.iter().find(|a| a.ruta == "nuevo.txt").unwrap();
+    assert_eq!(n.estado, EstadoArchivo::Anadido);
+    assert_eq!((n.anadidas, n.borradas), (1, 0));
+
+    // El índice del usuario no cambió: nuevo.txt sigue sin seguimiento.
+    assert_eq!(git(&raiz, &["status", "--porcelain"]), estado_antes);
+    assert_eq!(git(&raiz, &["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
+fn diff_rechaza_base_con_guion() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    assert!(matches!(
+        repo.diff("--output=x"),
+        Err(GitError::ArgumentoInvalido(_))
+    ));
+}
+
+// ---------- Criterios 5 y 6: checkpoints con refs ocultas ----------
+
+#[test]
+fn checkpoint_guarda_ref_oculta_sin_tocar_indice_ni_rama() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+
+    fs::write(raiz.join("a.txt"), "dos").unwrap();
+    fs::write(raiz.join("nuevo.txt"), "n").unwrap();
+    fs::create_dir(raiz.join("build")).unwrap();
+    fs::write(raiz.join("build").join("x.log"), "ignorado").unwrap();
+
+    let head_antes = git(&raiz, &["rev-parse", "HEAD"]);
+    let estado_antes = git(&raiz, &["status", "--porcelain"]);
+
+    let cp = repo.guardar_checkpoint("h1").unwrap();
+    assert_eq!(cp.hilo, "h1");
+    assert_eq!(cp.numero, 1);
+    assert_eq!(cp.referencia, "refs/aether/checkpoints/h1/1");
+    assert_eq!(git(&raiz, &["rev-parse", &cp.referencia]), cp.commit);
+
+    // Contenido de la instantánea: incluye sin seguimiento, excluye ignorados.
+    let arbol = git(&raiz, &["ls-tree", "-r", "--name-only", &cp.commit]);
+    let mut nombres: Vec<&str> = arbol.lines().collect();
+    nombres.sort();
+    assert_eq!(nombres, [".gitignore", "a.txt", "nuevo.txt"]);
+    assert_eq!(
+        git(&raiz, &["show", &format!("{}:a.txt", cp.commit)]),
+        "dos"
+    );
+
+    // Nada cambió para el usuario.
+    assert_eq!(git(&raiz, &["rev-parse", "HEAD"]), head_antes);
+    assert_eq!(git(&raiz, &["rev-parse", "refs/heads/main"]), head_antes);
+    assert_eq!(git(&raiz, &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(git(&raiz, &["status", "--porcelain"]), estado_antes);
+    assert_eq!(git(&raiz, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(
+        git(
+            &raiz,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"]
+        ),
+        "refs/heads/main"
+    );
+}
+
+#[test]
+fn checkpoints_se_numeran_y_listan_en_orden_numerico_por_hilo() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+
+    let c1 = repo.guardar_checkpoint("h").unwrap();
+    fs::write(raiz.join("a.txt"), "dos").unwrap();
+    let c2 = repo.guardar_checkpoint("h").unwrap();
+    assert_eq!((c1.numero, c2.numero), (1, 2));
+
+    // Un ref 10 puesto a mano: el siguiente es 11 y el orden es numérico, no lexicográfico.
+    git(
+        &raiz,
+        &["update-ref", "refs/aether/checkpoints/h/10", &c2.commit],
+    );
+    let c11 = repo.guardar_checkpoint("h").unwrap();
+    assert_eq!(c11.numero, 11);
+
+    // Otro hilo con prefijo parecido no se mezcla.
+    repo.guardar_checkpoint("h2").unwrap();
+
+    let lista = repo.listar_checkpoints("h").unwrap();
+    let numeros: Vec<u32> = lista.iter().map(|c| c.numero).collect();
+    assert_eq!(numeros, [1, 2, 10, 11]);
+    assert!(lista.iter().all(|c| c.hilo == "h"));
+    assert_eq!(repo.listar_checkpoints("h2").unwrap().len(), 1);
+    assert!(
+        repo.listar_checkpoints("sin-checkpoints")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn restaurar_checkpoint_devuelve_el_arbol_de_trabajo() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+
+    fs::write(raiz.join("a.txt"), "dos").unwrap();
+    fs::write(raiz.join("nuevo.txt"), "n").unwrap();
+    fs::create_dir(raiz.join("build")).unwrap();
+    fs::write(raiz.join("build").join("x.log"), "ignorado").unwrap();
+    let head = git(&raiz, &["rev-parse", "HEAD"]);
+    let cp = repo.guardar_checkpoint("h1").unwrap();
+    let estado_cp = git(&raiz, &["status", "--porcelain"]);
+
+    // El agente sigue trabajando.
+    fs::write(raiz.join("a.txt"), "tres").unwrap();
+    fs::remove_file(raiz.join("nuevo.txt")).unwrap();
+    fs::write(raiz.join("otro.txt"), "despues").unwrap();
+    fs::create_dir(raiz.join("sub")).unwrap();
+    fs::write(raiz.join("sub").join("z.txt"), "z").unwrap();
+
+    repo.restaurar_checkpoint(&cp).unwrap();
+
+    assert_eq!(leer(&raiz.join("a.txt")), "dos");
+    assert_eq!(leer(&raiz.join("nuevo.txt")), "n");
+    assert!(!raiz.join("otro.txt").exists());
+    assert!(!raiz.join("sub").join("z.txt").exists());
+    assert_eq!(leer(&raiz.join("build").join("x.log")), "ignorado");
+    assert_eq!(git(&raiz, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&raiz, &["status", "--porcelain"]), estado_cp);
+    assert_eq!(git(&raiz, &["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
+fn checkpoint_en_worktree_de_hilo() {
+    let (tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let ruta = tmp.path().join("wt-cp");
+    repo.crear_worktree("hilo/cp", "main", &ruta).unwrap();
+    let wt = Repo::abrir(&ruta).unwrap();
+
+    fs::write(ruta.join("a.txt"), "en el hilo").unwrap();
+    let cp = wt.guardar_checkpoint("hcp").unwrap();
+    assert_eq!(
+        git(&ruta, &["show", &format!("{}:a.txt", cp.commit)]),
+        "en el hilo"
+    );
+    // La rama del hilo y main no avanzan.
+    assert_eq!(
+        git(&ruta, &["rev-parse", "HEAD"]),
+        git(&raiz, &["rev-parse", "main"])
+    );
+    assert_eq!(leer(&raiz.join("a.txt")), "uno");
+}
+
+#[test]
+fn checkpoint_rechaza_hilo_invalido() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    for malo in ["-h", "a/b", "", "a..b"] {
+        assert!(matches!(
+            repo.guardar_checkpoint(malo),
+            Err(GitError::ArgumentoInvalido(_))
+        ));
+        assert!(matches!(
+            repo.listar_checkpoints(malo),
+            Err(GitError::ArgumentoInvalido(_))
+        ));
+    }
+}
+
+// ---------- Criterio 7: commit y push de la rama del hilo ----------
+
+#[test]
+fn commit_y_push_de_la_rama_del_hilo() {
+    let (tmp, raiz) = repo_temporal();
+    let remoto = tmp.path().join("remoto.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", remoto.to_str().unwrap()],
+    );
+    git(
+        &raiz,
+        &["remote", "add", "origen", remoto.to_str().unwrap()],
+    );
+
+    let repo = Repo::abrir(&raiz).unwrap();
+    let ruta = tmp.path().join("wt-push");
+    repo.crear_worktree("hilo/push", "main", &ruta).unwrap();
+    let wt = Repo::abrir(&ruta).unwrap();
+    let main_antes = git(&raiz, &["rev-parse", "main"]);
+
+    fs::write(ruta.join("a.txt"), "cambio del hilo").unwrap();
+    fs::write(ruta.join("nuevo.txt"), "nuevo").unwrap();
+    let sha = wt.commit_todo("-mensaje que empieza con guion").unwrap();
+
+    assert_eq!(git(&ruta, &["rev-parse", "HEAD"]), sha);
+    assert_eq!(
+        git(&ruta, &["log", "-1", "--format=%s"]),
+        "-mensaje que empieza con guion"
+    );
+    assert_eq!(git(&ruta, &["status", "--porcelain"]), "");
+    assert_eq!(git(&raiz, &["rev-parse", "main"]), main_antes);
+
+    wt.push("origen", "hilo/push").unwrap();
+    assert_eq!(git(&remoto, &["rev-parse", "refs/heads/hilo/push"]), sha);
+    assert_eq!(
+        git(
+            &ruta,
+            &["rev-parse", "--abbrev-ref", "hilo/push@{upstream}"]
+        ),
+        "origen/hilo/push"
+    );
+}
+
+#[test]
+fn commit_y_push_rechazan_entradas_invalidas() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    fs::write(raiz.join("a.txt"), "x").unwrap();
+
+    assert!(matches!(
+        repo.commit_todo("  "),
+        Err(GitError::ArgumentoInvalido(_))
+    ));
+    assert!(matches!(
+        repo.push("-x", "main"),
+        Err(GitError::ArgumentoInvalido(_))
+    ));
+    assert!(matches!(
+        repo.push("origen", "--all"),
+        Err(GitError::ArgumentoInvalido(_))
+    ));
+    // Nada se commiteó.
+    assert_eq!(git(&raiz, &["rev-list", "--count", "HEAD"]), "1");
+}
+
+#[test]
+fn commit_sin_cambios_es_error() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    assert!(repo.commit_todo("nada").is_err());
+    assert_eq!(git(&raiz, &["rev-list", "--count", "HEAD"]), "1");
+}

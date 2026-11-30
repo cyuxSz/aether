@@ -19,3 +19,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[workspace.dependencies]
+tempfile = "3"
+thiserror = "2"
