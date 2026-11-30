@@ -1,0 +1,439 @@
+//! Tests del almacen SQLite y la suscripcion (lote L1, criterios 4-8).
+
+use std::path::PathBuf;
+use std::sync::mpsc::TryRecvError;
+
+use aether_core::almacen::{Almacen, ErrorAlmacen};
+use aether_core::dominio::{EstadoAprobacion, EstadoTurno, Hilo, Instante, Mensaje, Rol};
+use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
+use aether_core::orquestador::{Comando, ErrorDecision, Evento};
+
+const T0: Instante = Instante(1_700_000_000_000);
+const T1: Instante = Instante(1_700_000_001_000);
+const T2: Instante = Instante(1_700_000_002_000);
+
+/// Ruta temporal unica por test; borra restos de corridas previas (incluye -wal/-shm).
+struct BdTemporal(PathBuf);
+
+impl BdTemporal {
+    fn nueva(nombre: &str) -> Self {
+        let ruta =
+            std::env::temp_dir().join(format!("aether-core-{}-{}.db", std::process::id(), nombre));
+        let bd = BdTemporal(ruta);
+        bd.limpiar();
+        bd
+    }
+
+    fn limpiar(&self) {
+        for sufijo in ["", "-wal", "-shm"] {
+            let mut r = self.0.clone().into_os_string();
+            r.push(sufijo);
+            let _ = std::fs::remove_file(r);
+        }
+    }
+}
+
+impl Drop for BdTemporal {
+    fn drop(&mut self) {
+        self.limpiar();
+    }
+}
+
+struct Ids {
+    proyecto: ProyectoId,
+    hilo: HiloId,
+    turno: TurnoId,
+    aprobacion: AprobacionId,
+    m_usuario: MensajeId,
+    m_asistente: MensajeId,
+}
+
+/// Proyecto + hilo + mensaje de usuario + turno + salida + aprobacion pendiente.
+fn poblar(almacen: &mut Almacen) -> Ids {
+    let ids = Ids {
+        proyecto: ProyectoId::nuevo(),
+        hilo: HiloId::nuevo(),
+        turno: TurnoId::nuevo(),
+        aprobacion: AprobacionId::nuevo(),
+        m_usuario: MensajeId::nuevo(),
+        m_asistente: MensajeId::nuevo(),
+    };
+    let comandos = [
+        Comando::CrearProyecto {
+            id: ids.proyecto,
+            nombre: "aether".into(),
+            ruta: "C:/proyectos/aether".into(),
+        },
+        Comando::CrearHilo {
+            id: ids.hilo,
+            proyecto: ids.proyecto,
+            titulo: "Primer hilo".into(),
+            proveedor: "claude".into(),
+        },
+        Comando::EnviarMensajeUsuario {
+            id: ids.m_usuario,
+            hilo: ids.hilo,
+            contenido: "hola".into(),
+        },
+        Comando::IniciarTurno {
+            id: ids.turno,
+            hilo: ids.hilo,
+        },
+    ];
+    for c in comandos {
+        almacen.ejecutar(c, T0).expect("comando valido");
+    }
+    almacen
+        .ejecutar(
+            Comando::AgregarSalidaAsistente {
+                id: ids.m_asistente,
+                turno: ids.turno,
+                contenido: "listo".into(),
+            },
+            T1,
+        )
+        .unwrap();
+    almacen
+        .ejecutar(
+            Comando::PedirAprobacion {
+                id: ids.aprobacion,
+                turno: ids.turno,
+                descripcion: "Ejecutar cargo test".into(),
+            },
+            T1,
+        )
+        .unwrap();
+    ids
+}
+
+// ---------- Criterio 4: abrir, WAL y migraciones ----------
+
+#[test]
+fn en_memoria_aplica_migraciones() {
+    let almacen = Almacen::en_memoria().unwrap();
+    assert_eq!(almacen.version_esquema().unwrap(), 1);
+    assert!(almacen.listar_proyectos().unwrap().is_empty());
+    assert!(almacen.eventos_desde(0).unwrap().is_empty());
+}
+
+#[test]
+fn archivo_usa_wal_y_migrar_dos_veces_no_falla() {
+    let bd = BdTemporal::nueva("wal");
+    {
+        let almacen = Almacen::abrir(&bd.0).unwrap();
+        assert_eq!(almacen.modo_diario().unwrap().to_lowercase(), "wal");
+        assert_eq!(almacen.version_esquema().unwrap(), 1);
+    }
+    let almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(almacen.version_esquema().unwrap(), 1);
+    assert_eq!(almacen.modo_diario().unwrap().to_lowercase(), "wal");
+}
+
+// ---------- Criterio 5: log de eventos append-only ----------
+
+#[test]
+fn commit_agrega_eventos_con_seq_creciente_y_json_decodificable() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let proyecto = ProyectoId::nuevo();
+    let confirmados = almacen
+        .ejecutar(
+            Comando::CrearProyecto {
+                id: proyecto,
+                nombre: "aether".into(),
+                ruta: "C:/a".into(),
+            },
+            T0,
+        )
+        .unwrap();
+    assert_eq!(confirmados.len(), 1);
+    assert_eq!(confirmados[0].creado, T0);
+    assert_eq!(confirmados[0].evento.tipo(), "proyecto_creado");
+
+    let hilo = HiloId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::CrearHilo {
+                id: hilo,
+                proyecto,
+                titulo: "h".into(),
+                proveedor: "claude".into(),
+            },
+            T1,
+        )
+        .unwrap();
+
+    let todos = almacen.eventos_desde(0).unwrap();
+    assert_eq!(todos.len(), 2);
+    assert!(todos[0].seq < todos[1].seq, "seq creciente");
+    assert_eq!(
+        todos[0], confirmados[0],
+        "lo leido coincide con lo confirmado"
+    );
+    assert_eq!(todos[1].evento.tipo(), "hilo_creado");
+    assert_eq!(todos[1].creado, T1);
+
+    let despues = almacen.eventos_desde(todos[0].seq).unwrap();
+    assert_eq!(despues.len(), 1);
+    assert_eq!(despues[0].seq, todos[1].seq);
+}
+
+// ---------- Criterio 5: transaccion atomica ----------
+
+#[test]
+fn commit_es_atomico_si_falla_una_proyeccion() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let rx = almacen.suscribir();
+    let estado_antes = almacen.estado().clone();
+    let proyecto = ProyectoId::nuevo();
+    let eventos = vec![
+        Evento::ProyectoCreado {
+            proyecto: aether_core::dominio::Proyecto {
+                id: proyecto,
+                nombre: "aether".into(),
+                ruta: "C:/a".into(),
+            },
+        },
+        // Mensaje en un hilo que no existe: viola la llave foranea.
+        Evento::MensajeAgregado {
+            mensaje: Mensaje {
+                id: MensajeId::nuevo(),
+                hilo: HiloId::nuevo(),
+                turno: None,
+                rol: Rol::Usuario,
+                contenido: "huerfano".into(),
+                creado: T0,
+            },
+        },
+    ];
+    let resultado = almacen.commit(eventos, T0);
+    assert!(resultado.is_err(), "el lote debe fallar completo");
+    assert!(almacen.eventos_desde(0).unwrap().is_empty(), "sin eventos");
+    assert!(
+        almacen.listar_proyectos().unwrap().is_empty(),
+        "sin proyeccion"
+    );
+    assert_eq!(almacen.estado(), &estado_antes, "estado en memoria intacto");
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty), "sin notificacion");
+}
+
+#[test]
+fn mensaje_con_id_duplicado_revierte_el_lote() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+    let n_eventos = almacen.eventos_desde(0).unwrap().len();
+    let repetido = Mensaje {
+        id: ids.m_usuario,
+        hilo: ids.hilo,
+        turno: None,
+        rol: Rol::Usuario,
+        contenido: "otra vez".into(),
+        creado: T2,
+    };
+    let resultado = almacen.commit(vec![Evento::MensajeAgregado { mensaje: repetido }], T2);
+    assert!(resultado.is_err());
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), n_eventos);
+    assert_eq!(almacen.mensajes_de_hilo(ids.hilo).unwrap().len(), 2);
+}
+
+#[test]
+fn comando_invalido_devuelve_error_de_decision_y_no_escribe() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+    let n_eventos = almacen.eventos_desde(0).unwrap().len();
+    let e = almacen
+        .ejecutar(
+            Comando::IniciarTurno {
+                id: TurnoId::nuevo(),
+                hilo: ids.hilo,
+            },
+            T2,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            ErrorAlmacen::Decision(ErrorDecision::TurnoActivoEnHilo { .. })
+        ),
+        "{e:?}"
+    );
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), n_eventos);
+}
+
+// ---------- Criterio 6: consultas ----------
+
+#[test]
+fn consultas_de_proyectos_hilos_mensajes_y_turno_activo() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+
+    let proyectos = almacen.listar_proyectos().unwrap();
+    assert_eq!(proyectos.len(), 1);
+    assert_eq!(proyectos[0].id, ids.proyecto);
+    assert_eq!(proyectos[0].nombre, "aether");
+    assert_eq!(proyectos[0].ruta, "C:/proyectos/aether");
+
+    let segundo = HiloId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::CrearHilo {
+                id: segundo,
+                proyecto: ids.proyecto,
+                titulo: "Segundo".into(),
+                proveedor: "opencode".into(),
+            },
+            T2,
+        )
+        .unwrap();
+    let hilos: Vec<Hilo> = almacen.hilos_de_proyecto(ids.proyecto).unwrap();
+    assert_eq!(
+        hilos.iter().map(|h| h.id).collect::<Vec<_>>(),
+        vec![ids.hilo, segundo],
+        "orden de creacion"
+    );
+    assert_eq!(hilos[1].proveedor, "opencode");
+    assert!(
+        almacen
+            .hilos_de_proyecto(ProyectoId::nuevo())
+            .unwrap()
+            .is_empty()
+    );
+
+    let mensajes = almacen.mensajes_de_hilo(ids.hilo).unwrap();
+    assert_eq!(mensajes.len(), 2);
+    assert_eq!(mensajes[0].id, ids.m_usuario);
+    assert_eq!(mensajes[0].rol, Rol::Usuario);
+    assert_eq!(mensajes[0].turno, None);
+    assert_eq!(mensajes[0].creado, T0);
+    assert_eq!(mensajes[1].id, ids.m_asistente);
+    assert_eq!(mensajes[1].rol, Rol::Asistente);
+    assert_eq!(mensajes[1].turno, Some(ids.turno));
+    assert_eq!(mensajes[1].contenido, "listo");
+    assert!(almacen.mensajes_de_hilo(segundo).unwrap().is_empty());
+
+    let activo = almacen
+        .turno_activo(ids.hilo)
+        .unwrap()
+        .expect("turno activo");
+    assert_eq!(activo.id, ids.turno);
+    assert_eq!(activo.estado, EstadoTurno::EsperandoAprobacion);
+    assert!(almacen.turno_activo(segundo).unwrap().is_none());
+
+    almacen
+        .ejecutar(Comando::CancelarTurno { turno: ids.turno }, T2)
+        .unwrap();
+    assert!(almacen.turno_activo(ids.hilo).unwrap().is_none());
+}
+
+// ---------- Criterio 7: reabrir conserva el estado ----------
+
+#[test]
+fn reabrir_la_bd_conserva_proyecciones_estado_y_seq() {
+    let bd = BdTemporal::nueva("reabrir");
+    let (ids, ultimo_seq) = {
+        let mut almacen = Almacen::abrir(&bd.0).unwrap();
+        let ids = poblar(&mut almacen);
+        let ultimo = almacen.eventos_desde(0).unwrap().last().unwrap().seq;
+        (ids, ultimo)
+    };
+
+    let mut almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
+    assert_eq!(almacen.hilos_de_proyecto(ids.proyecto).unwrap().len(), 1);
+    assert_eq!(almacen.mensajes_de_hilo(ids.hilo).unwrap().len(), 2);
+    let activo = almacen.turno_activo(ids.hilo).unwrap().unwrap();
+    assert_eq!(activo.estado, EstadoTurno::EsperandoAprobacion);
+
+    // El estado en memoria se reconstruye desde las proyecciones.
+    let estado = almacen.estado();
+    assert!(estado.proyecto(ids.proyecto).is_some());
+    assert_eq!(estado.turno_activo(ids.hilo).map(|t| t.id), Some(ids.turno));
+    assert_eq!(
+        estado.aprobacion(ids.aprobacion).unwrap().estado,
+        EstadoAprobacion::Pendiente
+    );
+
+    // Las reglas siguen aplicando tras reabrir.
+    let e = almacen
+        .ejecutar(
+            Comando::IniciarTurno {
+                id: TurnoId::nuevo(),
+                hilo: ids.hilo,
+            },
+            T2,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            ErrorAlmacen::Decision(ErrorDecision::TurnoActivoEnHilo { .. })
+        ),
+        "{e:?}"
+    );
+    let confirmados = almacen
+        .ejecutar(
+            Comando::ResolverAprobacion {
+                id: ids.aprobacion,
+                aprobada: true,
+            },
+            T2,
+        )
+        .unwrap();
+    assert!(confirmados[0].seq > ultimo_seq, "seq continua tras reabrir");
+    let e = almacen
+        .ejecutar(
+            Comando::ResolverAprobacion {
+                id: ids.aprobacion,
+                aprobada: false,
+            },
+            T2,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            ErrorAlmacen::Decision(ErrorDecision::AprobacionYaResuelta { .. })
+        ),
+        "{e:?}"
+    );
+    drop(almacen);
+
+    // Y lo resuelto tambien persiste.
+    let almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(
+        almacen.estado().aprobacion(ids.aprobacion).unwrap().estado,
+        EstadoAprobacion::Aprobada
+    );
+    assert_eq!(
+        almacen.turno_activo(ids.hilo).unwrap().unwrap().estado,
+        EstadoTurno::Corriendo
+    );
+}
+
+// ---------- Criterio 8: suscripcion a eventos confirmados ----------
+
+#[test]
+fn suscriptores_reciben_eventos_confirmados_en_orden() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let rx1 = almacen.suscribir();
+    let rx2 = almacen.suscribir();
+    let rx_soltado = almacen.suscribir();
+    drop(rx_soltado);
+
+    let ids = poblar(&mut almacen);
+    let persistidos = almacen.eventos_desde(0).unwrap();
+
+    let recibidos1: Vec<_> = rx1.try_iter().collect();
+    let recibidos2: Vec<_> = rx2.try_iter().collect();
+    assert_eq!(recibidos1, persistidos, "mismo orden y seq que el log");
+    assert_eq!(recibidos2, persistidos);
+
+    // Un comando rechazado no notifica nada.
+    let _ = almacen.ejecutar(
+        Comando::IniciarTurno {
+            id: TurnoId::nuevo(),
+            hilo: ids.hilo,
+        },
+        T2,
+    );
+    assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));
+}

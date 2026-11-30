@@ -1,0 +1,659 @@
+//! Tests del dominio y del orquestador puro (lote L1, criterios 1-3).
+
+use aether_core::dominio::{
+    Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Instante, Mensaje, Rol, Turno,
+};
+use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
+use aether_core::orquestador::{Comando, ErrorDecision, Estado, Evento, aplicar, decidir};
+
+const T0: Instante = Instante(1_700_000_000_000);
+const T1: Instante = Instante(1_700_000_005_000);
+
+fn ejecutar(estado: &mut Estado, comando: Comando, ahora: Instante) -> Vec<Evento> {
+    let eventos = decidir(estado, &comando, ahora).expect("comando valido");
+    for evento in &eventos {
+        aplicar(estado, evento);
+    }
+    eventos
+}
+
+fn tipos(eventos: &[Evento]) -> Vec<&'static str> {
+    eventos.iter().map(Evento::tipo).collect()
+}
+
+/// Estado con un proyecto y un hilo.
+fn base() -> (Estado, ProyectoId, HiloId) {
+    let mut estado = Estado::default();
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    ejecutar(
+        &mut estado,
+        Comando::CrearProyecto {
+            id: proyecto,
+            nombre: "aether".into(),
+            ruta: "C:/proyectos/aether".into(),
+        },
+        T0,
+    );
+    ejecutar(
+        &mut estado,
+        Comando::CrearHilo {
+            id: hilo,
+            proyecto,
+            titulo: "Primer hilo".into(),
+            proveedor: "claude".into(),
+        },
+        T0,
+    );
+    (estado, proyecto, hilo)
+}
+
+/// Estado con un turno corriendo en el hilo base.
+fn con_turno() -> (Estado, HiloId, TurnoId) {
+    let (mut estado, _, hilo) = base();
+    let turno = TurnoId::nuevo();
+    ejecutar(&mut estado, Comando::IniciarTurno { id: turno, hilo }, T0);
+    (estado, hilo, turno)
+}
+
+/// Estado con un turno esperando una aprobacion pendiente.
+fn con_aprobacion() -> (Estado, HiloId, TurnoId, AprobacionId) {
+    let (mut estado, hilo, turno) = con_turno();
+    let aprobacion = AprobacionId::nuevo();
+    ejecutar(
+        &mut estado,
+        Comando::PedirAprobacion {
+            id: aprobacion,
+            turno,
+            descripcion: "Ejecutar cargo test".into(),
+        },
+        T0,
+    );
+    (estado, hilo, turno, aprobacion)
+}
+
+// ---------- Criterio 1: ids, tiempos y tipos de dominio ----------
+
+#[test]
+fn ids_son_uuid_v7_distintos_y_serializan_como_texto() {
+    let a = ProyectoId::nuevo();
+    let b = ProyectoId::nuevo();
+    assert_ne!(a, b);
+    let texto = a.to_string();
+    assert_eq!(texto.len(), 36, "formato con guiones: {texto}");
+    assert_eq!(&texto[14..15], "7", "debe ser UUID v7: {texto}");
+    assert_eq!(
+        serde_json::to_string(&a).unwrap(),
+        format!("\"{texto}\""),
+        "serde transparente"
+    );
+    let leido: ProyectoId = serde_json::from_str(&format!("\"{texto}\"")).unwrap();
+    assert_eq!(leido, a);
+    let parseado: ProyectoId = texto.parse().unwrap();
+    assert_eq!(parseado, a);
+    assert!("no-es-uuid".parse::<ProyectoId>().is_err());
+    for t in [
+        HiloId::nuevo().to_string(),
+        TurnoId::nuevo().to_string(),
+        MensajeId::nuevo().to_string(),
+        AprobacionId::nuevo().to_string(),
+    ] {
+        assert_eq!(&t[14..15], "7", "debe ser UUID v7: {t}");
+    }
+}
+
+#[test]
+fn instante_es_ms_utc_desde_epoch() {
+    let antes = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let ahora = Instante::ahora();
+    let despues = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(antes <= ahora.0 && ahora.0 <= despues);
+    assert_eq!(serde_json::to_string(&T0).unwrap(), "1700000000000");
+}
+
+#[test]
+fn tipos_de_dominio_hacen_roundtrip_json_con_estados_en_snake_case() {
+    let turno = Turno {
+        id: TurnoId::nuevo(),
+        hilo: HiloId::nuevo(),
+        estado: EstadoTurno::EsperandoAprobacion,
+        inicio: T0,
+        fin: None,
+    };
+    let json = serde_json::to_string(&turno).unwrap();
+    assert!(json.contains("\"esperando_aprobacion\""), "{json}");
+    assert_eq!(serde_json::from_str::<Turno>(&json).unwrap(), turno);
+
+    let mensaje = Mensaje {
+        id: MensajeId::nuevo(),
+        hilo: HiloId::nuevo(),
+        turno: Some(turno.id),
+        rol: Rol::Herramienta,
+        contenido: "salida".into(),
+        creado: T1,
+    };
+    let json = serde_json::to_string(&mensaje).unwrap();
+    assert!(json.contains("\"herramienta\""), "{json}");
+    assert_eq!(serde_json::from_str::<Mensaje>(&json).unwrap(), mensaje);
+
+    let aprobacion = Aprobacion {
+        id: AprobacionId::nuevo(),
+        turno: turno.id,
+        descripcion: "borrar archivo".into(),
+        estado: EstadoAprobacion::Pendiente,
+    };
+    let json = serde_json::to_string(&aprobacion).unwrap();
+    assert!(json.contains("\"pendiente\""), "{json}");
+    assert_eq!(
+        serde_json::from_str::<Aprobacion>(&json).unwrap(),
+        aprobacion
+    );
+
+    assert!(EstadoTurno::Completado.es_terminal());
+    assert!(EstadoTurno::Fallido.es_terminal());
+    assert!(EstadoTurno::Cancelado.es_terminal());
+    assert!(!EstadoTurno::Pendiente.es_terminal());
+    assert!(!EstadoTurno::Corriendo.es_terminal());
+    assert!(!EstadoTurno::EsperandoAprobacion.es_terminal());
+}
+
+#[test]
+fn eventos_serializan_con_campo_tipo() {
+    let (estado, _, hilo) = base();
+    let eventos = decidir(
+        &estado,
+        &Comando::IniciarTurno {
+            id: TurnoId::nuevo(),
+            hilo,
+        },
+        T0,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&eventos[0]).unwrap();
+    assert_eq!(json["tipo"], "turno_iniciado");
+    let vuelta: Evento = serde_json::from_value(json).unwrap();
+    assert_eq!(vuelta, eventos[0]);
+}
+
+// ---------- Criterio 2: decidir puro + aplicar ----------
+
+#[test]
+fn decidir_es_puro_y_determinista() {
+    let (estado, _, hilo) = con_turno();
+    let copia = estado.clone();
+    let comando = Comando::EnviarMensajeUsuario {
+        id: MensajeId::nuevo(),
+        hilo,
+        contenido: "hola".into(),
+    };
+    let a = decidir(&estado, &comando, T1).unwrap();
+    let b = decidir(&estado, &comando, T1).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(estado, copia, "decidir no muta el estado");
+}
+
+#[test]
+fn crear_proyecto_y_hilo_se_proyectan() {
+    let (estado, proyecto, hilo) = base();
+    let p = estado.proyecto(proyecto).expect("proyecto proyectado");
+    assert_eq!(p.nombre, "aether");
+    assert_eq!(p.ruta, "C:/proyectos/aether");
+    let h = estado.hilo(hilo).expect("hilo proyectado");
+    assert_eq!(h.proyecto, proyecto);
+    assert_eq!(h.titulo, "Primer hilo");
+    assert_eq!(h.proveedor, "claude");
+    assert_eq!(h.estado, EstadoHilo::Inactivo);
+}
+
+#[test]
+fn enviar_mensaje_de_usuario_produce_mensaje_agregado() {
+    let (estado, _, hilo) = base();
+    let id = MensajeId::nuevo();
+    let eventos = decidir(
+        &estado,
+        &Comando::EnviarMensajeUsuario {
+            id,
+            hilo,
+            contenido: "hola".into(),
+        },
+        T1,
+    )
+    .unwrap();
+    assert_eq!(
+        eventos,
+        vec![Evento::MensajeAgregado {
+            mensaje: Mensaje {
+                id,
+                hilo,
+                turno: None,
+                rol: Rol::Usuario,
+                contenido: "hola".into(),
+                creado: T1,
+            }
+        }]
+    );
+}
+
+#[test]
+fn flujo_de_turno_completo() {
+    let (mut estado, hilo, turno) = con_turno();
+    let t = estado.turno(turno).unwrap();
+    assert_eq!(t.estado, EstadoTurno::Corriendo);
+    assert_eq!(t.inicio, T0);
+    assert_eq!(t.fin, None);
+    assert_eq!(estado.hilo(hilo).unwrap().estado, EstadoHilo::Ocupado);
+    assert_eq!(estado.turno_activo(hilo).map(|t| t.id), Some(turno));
+
+    let salida = MensajeId::nuevo();
+    let eventos = ejecutar(
+        &mut estado,
+        Comando::AgregarSalidaAsistente {
+            id: salida,
+            turno,
+            contenido: "listo".into(),
+        },
+        T1,
+    );
+    assert_eq!(
+        eventos,
+        vec![Evento::MensajeAgregado {
+            mensaje: Mensaje {
+                id: salida,
+                hilo,
+                turno: Some(turno),
+                rol: Rol::Asistente,
+                contenido: "listo".into(),
+                creado: T1,
+            }
+        }]
+    );
+
+    let aprobacion = AprobacionId::nuevo();
+    let eventos = ejecutar(
+        &mut estado,
+        Comando::PedirAprobacion {
+            id: aprobacion,
+            turno,
+            descripcion: "Ejecutar cargo test".into(),
+        },
+        T1,
+    );
+    assert_eq!(tipos(&eventos), ["aprobacion_solicitada"]);
+    assert_eq!(
+        estado.turno(turno).unwrap().estado,
+        EstadoTurno::EsperandoAprobacion
+    );
+    assert_eq!(
+        estado.aprobacion(aprobacion).unwrap().estado,
+        EstadoAprobacion::Pendiente
+    );
+
+    let eventos = ejecutar(
+        &mut estado,
+        Comando::ResolverAprobacion {
+            id: aprobacion,
+            aprobada: true,
+        },
+        T1,
+    );
+    assert_eq!(tipos(&eventos), ["aprobacion_resuelta"]);
+    assert_eq!(
+        estado.aprobacion(aprobacion).unwrap().estado,
+        EstadoAprobacion::Aprobada
+    );
+    assert_eq!(estado.turno(turno).unwrap().estado, EstadoTurno::Corriendo);
+
+    let eventos = ejecutar(
+        &mut estado,
+        Comando::TerminarTurno { turno, exito: true },
+        T1,
+    );
+    assert_eq!(tipos(&eventos), ["turno_terminado"]);
+    let t = estado.turno(turno).unwrap();
+    assert_eq!(t.estado, EstadoTurno::Completado);
+    assert_eq!(t.fin, Some(T1));
+    assert_eq!(estado.hilo(hilo).unwrap().estado, EstadoHilo::Inactivo);
+    assert!(estado.turno_activo(hilo).is_none());
+}
+
+#[test]
+fn resolver_rechazando_devuelve_el_turno_a_corriendo() {
+    let (mut estado, _, turno, aprobacion) = con_aprobacion();
+    ejecutar(
+        &mut estado,
+        Comando::ResolverAprobacion {
+            id: aprobacion,
+            aprobada: false,
+        },
+        T1,
+    );
+    assert_eq!(
+        estado.aprobacion(aprobacion).unwrap().estado,
+        EstadoAprobacion::Rechazada
+    );
+    assert_eq!(estado.turno(turno).unwrap().estado, EstadoTurno::Corriendo);
+}
+
+#[test]
+fn terminar_sin_exito_marca_fallido() {
+    let (mut estado, hilo, turno) = con_turno();
+    ejecutar(
+        &mut estado,
+        Comando::TerminarTurno {
+            turno,
+            exito: false,
+        },
+        T1,
+    );
+    assert_eq!(estado.turno(turno).unwrap().estado, EstadoTurno::Fallido);
+    assert_eq!(estado.hilo(hilo).unwrap().estado, EstadoHilo::Inactivo);
+}
+
+#[test]
+fn cancelar_rechaza_aprobaciones_pendientes_y_termina_el_turno() {
+    let (mut estado, hilo, turno, aprobacion) = con_aprobacion();
+    let eventos = ejecutar(&mut estado, Comando::CancelarTurno { turno }, T1);
+    assert_eq!(tipos(&eventos), ["aprobacion_resuelta", "turno_terminado"]);
+    assert_eq!(
+        estado.aprobacion(aprobacion).unwrap().estado,
+        EstadoAprobacion::Rechazada
+    );
+    let t = estado.turno(turno).unwrap();
+    assert_eq!(t.estado, EstadoTurno::Cancelado);
+    assert_eq!(t.fin, Some(T1));
+    assert!(estado.turno_activo(hilo).is_none());
+}
+
+#[test]
+fn tras_terminar_se_puede_iniciar_otro_turno() {
+    let (mut estado, hilo, turno) = con_turno();
+    ejecutar(
+        &mut estado,
+        Comando::TerminarTurno { turno, exito: true },
+        T1,
+    );
+    let otro = TurnoId::nuevo();
+    ejecutar(&mut estado, Comando::IniciarTurno { id: otro, hilo }, T1);
+    assert_eq!(estado.turno_activo(hilo).map(|t| t.id), Some(otro));
+}
+
+// ---------- Criterio 3: reglas de validacion ----------
+
+fn error(estado: &Estado, comando: Comando) -> ErrorDecision {
+    decidir(estado, &comando, T1).expect_err("el comando debe rechazarse")
+}
+
+#[test]
+fn rechaza_proyecto_duplicado_o_con_campos_vacios() {
+    let (estado, proyecto, _) = base();
+    let e = error(
+        &estado,
+        Comando::CrearProyecto {
+            id: proyecto,
+            nombre: "otro".into(),
+            ruta: "C:/otro".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::ProyectoYaExiste { .. }), "{e:?}");
+    let e = error(
+        &estado,
+        Comando::CrearProyecto {
+            id: ProyectoId::nuevo(),
+            nombre: "  ".into(),
+            ruta: "C:/otro".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::NombreVacio { .. }), "{e:?}");
+    let e = error(
+        &estado,
+        Comando::CrearProyecto {
+            id: ProyectoId::nuevo(),
+            nombre: "otro".into(),
+            ruta: "".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::RutaVacia { .. }), "{e:?}");
+}
+
+#[test]
+fn rechaza_hilo_de_proyecto_inexistente_o_duplicado() {
+    let (estado, proyecto, hilo) = base();
+    let e = error(
+        &estado,
+        Comando::CrearHilo {
+            id: HiloId::nuevo(),
+            proyecto: ProyectoId::nuevo(),
+            titulo: "x".into(),
+            proveedor: "claude".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::ProyectoNoExiste { .. }), "{e:?}");
+    let e = error(
+        &estado,
+        Comando::CrearHilo {
+            id: hilo,
+            proyecto,
+            titulo: "x".into(),
+            proveedor: "claude".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::HiloYaExiste { .. }), "{e:?}");
+}
+
+#[test]
+fn rechaza_mensaje_vacio_o_en_hilo_inexistente() {
+    let (estado, _, hilo) = base();
+    let e = error(
+        &estado,
+        Comando::EnviarMensajeUsuario {
+            id: MensajeId::nuevo(),
+            hilo,
+            contenido: " \n ".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::ContenidoVacio { .. }), "{e:?}");
+    let e = error(
+        &estado,
+        Comando::EnviarMensajeUsuario {
+            id: MensajeId::nuevo(),
+            hilo: HiloId::nuevo(),
+            contenido: "hola".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::HiloNoExiste { .. }), "{e:?}");
+}
+
+#[test]
+fn rechaza_iniciar_turno_si_ya_hay_uno_activo_en_el_hilo() {
+    let (estado, hilo, _) = con_turno();
+    let e = error(
+        &estado,
+        Comando::IniciarTurno {
+            id: TurnoId::nuevo(),
+            hilo,
+        },
+    );
+    assert!(
+        matches!(e, ErrorDecision::TurnoActivoEnHilo { .. }),
+        "{e:?}"
+    );
+
+    let (estado, hilo, _, _) = con_aprobacion();
+    let e = error(
+        &estado,
+        Comando::IniciarTurno {
+            id: TurnoId::nuevo(),
+            hilo,
+        },
+    );
+    assert!(
+        matches!(e, ErrorDecision::TurnoActivoEnHilo { .. }),
+        "esperando aprobacion tambien cuenta como activo: {e:?}"
+    );
+}
+
+#[test]
+fn rechaza_turno_en_hilo_inexistente_o_con_id_duplicado() {
+    let (estado, _, _) = con_turno();
+    let e = error(
+        &estado,
+        Comando::IniciarTurno {
+            id: TurnoId::nuevo(),
+            hilo: HiloId::nuevo(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::HiloNoExiste { .. }), "{e:?}");
+
+    // Mismo id de turno en otro hilo del mismo proyecto.
+    let (mut estado2, proyecto, hilo) = base();
+    let turno = TurnoId::nuevo();
+    ejecutar(&mut estado2, Comando::IniciarTurno { id: turno, hilo }, T0);
+    let otro_hilo = HiloId::nuevo();
+    ejecutar(
+        &mut estado2,
+        Comando::CrearHilo {
+            id: otro_hilo,
+            proyecto,
+            titulo: "otro".into(),
+            proveedor: "claude".into(),
+        },
+        T0,
+    );
+    let e = error(
+        &estado2,
+        Comando::IniciarTurno {
+            id: turno,
+            hilo: otro_hilo,
+        },
+    );
+    assert!(matches!(e, ErrorDecision::TurnoYaExiste { .. }), "{e:?}");
+}
+
+#[test]
+fn rechaza_salida_o_aprobacion_si_el_turno_no_esta_corriendo() {
+    let (estado, _, turno, _) = con_aprobacion();
+    let e = error(
+        &estado,
+        Comando::AgregarSalidaAsistente {
+            id: MensajeId::nuevo(),
+            turno,
+            contenido: "x".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::TurnoNoCorriendo { .. }), "{e:?}");
+    let e = error(
+        &estado,
+        Comando::PedirAprobacion {
+            id: AprobacionId::nuevo(),
+            turno,
+            descripcion: "otra".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::TurnoNoCorriendo { .. }), "{e:?}");
+    let e = error(&estado, Comando::TerminarTurno { turno, exito: true });
+    assert!(matches!(e, ErrorDecision::TurnoNoCorriendo { .. }), "{e:?}");
+
+    let e = error(
+        &estado,
+        Comando::AgregarSalidaAsistente {
+            id: MensajeId::nuevo(),
+            turno: TurnoId::nuevo(),
+            contenido: "x".into(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::TurnoNoExiste { .. }), "{e:?}");
+}
+
+#[test]
+fn rechaza_resolver_aprobacion_inexistente_o_ya_resuelta() {
+    let (mut estado, _, _, aprobacion) = con_aprobacion();
+    let e = error(
+        &estado,
+        Comando::ResolverAprobacion {
+            id: AprobacionId::nuevo(),
+            aprobada: true,
+        },
+    );
+    assert!(
+        matches!(e, ErrorDecision::AprobacionNoExiste { .. }),
+        "{e:?}"
+    );
+
+    ejecutar(
+        &mut estado,
+        Comando::ResolverAprobacion {
+            id: aprobacion,
+            aprobada: true,
+        },
+        T1,
+    );
+    let e = error(
+        &estado,
+        Comando::ResolverAprobacion {
+            id: aprobacion,
+            aprobada: false,
+        },
+    );
+    assert!(
+        matches!(e, ErrorDecision::AprobacionYaResuelta { .. }),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn rechaza_aprobacion_con_id_duplicado() {
+    let (mut estado, _, turno, aprobacion) = con_aprobacion();
+    ejecutar(
+        &mut estado,
+        Comando::ResolverAprobacion {
+            id: aprobacion,
+            aprobada: true,
+        },
+        T1,
+    );
+    let e = error(
+        &estado,
+        Comando::PedirAprobacion {
+            id: aprobacion,
+            turno,
+            descripcion: "repetida".into(),
+        },
+    );
+    assert!(
+        matches!(e, ErrorDecision::AprobacionYaExiste { .. }),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn rechaza_terminar_o_cancelar_un_turno_ya_terminado() {
+    let (mut estado, _, turno) = con_turno();
+    ejecutar(
+        &mut estado,
+        Comando::TerminarTurno { turno, exito: true },
+        T1,
+    );
+    let e = error(&estado, Comando::CancelarTurno { turno });
+    assert!(matches!(e, ErrorDecision::TurnoYaTerminado { .. }), "{e:?}");
+    let e = error(
+        &estado,
+        Comando::TerminarTurno {
+            turno,
+            exito: false,
+        },
+    );
+    assert!(matches!(e, ErrorDecision::TurnoYaTerminado { .. }), "{e:?}");
+    let e = error(
+        &estado,
+        Comando::CancelarTurno {
+            turno: TurnoId::nuevo(),
+        },
+    );
+    assert!(matches!(e, ErrorDecision::TurnoNoExiste { .. }), "{e:?}");
+}
