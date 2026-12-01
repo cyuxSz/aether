@@ -1,1 +1,1 @@
-//! Pendiente: se implementa en su lote (ver docs/plan.md).
+//! Servidor HTTP/WebSocket opcional para usar Aether desde otros dispositivos (apagado por defecto).

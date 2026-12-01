@@ -1,1 +1,1 @@
-//! Pendiente: se implementa en su lote (ver docs/plan.md).
+//! Adaptadores de agentes (Claude Code, OpenCode y agentes ACP) sobre una interfaz común por capacidades.
