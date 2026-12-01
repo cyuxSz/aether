@@ -2,9 +2,9 @@
 
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::dominio::{
     Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje, Proyecto, Rol,
@@ -17,6 +17,9 @@ const VERSION_ESQUEMA: i64 = 1;
 
 /// Espera maxima por un lock de escritura ajeno al abrir/migrar.
 const ESPERA_BLOQUEO: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Capacidad de la cola de cada suscriptor; si se llena, el suscriptor se desconecta.
+pub const CAPACIDAD_SUSCRIPTOR: usize = 1024;
 
 const ESQUEMA_V1: &str = "
 CREATE TABLE eventos (
@@ -94,7 +97,9 @@ pub struct EventoConfirmado {
 pub struct Almacen {
     conn: Connection,
     estado: Estado,
-    suscriptores: Vec<Sender<EventoConfirmado>>,
+    /// `PRAGMA data_version` visto al cargar el estado o al ultimo commit propio.
+    data_version: i64,
+    suscriptores: Vec<SyncSender<EventoConfirmado>>,
 }
 
 impl Almacen {
@@ -102,8 +107,12 @@ impl Almacen {
     pub fn abrir(ruta: impl AsRef<Path>) -> Result<Self, ErrorAlmacen> {
         let conn = Connection::open(ruta)?;
         conn.busy_timeout(ESPERA_BLOQUEO)?;
-        // `journal_mode` devuelve una fila; se lee y se descarta.
-        conn.query_row("PRAGMA journal_mode = WAL", [], |f| f.get::<_, String>(0))?;
+        let modo: String = conn.query_row("PRAGMA journal_mode = WAL", [], |f| f.get(0))?;
+        if !modo.eq_ignore_ascii_case("wal") {
+            return Err(ErrorAlmacen::DatoInvalido(format!(
+                "no se pudo activar el modo WAL (modo actual: {modo})"
+            )));
+        }
         Self::iniciar(conn)
     }
 
@@ -115,10 +124,18 @@ impl Almacen {
     fn iniciar(mut conn: Connection) -> Result<Self, ErrorAlmacen> {
         conn.pragma_update(None, "foreign_keys", true)?;
         migrar(&mut conn)?;
-        let estado = cargar_estado(&conn)?;
+        // Una sola transaccion de lectura: version y estado salen del mismo snapshot.
+        let (data_version, estado) = {
+            let tx = conn.transaction()?;
+            let version = leer_data_version(&tx)?;
+            let estado = cargar_estado(&tx)?;
+            tx.finish()?;
+            (version, estado)
+        };
         Ok(Self {
             conn,
             estado,
+            data_version,
             suscriptores: Vec::new(),
         })
     }
@@ -133,9 +150,35 @@ impl Almacen {
         eventos: Vec<Evento>,
         ahora: Instante,
     ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
-        let mut nuevo_estado = self.estado.clone();
+        self.escribir(|_| Ok(eventos), ahora)
+    }
+
+    /// `decidir` + `commit`, ambos dentro de la misma transaccion de escritura.
+    pub fn ejecutar(
+        &mut self,
+        comando: Comando,
+        ahora: Instante,
+    ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
+        self.escribir(|estado| Ok(decidir(estado, &comando, ahora)?), ahora)
+    }
+
+    /// Toma el lock de escritura, refresca el estado si otra conexion escribio,
+    /// obtiene los eventos y los persiste con sus proyecciones.
+    fn escribir(
+        &mut self,
+        eventos: impl FnOnce(&Estado) -> Result<Vec<Evento>, ErrorAlmacen>,
+        ahora: Instante,
+    ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = leer_data_version(&tx)?;
+        if version != self.data_version {
+            self.estado = cargar_estado(&tx)?;
+            self.data_version = version;
+        }
+        let eventos = eventos(&self.estado)?;
         let mut confirmados = Vec::with_capacity(eventos.len());
-        let tx = self.conn.transaction()?;
         for evento in eventos {
             let json = serde_json::to_string(&evento)?;
             tx.execute(
@@ -144,7 +187,6 @@ impl Almacen {
             )?;
             let seq = tx.last_insert_rowid();
             proyectar(&tx, &evento)?;
-            aplicar(&mut nuevo_estado, &evento);
             confirmados.push(EventoConfirmado {
                 seq,
                 creado: ahora,
@@ -152,27 +194,27 @@ impl Almacen {
             });
         }
         tx.commit()?;
-        self.estado = nuevo_estado;
         for confirmado in &confirmados {
-            self.suscriptores
-                .retain(|s| s.send(confirmado.clone()).is_ok());
+            aplicar(&mut self.estado, &confirmado.evento);
+        }
+        for confirmado in &confirmados {
+            // Nunca bloquea: si la cola esta llena o el receptor se fue, se descarta al suscriptor.
+            self.suscriptores.retain(|s| {
+                !matches!(
+                    s.try_send(confirmado.clone()),
+                    Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
+                )
+            });
         }
         Ok(confirmados)
     }
 
-    /// `decidir` + `commit`.
-    pub fn ejecutar(
-        &mut self,
-        comando: Comando,
-        ahora: Instante,
-    ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
-        let eventos = decidir(&self.estado, &comando, ahora)?;
-        self.commit(eventos, ahora)
-    }
-
     /// Suscripcion en memoria a los eventos confirmados.
+    ///
+    /// La cola es acotada (`CAPACIDAD_SUSCRIPTOR`): un suscriptor que se atrasa
+    /// queda desconectado y debe ponerse al dia con `eventos_desde(seq)`.
     pub fn suscribir(&mut self) -> Receiver<EventoConfirmado> {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(CAPACIDAD_SUSCRIPTOR);
         self.suscriptores.push(tx);
         rx
     }
@@ -372,7 +414,14 @@ fn leer_proyectos(conn: &Connection) -> Result<Vec<Proyecto>, ErrorAlmacen> {
         .collect()
 }
 
+fn leer_data_version(conn: &Connection) -> Result<i64, ErrorAlmacen> {
+    Ok(conn.pragma_query_value(None, "data_version", |f| f.get(0))?)
+}
+
 /// Reconstruye el `Estado` desde las tablas proyectadas.
+///
+/// El llamador debe tener abierta una transaccion de lectura para que las
+/// cuatro consultas vean un solo snapshot.
 fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
     let proyectos = leer_proyectos(conn)?;
 
@@ -453,6 +502,21 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             )?;
         }
         Evento::MensajeAgregado { mensaje } => {
+            if let Some(turno) = mensaje.turno {
+                let hilo_turno: Option<String> = tx
+                    .query_row(
+                        "SELECT hilo FROM turnos WHERE id = ?1",
+                        params![turno.to_string()],
+                        |f| f.get(0),
+                    )
+                    .optional()?;
+                if hilo_turno.as_deref() != Some(mensaje.hilo.to_string().as_str()) {
+                    return Err(ErrorAlmacen::Inconsistente(format!(
+                        "el turno {turno} no pertenece al hilo {} del mensaje",
+                        mensaje.hilo
+                    )));
+                }
+            }
             tx.execute(
                 "INSERT INTO mensajes (id, hilo, turno, rol, contenido, creado)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -509,11 +573,12 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             estado,
         } => {
             let n = tx.execute(
-                "UPDATE aprobaciones SET estado = ?1 WHERE id = ?2 AND turno = ?3",
+                "UPDATE aprobaciones SET estado = ?1 WHERE id = ?2 AND turno = ?3 AND estado = ?4",
                 params![
                     estado.como_texto(),
                     aprobacion.to_string(),
-                    turno.to_string()
+                    turno.to_string(),
+                    EstadoAprobacion::Pendiente.como_texto()
                 ],
             )?;
             una_fila(n, "aprobacion resuelta")?;

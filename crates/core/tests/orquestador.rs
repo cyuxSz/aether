@@ -118,6 +118,20 @@ fn instante_es_ms_utc_desde_epoch() {
 }
 
 #[test]
+fn desde_system_time_usa_valores_fijos_y_signo_correcto() {
+    use std::time::{Duration, UNIX_EPOCH};
+    assert_eq!(Instante::desde_system_time(UNIX_EPOCH), Instante(0));
+    assert_eq!(
+        Instante::desde_system_time(UNIX_EPOCH + Duration::from_millis(1500)),
+        Instante(1500)
+    );
+    assert_eq!(
+        Instante::desde_system_time(UNIX_EPOCH - Duration::from_millis(1000)),
+        Instante(-1000)
+    );
+}
+
+#[test]
 fn tipos_de_dominio_hacen_roundtrip_json_con_estados_en_snake_case() {
     let turno = Turno {
         id: TurnoId::nuevo(),

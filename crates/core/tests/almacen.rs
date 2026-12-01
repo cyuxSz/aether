@@ -535,3 +535,154 @@ fn abrir_bd_migrada_no_toma_lock_de_escritura() {
     assert_eq!(almacen.version_esquema().unwrap(), 1);
     drop(tx);
 }
+
+// ---------- concurrencia entre conexiones, aprobaciones, mensajes y suscriptores ----------
+
+#[test]
+fn dos_almacenes_sobre_el_mismo_archivo_respetan_un_turno_por_hilo() {
+    let bd = BdTemporal::nueva("dos-almacenes");
+    let mut a = Almacen::abrir(&bd.0).unwrap();
+    let mut b = Almacen::abrir(&bd.0).unwrap();
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    a.ejecutar(
+        Comando::CrearProyecto {
+            id: proyecto,
+            nombre: "p".into(),
+            ruta: "C:/p".into(),
+        },
+        T0,
+    )
+    .unwrap();
+    a.ejecutar(
+        Comando::CrearHilo {
+            id: hilo,
+            proyecto,
+            titulo: "h".into(),
+            proveedor: "claude".into(),
+        },
+        T0,
+    )
+    .unwrap();
+    // `b` abrio antes de estas escrituras y su estado en memoria esta viejo.
+    a.ejecutar(
+        Comando::IniciarTurno {
+            id: TurnoId::nuevo(),
+            hilo,
+        },
+        T1,
+    )
+    .unwrap();
+    let e = b
+        .ejecutar(
+            Comando::IniciarTurno {
+                id: TurnoId::nuevo(),
+                hilo,
+            },
+            T2,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            ErrorAlmacen::Decision(ErrorDecision::TurnoActivoEnHilo { .. })
+        ),
+        "{e:?}"
+    );
+    assert_eq!(a.eventos_desde(0).unwrap().len(), 3);
+}
+
+#[test]
+fn segunda_resolucion_de_la_misma_aprobacion_falla_y_la_primera_queda() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+    let resolver = |estado| Evento::AprobacionResuelta {
+        aprobacion: ids.aprobacion,
+        turno: ids.turno,
+        estado,
+    };
+    almacen
+        .commit(vec![resolver(EstadoAprobacion::Aprobada)], T2)
+        .unwrap();
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let r = almacen.commit(vec![resolver(EstadoAprobacion::Rechazada)], T2);
+    assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    assert_eq!(
+        almacen.estado().aprobacion(ids.aprobacion).unwrap().estado,
+        EstadoAprobacion::Aprobada
+    );
+}
+
+#[test]
+fn mensaje_con_turno_de_otro_hilo_es_inconsistente() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+    let (otro_hilo, _) = segundo_hilo(&mut almacen, ids.proyecto);
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let mensaje = |hilo, turno| Mensaje {
+        id: MensajeId::nuevo(),
+        hilo,
+        turno,
+        rol: Rol::Asistente,
+        contenido: "x".into(),
+        creado: T2,
+    };
+    let r = almacen.commit(
+        vec![Evento::MensajeAgregado {
+            mensaje: mensaje(otro_hilo, Some(ids.turno)),
+        }],
+        T2,
+    );
+    assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    // Sin turno y con turno propio siguen permitidos.
+    almacen
+        .commit(
+            vec![
+                Evento::MensajeAgregado {
+                    mensaje: mensaje(otro_hilo, None),
+                },
+                Evento::MensajeAgregado {
+                    mensaje: mensaje(ids.hilo, Some(ids.turno)),
+                },
+            ],
+            T2,
+        )
+        .unwrap();
+}
+
+#[test]
+fn abrir_exige_modo_wal() {
+    // ":memory:" por la ruta de archivo no admite WAL (queda en modo "memory").
+    let r = Almacen::abrir(":memory:");
+    assert!(
+        matches!(r, Err(ErrorAlmacen::DatoInvalido(_))),
+        "{:?}",
+        r.err()
+    );
+}
+
+#[test]
+fn suscriptor_atrasado_se_desconecta_sin_bloquear_el_commit() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+    let rx = almacen.suscribir();
+    let n = aether_core::almacen::CAPACIDAD_SUSCRIPTOR + 10;
+    let eventos: Vec<Evento> = (0..n)
+        .map(|_| Evento::MensajeAgregado {
+            mensaje: Mensaje {
+                id: MensajeId::nuevo(),
+                hilo: ids.hilo,
+                turno: None,
+                rol: Rol::Usuario,
+                contenido: "m".into(),
+                creado: T2,
+            },
+        })
+        .collect();
+    almacen.commit(eventos, T2).unwrap();
+    let recibidos = rx.try_iter().count();
+    assert_eq!(recibidos, aether_core::almacen::CAPACIDAD_SUSCRIPTOR);
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+}

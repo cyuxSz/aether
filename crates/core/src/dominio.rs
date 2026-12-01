@@ -14,9 +14,15 @@ pub struct Instante(pub i64);
 impl Instante {
     /// Instante actual según el reloj del sistema.
     pub fn ahora() -> Self {
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+        Self::desde_system_time(SystemTime::now())
+    }
+
+    /// Convierte un `SystemTime`; antes de la época Unix el resultado es negativo.
+    pub fn desde_system_time(t: SystemTime) -> Self {
+        let ms = match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_millis() as i64,
+            Err(e) => -(e.duration().as_millis() as i64),
+        };
         Self(ms)
     }
 }
