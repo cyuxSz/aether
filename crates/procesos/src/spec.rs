@@ -257,7 +257,19 @@ fn es_ejecutable(p: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn es_ejecutable(p: &Path) -> bool {
-    std::fs::metadata(p).is_ok_and(|m| m.is_file())
+    extension_lanzable_en_windows(p) && std::fs::metadata(p).is_ok_and(|m| m.is_file())
+}
+
+/// Extensiones que `Command::spawn` puede lanzar directamente en Windows:
+/// `.exe` y `.com` como procesos, `.cmd` y `.bat` vía `cmd.exe`. Otras (p. ej.
+/// `.js`, `.vbs`, `.ps1`) aparecen en `PATHEXT` pero `spawn` no las ejecuta.
+#[cfg_attr(unix, allow(dead_code))]
+fn extension_lanzable_en_windows(p: &Path) -> bool {
+    p.extension().is_some_and(|e| {
+        ["exe", "com", "cmd", "bat"]
+            .iter()
+            .any(|ok| e.eq_ignore_ascii_case(ok))
+    })
 }
 
 #[cfg(test)]
@@ -282,5 +294,48 @@ mod pruebas {
             .entorno_efectivo();
         assert!(e.iter().any(|(k, v)| k == "AETHER_X" && v == "1"));
         assert!(!e.iter().any(|(k, _)| igual(k, OsStr::new("PATH"))));
+    }
+
+    #[test]
+    fn extension_lanzable_acepta_solo_las_que_spawn_lanza() {
+        for ok in [
+            "a.exe",
+            "a.EXE",
+            "a.Cmd",
+            "a.bat",
+            "a.COM",
+            "C:\\x\\tool.Exe",
+        ] {
+            assert!(extension_lanzable_en_windows(Path::new(ok)), "{ok}");
+        }
+        for mal in ["a.js", "a.JS", "a.vbs", "setup.ps1", "tool", "a.exe.js"] {
+            assert!(!extension_lanzable_en_windows(Path::new(mal)), "{mal}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolver_salta_extensiones_no_lanzables_en_path() {
+        let base = std::env::temp_dir().join(format!("aether_spec_{}", std::process::id()));
+        let d1 = base.join("uno");
+        let d2 = base.join("dos");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(d1.join("tool.js"), b"x").unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), d2.join("tool.exe")).unwrap();
+        let path = std::env::join_paths([&d1, &d2]).unwrap();
+        let env = vec![
+            (OsString::from("PATH"), path),
+            (OsString::from("PATHEXT"), OsString::from(".JS;.VBS;.EXE")),
+        ];
+        let r = Spec::new("tool").resolver_programa(&env);
+        let r2 = Spec::new("setup.ps1").resolver_programa(&env);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            r.unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&d2.join("tool.exe").to_string_lossy())
+        );
+        assert!(r2.is_err());
     }
 }
