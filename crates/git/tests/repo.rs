@@ -465,3 +465,114 @@ fn config_git_heredada_por_entorno_no_tiene_efecto() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&autor.stdout).trim(), "Prueba");
 }
+
+#[test]
+fn config_git_global_del_usuario_se_conserva() {
+    const MARCA: &str = "AETHER_PRUEBA_GLOBAL";
+    if std::env::var_os(MARCA).is_none() {
+        let tmp = TempDir::new().unwrap();
+        let global = tmp.path().join("gitconfig");
+        fs::write(
+            &global,
+            "[user]\n\tname = Global\n\temail = g@example.com\n",
+        )
+        .unwrap();
+        let salida = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config_git_global_del_usuario_se_conserva",
+                "--nocapture",
+            ])
+            .env(MARCA, "1")
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            salida.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&salida.stdout),
+            String::from_utf8_lossy(&salida.stderr)
+        );
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let raiz = tmp.path().join("r");
+    fs::create_dir(&raiz).unwrap();
+    git(&raiz, &["init", "-q", "--initial-branch=main"]);
+    fs::write(raiz.join("a.txt"), "x").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    // Sin identidad local: solo la config global (GIT_CONFIG_GLOBAL) la proporciona.
+    repo.commit_todo("con config global").unwrap();
+    assert_eq!(git(&raiz, &["log", "-1", "--format=%an"]), "Global");
+}
+
+#[test]
+fn diff_ignora_mnemonic_prefix_de_la_config() {
+    let (_tmp, raiz) = repo_temporal();
+    git(&raiz, &["config", "diff.mnemonicPrefix", "true"]);
+    fs::write(raiz.join("a.txt"), "dos").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].ruta, "a.txt");
+    assert_eq!(d[0].estado, EstadoArchivo::Modificado);
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_decodifica_rutas_con_caracteres_especiales() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::write(raiz.join("ñandú\ty.txt"), "x").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert!(d.iter().any(|a| a.ruta == "ñandú\ty.txt"), "{d:?}");
+}
+
+#[test]
+fn push_rechaza_rama_con_mas_antes_de_ejecutar() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    assert!(matches!(
+        repo.push("origen", "+main"),
+        Err(GitError::ArgumentoInvalido(_))
+    ));
+}
+
+#[test]
+fn crear_worktree_con_ruta_relativa_se_resuelve_contra_la_raiz() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let wt = repo
+        .crear_worktree("hilo/rel", "main", Path::new("../wt-rel"))
+        .unwrap();
+    assert_eq!(wt.ruta, repo.raiz().join("../wt-rel"));
+    assert!(wt.ruta.join("a.txt").exists());
+    assert_eq!(wt.head.unwrap(), git(&raiz, &["rev-parse", "hilo/rel"]));
+}
+
+#[test]
+fn abrir_conserva_espacios_al_borde_de_la_raiz() {
+    let tmp = TempDir::new().unwrap();
+    let raiz = tmp.path().join("repo con espacio ");
+    if fs::create_dir(&raiz).is_err() || !raiz.exists() {
+        return;
+    }
+    git(&raiz, &["init", "-q"]);
+    let repo = Repo::abrir(&raiz).unwrap();
+    assert!(repo.raiz().exists(), "{:?}", repo.raiz());
+}
+
+#[test]
+fn restaurar_con_directorio_sobrante_falla_sin_borrar_nada() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let cp = repo.guardar_checkpoint("h").unwrap();
+    fs::write(raiz.join("nuevo.txt"), "n").unwrap();
+    fs::create_dir(raiz.join("vendor")).unwrap();
+    git(&raiz.join("vendor"), &["init", "-q"]);
+    fs::write(raiz.join("vendor/x"), "x").unwrap();
+    assert!(repo.restaurar_checkpoint(&cp).is_err());
+    assert!(raiz.join("nuevo.txt").exists());
+    assert!(raiz.join("vendor/x").exists());
+}

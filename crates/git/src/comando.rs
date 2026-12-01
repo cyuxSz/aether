@@ -11,13 +11,35 @@ macro_rules! args {
 }
 pub(crate) use args;
 
-/// Variables `GIT_*` heredadas que se conservan: configuración legítima de credenciales.
-const GIT_CONSERVADAS: [&str; 3] = ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS"];
+/// Variables `GIT_*` que redirigen el repo, el índice o los objetos, o inyectan config.
+const GIT_BLOQUEADAS: [&str; 10] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+];
 
-/// Ejecuta `programa` en `dir` quitando del entorno heredado todas las variables `GIT_*`
-/// (config inyectada, GIT_DIR, GIT_WORK_TREE, directorios de objetos, etc.) salvo
-/// `GIT_SSH`, `GIT_SSH_COMMAND` y `GIT_ASKPASS`; fija `GIT_TERMINAL_PROMPT=0` y, si se da,
-/// `GIT_INDEX_FILE` al índice temporal.
+/// Prefijos de variables de config inyectada (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`,
+/// `GIT_CONFIG_VALUE_n`).
+const GIT_PREFIJOS_BLOQUEADOS: [&str; 3] =
+    ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+
+fn variable_bloqueada(mayus: &str) -> bool {
+    GIT_BLOQUEADAS.contains(&mayus) || GIT_PREFIJOS_BLOQUEADOS.iter().any(|p| mayus.starts_with(p))
+}
+
+/// Ejecuta `programa` en `dir` quitando del entorno heredado las variables `GIT_*` que
+/// redirigen el repo, el índice o los objetos (`GIT_DIR`, `GIT_WORK_TREE`,
+/// `GIT_INDEX_FILE`, ...) o inyectan config (`GIT_CONFIG_COUNT/KEY_n/VALUE_n/PARAMETERS`).
+/// El resto (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
+/// `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `GIT_SSH*`, `GIT_ASKPASS`, ...) se conserva.
+/// Fija `GIT_TERMINAL_PROMPT=0` y, si se da, `GIT_INDEX_FILE` al índice temporal.
 /// Devuelve stdout; si falla, `GitError::Comando` con stderr (o stdout si stderr está vacío).
 pub(crate) fn ejecutar(
     programa: &str,
@@ -32,7 +54,7 @@ pub(crate) fn ejecutar(
     cmd.args(argumentos).current_dir(dir).stdin(Stdio::null());
     for (clave, _) in std::env::vars_os() {
         let mayus = clave.to_string_lossy().to_ascii_uppercase();
-        if mayus.starts_with("GIT_") && !GIT_CONSERVADAS.contains(&mayus.as_str()) {
+        if variable_bloqueada(&mayus) {
             cmd.env_remove(&clave);
         }
     }

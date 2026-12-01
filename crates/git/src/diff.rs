@@ -39,8 +39,89 @@ pub struct ArchivoDiff {
     pub borradas: usize,
 }
 
-/// Ruta de la cabecera `diff --git a/X b/Y` (ambigua con espacios salvo que X == Y).
+/// Decodifica un token entre comillas de git (escapes C y octales `\NNN` en bytes UTF-8).
+/// Devuelve el texto y lo que queda tras la comilla de cierre; `None` si no es válido.
+fn desentrecomillar(texto: &str) -> Option<(String, &str)> {
+    let bytes = texto.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut salida: Vec<u8> = Vec::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                return Some((
+                    String::from_utf8_lossy(&salida).into_owned(),
+                    &texto[i + 1..],
+                ));
+            }
+            b'\\' => {
+                i += 1;
+                let c = *bytes.get(i)?;
+                match c {
+                    b'a' => salida.push(7),
+                    b'b' => salida.push(8),
+                    b't' => salida.push(b'\t'),
+                    b'n' => salida.push(b'\n'),
+                    b'v' => salida.push(11),
+                    b'f' => salida.push(12),
+                    b'r' => salida.push(b'\r'),
+                    b'"' | b'\\' => salida.push(c),
+                    b'0'..=b'3' => {
+                        let digitos = bytes.get(i..i + 3)?;
+                        if !digitos.iter().all(|d| (b'0'..=b'7').contains(d)) {
+                            return None;
+                        }
+                        let v = digitos
+                            .iter()
+                            .fold(0u32, |acc, d| acc * 8 + u32::from(d - b'0'));
+                        salida.push(u8::try_from(v).ok()?);
+                        i += 2;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            c => {
+                salida.push(c);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Ruta de un `rename from/to`: entre comillas o literal.
+fn ruta_literal(r: &str) -> String {
+    match desentrecomillar(r) {
+        Some((ruta, "")) => ruta,
+        _ => r.to_string(),
+    }
+}
+
+/// Quita el prefijo `b/` de la ruta de destino.
+fn sin_prefijo_b(ruta: String) -> String {
+    match ruta.strip_prefix("b/") {
+        Some(r) => r.to_string(),
+        None => ruta,
+    }
+}
+
+/// Ruta de la cabecera `diff --git a/X b/Y` (ambigua con espacios salvo que X == Y);
+/// admite rutas entre comillas.
 fn ruta_de_cabecera(resto: &str) -> String {
+    if resto.starts_with('"') {
+        if let Some((_, tras)) = desentrecomillar(resto) {
+            let tras = tras.strip_prefix(' ').unwrap_or(tras);
+            return sin_prefijo_b(ruta_literal(tras));
+        }
+    } else if resto.ends_with('"')
+        && let Some(i) = resto.find(" \"b/")
+        && let Some((b, "")) = desentrecomillar(&resto[i + 1..])
+    {
+        return sin_prefijo_b(b);
+    }
     let n = resto.len();
     if n >= 5 && (n - 5).is_multiple_of(2) {
         let p = (n - 5) / 2;
@@ -127,9 +208,9 @@ pub fn parsear_diff(texto: &str) -> Vec<ArchivoDiff> {
             a.estado = EstadoArchivo::Borrado;
         } else if let Some(r) = linea.strip_prefix("rename from ") {
             a.estado = EstadoArchivo::Renombrado;
-            a.ruta_anterior = Some(r.to_string());
+            a.ruta_anterior = Some(ruta_literal(r));
         } else if let Some(r) = linea.strip_prefix("rename to ") {
-            a.ruta = r.to_string();
+            a.ruta = ruta_literal(r);
         } else if linea.starts_with("Binary files ") || linea.starts_with("GIT binary patch") {
             a.binario = true;
         }
@@ -150,7 +231,13 @@ impl Repo {
             &self.raiz,
             i,
             &args![
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "-c",
+                "diff.noprefix=false",
                 "diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--cached",
                 "--no-color",
                 "--no-ext-diff",

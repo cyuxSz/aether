@@ -23,7 +23,11 @@ impl Repo {
     /// Abre el repo que contiene `ruta`; falla si no es un repo.
     pub fn abrir(ruta: impl AsRef<Path>) -> Result<Repo, GitError> {
         let salida = git(ruta.as_ref(), &args!["rev-parse", "--show-toplevel"])?;
-        let top = salida.trim();
+        // Solo el terminador de línea: los espacios al borde pueden ser parte de la ruta.
+        let top = salida
+            .strip_suffix('\n')
+            .map(|t| t.strip_suffix('\n').unwrap_or(t))
+            .unwrap_or(&salida);
         if top.is_empty() {
             return Err(GitError::Salida("rev-parse sin raíz".into()));
         }
@@ -46,20 +50,23 @@ impl Repo {
         validar_rama(rama)?;
         validar_base(base)?;
         validar_ruta(ruta)?;
+        // Una sola resolución contra la raíz: git corre en `self.raiz`, así que una ruta
+        // relativa se interpreta desde ahí, no desde el cwd del proceso.
+        let ruta = self.raiz.join(ruta);
         git(
             &self.raiz,
-            &args!["worktree", "add", "-b", rama, "--", ruta, base],
+            &args!["worktree", "add", "-b", rama, "--", &ruta, base],
         )?;
-        let head = git(ruta, &args!["rev-parse", "HEAD"])?.trim().to_string();
+        let head = git(&ruta, &args!["rev-parse", "HEAD"])?.trim().to_string();
         Ok(Worktree {
-            ruta: ruta.to_path_buf(),
+            ruta,
             head: Some(head),
             rama: Some(rama.to_string()),
         })
     }
 
     pub fn listar_worktrees(&self) -> Result<Vec<Worktree>, GitError> {
-        let salida = git(&self.raiz, &args!["worktree", "list", "--porcelain"])?;
+        let salida = git(&self.raiz, &args!["worktree", "list", "--porcelain", "-z"])?;
         Ok(parsear_porcelain(&salida))
     }
 
@@ -76,11 +83,13 @@ impl Repo {
     }
 }
 
+/// Parsea `worktree list --porcelain -z`: campos terminados en NUL, registros separados
+/// por un campo vacío.
 fn parsear_porcelain(texto: &str) -> Vec<Worktree> {
     let mut lista = Vec::new();
     let mut actual: Option<Worktree> = None;
-    for linea in texto.lines() {
-        if let Some(r) = linea.strip_prefix("worktree ") {
+    for campo in texto.split('\0') {
+        if let Some(r) = campo.strip_prefix("worktree ") {
             lista.extend(actual.take());
             actual = Some(Worktree {
                 ruta: PathBuf::from(r),
@@ -88,13 +97,29 @@ fn parsear_porcelain(texto: &str) -> Vec<Worktree> {
                 rama: None,
             });
         } else if let Some(w) = actual.as_mut() {
-            if let Some(h) = linea.strip_prefix("HEAD ") {
+            if let Some(h) = campo.strip_prefix("HEAD ") {
                 w.head = Some(h.to_string());
-            } else if let Some(b) = linea.strip_prefix("branch ") {
+            } else if let Some(b) = campo.strip_prefix("branch ") {
                 w.rama = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
             }
         }
     }
     lista.extend(actual);
     lista
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn porcelain_nul_conserva_saltos_y_espacios_en_rutas() {
+        let t = "worktree /a/con\nsalto \0HEAD abc\0branch refs/heads/main\0\0worktree /b\0HEAD def\0detached\0\0";
+        let l = parsear_porcelain(t);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].ruta, PathBuf::from("/a/con\nsalto "));
+        assert_eq!(l[0].rama.as_deref(), Some("main"));
+        assert_eq!(l[1].head.as_deref(), Some("def"));
+        assert_eq!(l[1].rama, None);
+    }
 }

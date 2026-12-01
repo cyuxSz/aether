@@ -74,9 +74,10 @@ impl Repo {
             )));
         }
         validar_rama(rama)?;
+        let refspec = format!("refs/heads/{rama}:refs/heads/{rama}");
         git(
             &self.raiz,
-            &args!["push", "--set-upstream", "--", remoto, rama],
+            &args!["push", "--set-upstream", "--", remoto, refspec],
         )?;
         Ok(())
     }

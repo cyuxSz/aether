@@ -7,6 +7,8 @@ use crate::worktree::Repo;
 
 const PREFIJO: &str = "refs/aether/checkpoints";
 const MAX_REINTENTOS: u32 = 32;
+/// Intentos por número ante contención del lock de la ref.
+const INTENTOS_LOCK: u32 = 3;
 
 /// Instantánea del árbol de trabajo guardada en una ref oculta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,43 +40,63 @@ impl Repo {
     ) -> Result<Checkpoint, GitError> {
         let indice = IndiceTemporal::nuevo()?;
         let i = indice.ruta();
-        git_con_indice(&self.raiz, i, &args!["read-tree", "HEAD"])?;
+        // HEAD sin nacer (repo sin commits): índice vacío y commit sin padre.
+        let con_head = git(
+            &self.raiz,
+            &args!["rev-parse", "--verify", "--quiet", "HEAD"],
+        )
+        .is_ok();
+        if con_head {
+            git_con_indice(&self.raiz, i, &args!["read-tree", "HEAD"])?;
+        } else {
+            git_con_indice(&self.raiz, i, &args!["read-tree", "--empty"])?;
+        }
         git_con_indice(&self.raiz, i, &args!["add", "-A"])?;
         let arbol = git_con_indice(&self.raiz, i, &args!["write-tree"])?;
         for numero in inicial..inicial.saturating_add(MAX_REINTENTOS) {
             let referencia = format!("{PREFIJO}/{hilo}/{numero}");
-            let commit = git(
-                &self.raiz,
-                &args![
-                    "commit-tree",
-                    "--no-gpg-sign",
-                    "-p",
-                    "HEAD",
-                    "-m",
-                    format!("checkpoint aether {hilo} {numero}"),
-                    arbol.trim()
-                ],
-            )?
-            .trim()
-            .to_string();
-            // old-value vacío: update-ref solo crea la ref si no existe.
-            match git(&self.raiz, &args!["update-ref", &referencia, &commit, ""]) {
-                Ok(_) => {
-                    return Ok(Checkpoint {
-                        hilo: hilo.to_string(),
-                        numero,
-                        referencia,
-                        commit,
-                    });
-                }
-                Err(e) => {
-                    let existe = git(
-                        &self.raiz,
-                        &args!["rev-parse", "--verify", "--quiet", &referencia],
-                    )
-                    .is_ok();
-                    if !existe {
-                        return Err(e);
+            let mut a = Vec::from(args!["commit-tree", "--no-gpg-sign"]);
+            if con_head {
+                a.extend(args!["-p", "HEAD"]);
+            }
+            a.extend(args![
+                "-m",
+                format!("checkpoint aether {hilo} {numero}"),
+                arbol.trim()
+            ]);
+            let commit = git(&self.raiz, &a)?.trim().to_string();
+            for intento in 0..INTENTOS_LOCK {
+                // old-value vacío: update-ref solo crea la ref si no existe.
+                match git(&self.raiz, &args!["update-ref", &referencia, &commit, ""]) {
+                    Ok(_) => {
+                        return Ok(Checkpoint {
+                            hilo: hilo.to_string(),
+                            numero,
+                            referencia,
+                            commit,
+                        });
+                    }
+                    Err(e) => {
+                        let existe = git(
+                            &self.raiz,
+                            &args!["rev-parse", "--verify", "--quiet", &referencia],
+                        )
+                        .is_ok();
+                        if existe {
+                            break;
+                        }
+                        // Contención del lock de la ref: espera y reintenta; si persiste,
+                        // pasa al número siguiente.
+                        let bloqueada = matches!(
+                            &e,
+                            GitError::Comando { stderr, .. } if stderr.contains("cannot lock ref")
+                        );
+                        if !bloqueada {
+                            return Err(e);
+                        }
+                        if intento + 1 < INTENTOS_LOCK {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
                     }
                 }
             }
@@ -138,7 +160,24 @@ impl Repo {
             i,
             &args!["ls-files", "-z", "--others", "--exclude-standard"],
         )?;
-        for rel in sobran.split('\0').filter(|s| !s.is_empty()) {
+        let sobran: Vec<&str> = sobran.split('\0').filter(|s| !s.is_empty()).collect();
+        // Preflight: nada se borra si alguna entrada sobrante es un directorio (p. ej. un
+        // repo anidado), que `borrar_relativo` no sabe quitar.
+        for rel in &sobran {
+            let ruta = Path::new(rel);
+            if !ruta.components().all(|c| matches!(c, Component::Normal(_))) {
+                return Err(GitError::Salida(format!("ruta sospechosa: {ruta:?}")));
+            }
+            let es_dir = std::fs::symlink_metadata(self.raiz.join(ruta))
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if rel.ends_with('/') || es_dir {
+                return Err(GitError::Salida(format!(
+                    "no se puede restaurar: {rel:?} es un directorio no rastreado (repo anidado)"
+                )));
+            }
+        }
+        for rel in sobran {
             self.borrar_relativo(Path::new(rel))?;
         }
         git_con_indice(&self.raiz, i, &args!["checkout-index", "-a", "-f"])?;
@@ -232,5 +271,41 @@ mod pruebas {
         // 1..=MAX_REINTENTOS ocupados.
         let e = repo.guardar_checkpoint_desde("h", 1).unwrap_err();
         assert!(matches!(e, GitError::Salida(_)), "{e:?}");
+    }
+
+    #[test]
+    fn contencion_de_lock_pasa_al_siguiente_numero() {
+        let (_t, repo) = repo();
+        let dir = repo.raiz.join(".git/refs/aether/checkpoints/h");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Lock ajeno sobre el número 1: la ref no existe, pero no se puede crear.
+        std::fs::write(dir.join("1.lock"), "").unwrap();
+        let cp = repo.guardar_checkpoint_desde("h", 1).unwrap();
+        assert_eq!(cp.numero, 2);
+    }
+
+    #[test]
+    fn checkpoint_con_head_sin_nacer_no_tiene_padre() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let r = tmp.path().join("r");
+        std::fs::create_dir(&r).unwrap();
+        g(&r, &["init", "-q"]);
+        g(&r, &["config", "user.name", "P"]);
+        g(&r, &["config", "user.email", "p@e.com"]);
+        std::fs::write(r.join("a"), "1").unwrap();
+        let repo = Repo::abrir(&r).unwrap();
+        let cp = repo.guardar_checkpoint("h").unwrap();
+        let o = Command::new("git")
+            .args(["rev-list", "--parents", "-n", "1", &cp.commit])
+            .current_dir(&r)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), cp.commit);
+        let o = Command::new("git")
+            .args(["ls-tree", "--name-only", &cp.commit])
+            .current_dir(&r)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "a");
     }
 }

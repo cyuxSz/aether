@@ -319,3 +319,41 @@ fn argumentos_pr_rechaza_entradas_invalidas() {
         Err(GitError::ArgumentoInvalido(_))
     ));
 }
+
+#[test]
+fn validar_hilo_rechaza_terminacion_lock() {
+    assert!(matches!(
+        validar_hilo("h.lock"),
+        Err(GitError::ArgumentoInvalido(_))
+    ));
+}
+
+#[test]
+fn parsear_diff_decodifica_rutas_entre_comillas() {
+    // Rutas tal como las imprime git: escapes C y octales UTF-8 entre comillas.
+    let texto = [
+        r#"diff --git "a/con@ttab.txt" "b/con@ttab.txt""#,
+        "new file mode 100644",
+        r#"+++ "b/con@ttab.txt""#,
+        "@@ -0,0 +1 @@",
+        "+x",
+        r#"diff --git "a/@303@261.txt" "b/@303@261.txt""#,
+        "index 1..2 100644",
+        r#"diff --git "a/viejo @"q@".txt" "b/nuevo@@n.txt""#,
+        "similarity index 100%",
+        r#"rename from "viejo @"q@".txt""#,
+        r#"rename to "nuevo@@n.txt""#,
+        "diff --git a/sin comillas.txt b/sin comillas.txt",
+        "index 1..2 100644",
+        "",
+    ]
+    .join("\n")
+    .replace('@', "\\");
+    let a = parsear_diff(&texto);
+    assert_eq!(a.len(), 4);
+    assert_eq!(a[0].ruta, "con\ttab.txt");
+    assert_eq!(a[1].ruta, "ñ.txt");
+    assert_eq!(a[2].ruta, "nuevo\\n.txt");
+    assert_eq!(a[2].ruta_anterior.as_deref(), Some("viejo \"q\".txt"));
+    assert_eq!(a[3].ruta, "sin comillas.txt");
+}
