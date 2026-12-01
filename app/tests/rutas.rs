@@ -105,17 +105,29 @@ fn el_directorio_se_crea_con_permisos_0700() {
 
 #[cfg(unix)]
 #[test]
-fn un_directorio_existente_se_ajusta_a_0700_y_los_padres_no() {
+fn los_padres_nuevos_no_quedan_en_0700() {
     use std::os::unix::fs::PermissionsExt;
-    let base = std::env::temp_dir().join(format!("aether-prueba-ex-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("aether-prueba-padres-{}", std::process::id()));
     let padre = base.join("datos");
     let dir = padre.join("aether");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     aether_app::rutas::crear_directorio(&dir).unwrap();
     let modo = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
     let modo_padre = std::fs::metadata(&padre).unwrap().permissions().mode() & 0o777;
     std::fs::remove_dir_all(&base).unwrap();
     assert_eq!(modo, 0o700);
     assert_ne!(modo_padre, 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn un_directorio_existente_se_ajusta_a_0700() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!("aether-prueba-ex-{}", std::process::id()));
+    let dir = base.join("aether");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    aether_app::rutas::crear_directorio(&dir).unwrap();
+    let modo = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(modo, 0o700);
 }

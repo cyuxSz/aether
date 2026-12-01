@@ -23,7 +23,9 @@ pub fn crear_directorio(dir: &Path) -> std::io::Result<()> {
         match std::fs::DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                // Si el sistema de archivos no admite permisos POSIX, el directorio sigue siendo usable.
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                Ok(())
             }
             Err(e) => Err(e),
         }
