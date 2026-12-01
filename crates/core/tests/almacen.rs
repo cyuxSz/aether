@@ -438,7 +438,7 @@ fn suscriptores_reciben_eventos_confirmados_en_orden() {
     assert_eq!(rx1.try_recv(), Err(TryRecvError::Empty));
 }
 
-// ---------- Hallazgos de revision: acotado al padre y triggers ----------
+// ---------- Proyeccion acotada al padre y triggers append-only ----------
 
 /// Agrega un segundo hilo con su turno corriendo.
 fn segundo_hilo(almacen: &mut Almacen, proyecto: ProyectoId) -> (HiloId, TurnoId) {
