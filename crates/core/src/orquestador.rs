@@ -148,6 +148,16 @@ pub struct Estado {
 }
 
 impl Estado {
+    /// Todos los proyectos, en orden de id.
+    pub fn proyectos(&self) -> impl Iterator<Item = &Proyecto> {
+        self.proyectos.values()
+    }
+
+    /// Todos los hilos, en orden de id.
+    pub fn hilos(&self) -> impl Iterator<Item = &Hilo> {
+        self.hilos.values()
+    }
+
     pub fn proyecto(&self, id: ProyectoId) -> Option<&Proyecto> {
         self.proyectos.get(&id)
     }
