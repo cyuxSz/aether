@@ -422,8 +422,8 @@ fn suscriptores_reciben_eventos_confirmados_en_orden() {
     let ids = poblar(&mut almacen);
     let persistidos = almacen.eventos_desde(0).unwrap();
 
-    let recibidos1: Vec<_> = rx1.try_iter().collect();
-    let recibidos2: Vec<_> = rx2.try_iter().collect();
+    let recibidos1: Vec<_> = std::iter::from_fn(|| rx1.try_recv().ok()).collect();
+    let recibidos2: Vec<_> = std::iter::from_fn(|| rx2.try_recv().ok()).collect();
     assert_eq!(recibidos1, persistidos, "mismo orden y seq que el log");
     assert_eq!(recibidos2, persistidos);
 
@@ -682,7 +682,91 @@ fn suscriptor_atrasado_se_desconecta_sin_bloquear_el_commit() {
         })
         .collect();
     almacen.commit(eventos, T2).unwrap();
-    let recibidos = rx.try_iter().count();
+    let mut ultimo_seq = 0;
+    let mut recibidos = 0;
+    while let Ok(e) = rx.try_recv() {
+        ultimo_seq = e.seq;
+        recibidos += 1;
+    }
     assert_eq!(recibidos, aether_core::almacen::CAPACIDAD_SUSCRIPTOR);
     assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+    assert!(rx.atrasada());
+    let faltantes = almacen.eventos_desde(ultimo_seq).unwrap();
+    assert_eq!(faltantes.len(), 10);
+    assert_eq!(faltantes[0].seq, ultimo_seq + 1);
+    let total = almacen.eventos_desde(0).unwrap().len() as i64;
+    assert_eq!(faltantes[9].seq, total);
+}
+
+#[test]
+fn suscriptor_normal_ve_disconnected_sin_atraso_al_soltar_el_almacen() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let rx = almacen.suscribir();
+    poblar(&mut almacen);
+    drop(almacen);
+    while rx.try_recv().is_ok() {}
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+    assert!(!rx.atrasada());
+}
+
+#[test]
+fn escritura_fallida_tras_recarga_no_cambia_el_estado_local() {
+    let bd = BdTemporal::nueva("recarga-fallida");
+    let mut a = Almacen::abrir(&bd.0).unwrap();
+    let mut b = Almacen::abrir(&bd.0).unwrap();
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    for comando in [
+        Comando::CrearProyecto {
+            id: proyecto,
+            nombre: "p".into(),
+            ruta: "C:/p".into(),
+        },
+        Comando::CrearHilo {
+            id: hilo,
+            proyecto,
+            titulo: "h".into(),
+            proveedor: "claude".into(),
+        },
+        Comando::IniciarTurno {
+            id: TurnoId::nuevo(),
+            hilo,
+        },
+    ] {
+        a.ejecutar(comando, T0).unwrap();
+    }
+    let antes = b.estado().clone();
+    let r = b.ejecutar(
+        Comando::IniciarTurno {
+            id: TurnoId::nuevo(),
+            hilo,
+        },
+        T1,
+    );
+    assert!(matches!(r, Err(ErrorAlmacen::Decision(_))), "{r:?}");
+    assert_eq!(b.estado(), &antes);
+    // La recarga sigue pendiente y se aplica con `refrescar`.
+    assert!(b.refrescar().unwrap());
+    assert_eq!(b.estado(), a.estado());
+}
+
+#[test]
+fn refrescar_recarga_solo_si_otra_conexion_escribio() {
+    let bd = BdTemporal::nueva("refrescar");
+    let mut a = Almacen::abrir(&bd.0).unwrap();
+    let mut b = Almacen::abrir(&bd.0).unwrap();
+    assert!(!b.refrescar().unwrap());
+    a.ejecutar(
+        Comando::CrearProyecto {
+            id: ProyectoId::nuevo(),
+            nombre: "p".into(),
+            ruta: "C:/p".into(),
+        },
+        T0,
+    )
+    .unwrap();
+    assert_ne!(b.estado(), a.estado());
+    assert!(b.refrescar().unwrap());
+    assert_eq!(b.estado(), a.estado());
+    assert!(!b.refrescar().unwrap());
 }

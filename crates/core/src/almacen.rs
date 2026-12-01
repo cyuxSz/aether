@@ -2,7 +2,12 @@
 
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{
+    Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -99,7 +104,45 @@ pub struct Almacen {
     estado: Estado,
     /// `PRAGMA data_version` visto al cargar el estado o al ultimo commit propio.
     data_version: i64,
-    suscriptores: Vec<SyncSender<EventoConfirmado>>,
+    suscriptores: Vec<Suscriptor>,
+}
+
+/// Lado emisor de una suscripcion.
+struct Suscriptor {
+    emisor: SyncSender<EventoConfirmado>,
+    atrasado: Arc<AtomicBool>,
+}
+
+/// Lado receptor de una suscripcion a los eventos confirmados.
+///
+/// Si el consumidor se atrasa y su cola se llena, el almacen lo desconecta (sin
+/// bloquear el commit) y marca `atrasada()`. Tras recibir `Disconnected` con
+/// `atrasada() == true`, el consumidor recupera el hueco con
+/// `Almacen::eventos_desde(ultimo_seq)` y vuelve a suscribirse. Un
+/// `Disconnected` con `atrasada() == false` es un cierre normal del almacen.
+#[derive(Debug)]
+pub struct Suscripcion {
+    receptor: Receiver<EventoConfirmado>,
+    atrasado: Arc<AtomicBool>,
+}
+
+impl Suscripcion {
+    pub fn recv(&self) -> Result<EventoConfirmado, RecvError> {
+        self.receptor.recv()
+    }
+
+    pub fn try_recv(&self) -> Result<EventoConfirmado, TryRecvError> {
+        self.receptor.try_recv()
+    }
+
+    pub fn recv_timeout(&self, espera: Duration) -> Result<EventoConfirmado, RecvTimeoutError> {
+        self.receptor.recv_timeout(espera)
+    }
+
+    /// `true` si el almacen desconecto esta suscripcion porque su cola se lleno.
+    pub fn atrasada(&self) -> bool {
+        self.atrasado.load(Ordering::Acquire)
+    }
 }
 
 impl Almacen {
@@ -140,8 +183,27 @@ impl Almacen {
         })
     }
 
+    /// Instantanea local del estado: se refresca en cada escritura de este
+    /// almacen. Las escrituras de otras conexiones se ven tras `refrescar()`
+    /// (o en la siguiente escritura propia).
     pub fn estado(&self) -> &Estado {
         &self.estado
+    }
+
+    /// Recarga el estado si otra conexion escribio desde la ultima lectura.
+    /// Devuelve `true` si hubo recarga.
+    pub fn refrescar(&mut self) -> Result<bool, ErrorAlmacen> {
+        let tx = self.conn.transaction()?;
+        let version = leer_data_version(&tx)?;
+        if version == self.data_version {
+            tx.finish()?;
+            return Ok(false);
+        }
+        let estado = cargar_estado(&tx)?;
+        tx.finish()?;
+        self.estado = estado;
+        self.data_version = version;
+        Ok(true)
     }
 
     /// Escribe eventos y proyecciones en una transaccion; luego actualiza el estado y notifica.
@@ -173,11 +235,13 @@ impl Almacen {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = leer_data_version(&tx)?;
-        if version != self.data_version {
-            self.estado = cargar_estado(&tx)?;
-            self.data_version = version;
-        }
-        let eventos = eventos(&self.estado)?;
+        // La recarga vive en un estado local hasta que el commit tiene exito.
+        let mut recargado = if version != self.data_version {
+            Some(cargar_estado(&tx)?)
+        } else {
+            None
+        };
+        let eventos = eventos(recargado.as_ref().unwrap_or(&self.estado))?;
         let mut confirmados = Vec::with_capacity(eventos.len());
         for evento in eventos {
             let json = serde_json::to_string(&evento)?;
@@ -194,17 +258,25 @@ impl Almacen {
             });
         }
         tx.commit()?;
+        if let Some(estado) = recargado.take() {
+            self.estado = estado;
+            self.data_version = version;
+        }
         for confirmado in &confirmados {
             aplicar(&mut self.estado, &confirmado.evento);
         }
         for confirmado in &confirmados {
-            // Nunca bloquea: si la cola esta llena o el receptor se fue, se descarta al suscriptor.
-            self.suscriptores.retain(|s| {
-                !matches!(
-                    s.try_send(confirmado.clone()),
-                    Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
-                )
-            });
+            // Nunca bloquea: si la cola esta llena se marca el atraso y se descarta
+            // al suscriptor; si el receptor se fue, se descarta sin marca.
+            self.suscriptores
+                .retain(|s| match s.emisor.try_send(confirmado.clone()) {
+                    Ok(()) => true,
+                    Err(TrySendError::Full(_)) => {
+                        s.atrasado.store(true, Ordering::Release);
+                        false
+                    }
+                    Err(TrySendError::Disconnected(_)) => false,
+                });
         }
         Ok(confirmados)
     }
@@ -212,11 +284,16 @@ impl Almacen {
     /// Suscripcion en memoria a los eventos confirmados.
     ///
     /// La cola es acotada (`CAPACIDAD_SUSCRIPTOR`): un suscriptor que se atrasa
-    /// queda desconectado y debe ponerse al dia con `eventos_desde(seq)`.
-    pub fn suscribir(&mut self) -> Receiver<EventoConfirmado> {
-        let (tx, rx) = sync_channel(CAPACIDAD_SUSCRIPTOR);
-        self.suscriptores.push(tx);
-        rx
+    /// queda desconectado y `Suscripcion::atrasada()` lo distingue de un cierre
+    /// normal; debe ponerse al dia con `eventos_desde(seq)` y volver a suscribirse.
+    pub fn suscribir(&mut self) -> Suscripcion {
+        let (emisor, receptor) = sync_channel(CAPACIDAD_SUSCRIPTOR);
+        let atrasado = Arc::new(AtomicBool::new(false));
+        self.suscriptores.push(Suscriptor {
+            emisor,
+            atrasado: Arc::clone(&atrasado),
+        });
+        Suscripcion { receptor, atrasado }
     }
 
     /// Eventos con `seq` mayor al indicado, en orden.
