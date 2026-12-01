@@ -257,13 +257,27 @@ mod pruebas {
         let git_dir = repo.raiz().join(".git");
         // HEAD ilegible: rev-parse falla con un código distinto de 1.
         std::fs::write(git_dir.join("HEAD"), "basura\n").unwrap();
-        assert!(repo.guardar_checkpoint_desde("h", 1).is_err());
+        afirmar_error_de_rev_parse(repo.guardar_checkpoint_desde("h", 1));
         assert!(!git_dir.join("refs/aether").exists());
-        // Directorio que no es repo: también error, sin checkpoint.
+        // Directorio que no es repo: también error de rev-parse, sin checkpoint.
         let fuera = Repo {
             raiz: t.path().to_path_buf(),
         };
-        assert!(fuera.guardar_checkpoint_desde("h", 1).is_err());
+        afirmar_error_de_rev_parse(fuera.guardar_checkpoint_desde("h", 1));
+    }
+
+    /// El error debe venir de `rev-parse` (no de un paso posterior) y no ser el
+    /// código 1, el único que se trata como HEAD sin nacer.
+    fn afirmar_error_de_rev_parse<T: std::fmt::Debug>(r: Result<T, GitError>) {
+        match r {
+            Err(GitError::Comando {
+                comando, codigo, ..
+            }) => {
+                assert!(comando.contains("rev-parse"), "comando: {comando}");
+                assert_ne!(codigo, Some(1));
+            }
+            otro => panic!("se esperaba un error de rev-parse: {otro:?}"),
+        }
     }
 
     #[test]
