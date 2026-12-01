@@ -55,3 +55,50 @@ fn en_linux_sin_xdg_usa_home_local_share() {
         Some(PathBuf::from("/home/u/.local/share/aether/aether.db"))
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn en_windows_una_ruta_relativa_se_ignora() {
+    assert_eq!(
+        ruta_almacen(entorno(&[("LOCALAPPDATA", r"datos\local")])),
+        None
+    );
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn en_linux_xdg_relativo_se_ignora_y_se_usa_home() {
+    let ruta = ruta_almacen(entorno(&[
+        ("XDG_DATA_HOME", "relativa"),
+        ("HOME", "/home/u"),
+    ]));
+    assert_eq!(
+        ruta,
+        Some(PathBuf::from("/home/u/.local/share/aether/aether.db"))
+    );
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn en_linux_si_todas_son_relativas_no_hay_ruta() {
+    let ruta = ruta_almacen(entorno(&[("XDG_DATA_HOME", "relativa"), ("HOME", "casa")]));
+    assert_eq!(ruta, None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn en_macos_home_relativo_se_ignora() {
+    assert_eq!(ruta_almacen(entorno(&[("HOME", "casa")])), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn el_directorio_se_crea_con_permisos_0700() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!("aether-prueba-{}", std::process::id()));
+    let dir = base.join("aether");
+    aether_app::rutas::crear_directorio(&dir).unwrap();
+    let modo = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(modo, 0o700);
+}

@@ -2,10 +2,8 @@
 
 mod vista;
 
-use std::fs;
-
 use aether_app::modelo_barra::ModeloBarra;
-use aether_app::rutas::ruta_almacen;
+use aether_app::rutas::{crear_directorio, ruta_almacen};
 use aether_core::almacen::Almacen;
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
@@ -20,7 +18,7 @@ fn cargar() -> Contenido {
         return Contenido::Error("No se pudo ubicar el directorio de datos del usuario.".into());
     };
     if let Some(dir) = ruta.parent()
-        && let Err(e) = fs::create_dir_all(dir)
+        && let Err(e) = crear_directorio(dir)
     {
         return Contenido::Error(format!("No se pudo crear {}: {e}", dir.display()));
     }
