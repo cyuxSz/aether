@@ -155,7 +155,16 @@ impl Suscripcion {
 
 impl Almacen {
     /// Abre (o crea) la base en `ruta` con WAL y llaves foraneas.
+    ///
+    /// En Unix el archivo se crea (o se ajusta) con modo 0600. Los archivos
+    /// `-wal` y `-shm` heredan el modo del principal, pero quien puede crear o
+    /// borrar entradas lo decide el directorio: el directorio padre debe ser
+    /// privado (p. ej. 0700). En Windows la proteccion depende de las ACL del
+    /// perfil del usuario; aqui no se modifica nada.
     pub fn abrir(ruta: impl AsRef<Path>) -> Result<Self, ErrorAlmacen> {
+        let ruta = ruta.as_ref();
+        #[cfg(unix)]
+        restringir_permisos(ruta)?;
         let conn = Connection::open(ruta)?;
         conn.busy_timeout(ESPERA_BLOQUEO)?;
         let modo: String = conn.query_row("PRAGMA journal_mode = WAL", [], |f| f.get(0))?;
@@ -556,6 +565,33 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
     Ok(Estado::cargar(proyectos, hilos, turnos, aprobaciones))
 }
 
+/// Crea el archivo con modo 0600 si no existe y, si existe, lo ajusta a 0600.
+/// Ignora las rutas especiales de SQLite (memoria, URI `file:`, cadena vacia).
+#[cfg(unix)]
+fn restringir_permisos(ruta: &Path) -> Result<(), ErrorAlmacen> {
+    use std::fs::{OpenOptions, Permissions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let texto = ruta.to_string_lossy();
+    if texto.is_empty() || texto == ":memory:" || texto.starts_with("file:") {
+        return Ok(());
+    }
+    let archivo = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(ruta)
+        .map_err(|e| ErrorAlmacen::DatoInvalido(format!("no se pudo abrir la base: {e}")))?;
+    archivo
+        .set_permissions(Permissions::from_mode(0o600))
+        .map_err(|e| {
+            ErrorAlmacen::DatoInvalido(format!("no se pudieron ajustar los permisos: {e}"))
+        })?;
+    Ok(())
+}
+
 /// Exige que un UPDATE haya tocado exactamente una fila.
 fn una_fila(afectadas: usize, que: &str) -> Result<(), ErrorAlmacen> {
     if afectadas == 1 {
@@ -651,6 +687,11 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             una_fila(n, "hilo del turno iniciado")?;
         }
         Evento::AprobacionSolicitada { aprobacion } => {
+            if aprobacion.estado != EstadoAprobacion::Pendiente {
+                return Err(ErrorAlmacen::Inconsistente(
+                    "la aprobacion solicitada debe estar pendiente".to_string(),
+                ));
+            }
             tx.execute(
                 "INSERT INTO aprobaciones (id, turno, descripcion, estado)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -662,10 +703,11 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
                 ],
             )?;
             let n = tx.execute(
-                "UPDATE turnos SET estado = ?1 WHERE id = ?2",
+                "UPDATE turnos SET estado = ?1 WHERE id = ?2 AND estado = ?3",
                 params![
                     EstadoTurno::EsperandoAprobacion.como_texto(),
-                    aprobacion.turno.to_string()
+                    aprobacion.turno.to_string(),
+                    EstadoTurno::Corriendo.como_texto()
                 ],
             )?;
             una_fila(n, "turno de la aprobacion solicitada")?;
@@ -675,6 +717,11 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             turno,
             estado,
         } => {
+            if *estado == EstadoAprobacion::Pendiente {
+                return Err(ErrorAlmacen::Inconsistente(
+                    "una aprobacion no se resuelve como pendiente".to_string(),
+                ));
+            }
             let n = tx.execute(
                 "UPDATE aprobaciones SET estado = ?1 WHERE id = ?2 AND turno = ?3 AND estado = ?4",
                 params![
@@ -701,13 +748,21 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             estado,
             fin,
         } => {
+            if !estado.es_terminal() {
+                return Err(ErrorAlmacen::Inconsistente(
+                    "el turno terminado debe quedar en un estado terminal".to_string(),
+                ));
+            }
             let n = tx.execute(
-                "UPDATE turnos SET estado = ?1, fin = ?2 WHERE id = ?3 AND hilo = ?4",
+                "UPDATE turnos SET estado = ?1, fin = ?2
+                 WHERE id = ?3 AND hilo = ?4 AND estado IN (?5, ?6)",
                 params![
                     estado.como_texto(),
                     fin.0,
                     turno.to_string(),
-                    hilo.to_string()
+                    hilo.to_string(),
+                    EstadoTurno::Corriendo.como_texto(),
+                    EstadoTurno::EsperandoAprobacion.como_texto()
                 ],
             )?;
             una_fila(n, "turno terminado")?;
