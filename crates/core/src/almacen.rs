@@ -117,9 +117,14 @@ struct Suscriptor {
 ///
 /// Si el consumidor se atrasa y su cola se llena, el almacen lo desconecta (sin
 /// bloquear el commit) y marca `atrasada()`. Tras recibir `Disconnected` con
-/// `atrasada() == true`, el consumidor recupera el hueco con
-/// `Almacen::eventos_desde(ultimo_seq)` y vuelve a suscribirse. Un
-/// `Disconnected` con `atrasada() == false` es un cierre normal del almacen.
+/// `atrasada() == true`, el consumidor primero vuelve a suscribirse y despues
+/// rellena el hueco con `Almacen::eventos_desde(ultimo_seq)`, descartando por
+/// `seq` los eventos repetidos; en ese orden no se pierde ninguno aunque otra
+/// conexion escriba en medio. Un `Disconnected` con `atrasada() == false` es un
+/// cierre normal del almacen.
+///
+/// Solo se notifican los commits de este almacen; los de otras conexiones se
+/// leen con `eventos_desde`.
 #[derive(Debug)]
 pub struct Suscripcion {
     receptor: Receiver<EventoConfirmado>,
@@ -183,15 +188,17 @@ impl Almacen {
         })
     }
 
-    /// Instantanea local del estado: se refresca en cada escritura de este
-    /// almacen. Las escrituras de otras conexiones se ven tras `refrescar()`
-    /// (o en la siguiente escritura propia).
+    /// Instantanea local del estado: se refresca en cada commit exitoso de
+    /// este almacen. Las escrituras de otras conexiones se ven tras
+    /// `refrescar()` o tras el siguiente commit propio exitoso; si un comando
+    /// se rechaza, el estado no cambia y hay que llamar a `refrescar()`.
     pub fn estado(&self) -> &Estado {
         &self.estado
     }
 
     /// Recarga el estado si otra conexion escribio desde la ultima lectura.
-    /// Devuelve `true` si hubo recarga.
+    /// Devuelve `true` si hubo recarga. No notifica a los suscriptores: los
+    /// eventos ajenos se leen con `eventos_desde`.
     pub fn refrescar(&mut self) -> Result<bool, ErrorAlmacen> {
         let tx = self.conn.transaction()?;
         let version = leer_data_version(&tx)?;
