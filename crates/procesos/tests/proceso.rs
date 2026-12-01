@@ -257,7 +257,7 @@ async fn soltar_proceso_mata_el_arbol() {
     assert_latido_detenido(&ruta).await;
 }
 
-// Hallazgo 2: el programa se resuelve contra PATH, nunca contra el cwd.
+// El programa se resuelve contra PATH, nunca contra el cwd.
 #[tokio::test]
 async fn programa_en_cwd_no_se_ejecuta() {
     const NOMBRE: &str = "aether_falso_prog";
@@ -342,7 +342,7 @@ async fn ruta_relativa_con_separador_se_rechaza() {
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
 }
 
-// Hallazgo 3: al cosechar al hijo se mata a los residuales del grupo, sin
+// Al cosechar al hijo se mata a los residuales del grupo, sin
 // esperar a cancelar ni a soltar el Proceso.
 #[cfg(unix)]
 #[tokio::test]
