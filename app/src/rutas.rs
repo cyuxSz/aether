@@ -16,11 +16,17 @@ pub fn crear_directorio(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        // Los padres se crean con el modo habitual; solo el directorio final es privado.
+        if let Some(padre) = dir.parent() {
+            std::fs::create_dir_all(padre)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            }
+            Err(e) => Err(e),
+        }
     }
     #[cfg(not(unix))]
     {
