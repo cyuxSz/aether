@@ -252,6 +252,21 @@ mod pruebas {
     }
 
     #[test]
+    fn rev_parse_que_falla_distinto_de_head_sin_nacer_propaga_el_error() {
+        let (t, repo) = repo();
+        let git_dir = repo.raiz().join(".git");
+        // HEAD ilegible: rev-parse falla con un código distinto de 1.
+        std::fs::write(git_dir.join("HEAD"), "basura\n").unwrap();
+        assert!(repo.guardar_checkpoint_desde("h", 1).is_err());
+        assert!(!git_dir.join("refs/aether").exists());
+        // Directorio que no es repo: también error, sin checkpoint.
+        let fuera = Repo {
+            raiz: t.path().to_path_buf(),
+        };
+        assert!(fuera.guardar_checkpoint_desde("h", 1).is_err());
+    }
+
+    #[test]
     fn carrera_no_pierde_instantaneas() {
         let (_t, repo) = repo();
         let c1 = repo.guardar_checkpoint("h").unwrap();

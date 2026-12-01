@@ -19,15 +19,19 @@ pub struct Worktree {
     pub rama: Option<String>,
 }
 
+/// Quita un `\n` final y, después, un `\r` inmediatamente anterior; no toca otros espacios.
+fn quitar_fin_de_linea(s: &str) -> &str {
+    s.strip_suffix('\n')
+        .map(|t| t.strip_suffix('\r').unwrap_or(t))
+        .unwrap_or(s)
+}
+
 impl Repo {
     /// Abre el repo que contiene `ruta`; falla si no es un repo.
     pub fn abrir(ruta: impl AsRef<Path>) -> Result<Repo, GitError> {
         let salida = git(ruta.as_ref(), &args!["rev-parse", "--show-toplevel"])?;
         // Solo el terminador de línea: los espacios al borde pueden ser parte de la ruta.
-        let top = salida
-            .strip_suffix('\n')
-            .map(|t| t.strip_suffix('\n').unwrap_or(t))
-            .unwrap_or(&salida);
+        let top = quitar_fin_de_linea(&salida);
         if top.is_empty() {
             return Err(GitError::Salida("rev-parse sin raíz".into()));
         }
@@ -121,6 +125,14 @@ fn parsear_porcelain(texto: &str) -> Vec<Worktree> {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn quitar_fin_de_linea_solo_quita_el_terminador() {
+        assert_eq!(quitar_fin_de_linea("a\n"), "a");
+        assert_eq!(quitar_fin_de_linea("a\r\n"), "a");
+        assert_eq!(quitar_fin_de_linea("a \n"), "a ");
+        assert_eq!(quitar_fin_de_linea("a"), "a");
+    }
 
     #[test]
     fn porcelain_nul_conserva_saltos_y_espacios_en_rutas() {

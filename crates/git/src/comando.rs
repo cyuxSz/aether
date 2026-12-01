@@ -32,6 +32,17 @@ fn variable_bloqueada(mayus: &str) -> bool {
     mayus.starts_with("GIT_") && !GIT_PERMITIDAS.contains(&mayus)
 }
 
+/// Entorno que se pasa a git: las variables heredadas sin las `GIT_*` que no estén en
+/// `GIT_PERMITIDAS` (nombre comparado sin distinguir mayúsculas). Las que no son `GIT_*` pasan.
+pub(crate) fn entorno_git(
+    heredado: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    heredado
+        .into_iter()
+        .filter(|(clave, _)| !variable_bloqueada(&clave.to_string_lossy().to_ascii_uppercase()))
+        .collect()
+}
+
 /// Ejecuta `programa` en `dir` con una lista blanca de variables `GIT_*` heredadas: solo
 /// se conservan las de `GIT_PERMITIDAS`; el resto se quita del entorno.
 /// La config global y de sistema del usuario se respeta a propósito (es su entorno): por eso
@@ -52,12 +63,7 @@ pub(crate) fn ejecutar(
         cmd.args(["-c", "core.quotePath=false"]);
     }
     cmd.args(argumentos).current_dir(dir).stdin(Stdio::null());
-    for (clave, _) in std::env::vars_os() {
-        let mayus = clave.to_string_lossy().to_ascii_uppercase();
-        if variable_bloqueada(&mayus) {
-            cmd.env_remove(&clave);
-        }
-    }
+    cmd.env_clear().envs(entorno_git(std::env::vars_os()));
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .env("LANGUAGE", "");
@@ -150,6 +156,53 @@ impl IndiceTemporal {
 impl Drop for IndiceTemporal {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_entorno {
+    use super::*;
+
+    fn par(k: &str) -> (OsString, OsString) {
+        (OsString::from(k), OsString::from("v"))
+    }
+
+    #[test]
+    fn entorno_git_aplica_la_lista_blanca() {
+        let descartadas = [
+            "GIT_EXEC_PATH",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_PROXY_COMMAND",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_DIR",
+            "git_dir",
+        ];
+        let conservadas = [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_SSH_COMMAND",
+            "GIT_AUTHOR_NAME",
+            "git_ssh_command",
+            "PATH",
+            "HOME",
+        ];
+        let entrada: Vec<_> = descartadas
+            .iter()
+            .chain(&conservadas)
+            .map(|k| par(k))
+            .collect();
+        let salida: Vec<OsString> = entorno_git(entrada).into_iter().map(|(k, _)| k).collect();
+        for k in descartadas {
+            assert!(
+                !salida.contains(&OsString::from(k)),
+                "{k} debía descartarse"
+            );
+        }
+        for k in conservadas {
+            assert!(salida.contains(&OsString::from(k)), "{k} debía conservarse");
+        }
     }
 }
 
