@@ -72,7 +72,7 @@ CREATE TABLE aprobaciones (
 );
 CREATE INDEX idx_hilos_proyecto ON hilos(proyecto);
 CREATE INDEX idx_turnos_hilo ON turnos(hilo);
--- Respaldo: a lo mucho un turno no terminal (corriendo / esperando_aprobacion) por hilo.
+-- Respaldo: a lo mucho un turno en ejecucion (corriendo o esperando_aprobacion) por hilo.
 CREATE UNIQUE INDEX idx_turnos_hilo_activo ON turnos(hilo)
     WHERE estado IN ('corriendo', 'esperando_aprobacion');
 CREATE INDEX idx_mensajes_hilo ON mensajes(hilo);
