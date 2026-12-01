@@ -576,3 +576,39 @@ fn restaurar_con_directorio_sobrante_falla_sin_borrar_nada() {
     assert!(raiz.join("nuevo.txt").exists());
     assert!(raiz.join("vendor/x").exists());
 }
+
+#[test]
+fn variables_git_no_permitidas_heredadas_no_tienen_efecto() {
+    const MARCA: &str = "AETHER_PRUEBA_LISTA_BLANCA";
+    if std::env::var_os(MARCA).is_none() {
+        let vacio = TempDir::new().unwrap();
+        // Con GIT_EXEC_PATH vacío git no encontraría sus subcomandos; con
+        // GIT_LITERAL_PATHSPECS el pathspec `*.txt` dejaría de expandirse.
+        let salida = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "variables_git_no_permitidas_heredadas_no_tienen_efecto",
+                "--nocapture",
+            ])
+            .env(MARCA, "1")
+            .env("GIT_EXEC_PATH", vacio.path())
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            salida.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&salida.stdout),
+            String::from_utf8_lossy(&salida.stderr)
+        );
+        return;
+    }
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    fs::write(raiz.join("b.txt"), "x").unwrap();
+    repo.commit_todo("con variables heredadas").unwrap();
+    assert_eq!(
+        git(&raiz, &["log", "-1", "--format=%s"]),
+        "con variables heredadas"
+    );
+}

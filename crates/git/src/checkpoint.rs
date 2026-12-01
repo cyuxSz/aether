@@ -41,11 +41,20 @@ impl Repo {
         let indice = IndiceTemporal::nuevo()?;
         let i = indice.ruta();
         // HEAD sin nacer (repo sin commits): índice vacío y commit sin padre.
-        let con_head = git(
+        let con_head = match git(
             &self.raiz,
             &args!["rev-parse", "--verify", "--quiet", "HEAD"],
-        )
-        .is_ok();
+        ) {
+            Ok(_) => true,
+            // Código 1: HEAD no resuelve. Solo es "sin nacer" si apunta a una rama (ref simbólica).
+            Err(GitError::Comando {
+                codigo: Some(1), ..
+            }) => {
+                git(&self.raiz, &args!["symbolic-ref", "-q", "HEAD"])?;
+                false
+            }
+            Err(e) => return Err(e),
+        };
         if con_head {
             git_con_indice(&self.raiz, i, &args!["read-tree", "HEAD"])?;
         } else {

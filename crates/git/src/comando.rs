@@ -11,35 +11,35 @@ macro_rules! args {
 }
 pub(crate) use args;
 
-/// Variables `GIT_*` que redirigen el repo, el índice o los objetos, o inyectan config.
-const GIT_BLOQUEADAS: [&str; 10] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_CONFIG_PARAMETERS",
+/// Únicas variables `GIT_*` que se heredan: SSH, askpass, identidad y ubicación de la config
+/// global/sistema. Cualquier otra `GIT_*` (redirección de repo, índice u objetos, config
+/// inyectada, `GIT_EXEC_PATH`, `GIT_LITERAL_PATHSPECS`, fechas, ...) se descarta.
+const GIT_PERMITIDAS: [&str; 11] = [
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH_VARIANT",
+    "GIT_ASKPASS",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
 ];
 
-/// Prefijos de variables de config inyectada (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`,
-/// `GIT_CONFIG_VALUE_n`).
-const GIT_PREFIJOS_BLOQUEADOS: [&str; 3] =
-    ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
-
 fn variable_bloqueada(mayus: &str) -> bool {
-    GIT_BLOQUEADAS.contains(&mayus) || GIT_PREFIJOS_BLOQUEADOS.iter().any(|p| mayus.starts_with(p))
+    mayus.starts_with("GIT_") && !GIT_PERMITIDAS.contains(&mayus)
 }
 
-/// Ejecuta `programa` en `dir` quitando del entorno heredado las variables `GIT_*` que
-/// redirigen el repo, el índice o los objetos (`GIT_DIR`, `GIT_WORK_TREE`,
-/// `GIT_INDEX_FILE`, ...) o inyectan config (`GIT_CONFIG_COUNT/KEY_n/VALUE_n/PARAMETERS`).
-/// El resto (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`,
-/// `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `GIT_SSH*`, `GIT_ASKPASS`, ...) se conserva.
-/// Fija `GIT_TERMINAL_PROMPT=0` y, si se da, `GIT_INDEX_FILE` al índice temporal.
+/// Ejecuta `programa` en `dir` con una lista blanca de variables `GIT_*` heredadas: solo
+/// se conservan las de `GIT_PERMITIDAS`; el resto se quita del entorno.
+/// La config global y de sistema del usuario se respeta a propósito (es su entorno): por eso
+/// se conservan `GIT_CONFIG_GLOBAL/SYSTEM/NOSYSTEM` y la identidad `GIT_AUTHOR_*` /
+/// `GIT_COMMITTER_*` (sin las fechas).
+/// Fija `GIT_TERMINAL_PROMPT=0` y, si se da, `GIT_INDEX_FILE` al índice temporal (después de
+/// quitar las heredadas). Fija también `LC_ALL=C` y `LANGUAGE` vacío: los mensajes de git que
+/// el código interpreta (p. ej. "cannot lock ref") no dependen del idioma del usuario.
 /// Devuelve stdout; si falla, `GitError::Comando` con stderr (o stdout si stderr está vacío).
 pub(crate) fn ejecutar(
     programa: &str,
@@ -58,7 +58,9 @@ pub(crate) fn ejecutar(
             cmd.env_remove(&clave);
         }
     }
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "");
     if let Some(i) = indice {
         cmd.env("GIT_INDEX_FILE", i);
     }

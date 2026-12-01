@@ -1,5 +1,7 @@
 //! Operaciones git del harness por hilo: worktrees, diff, checkpoints en refs ocultas y
 //! commit/push/PR, con el CLI `git`/`gh` del sistema.
+//!
+//! Requiere git >= 2.36 (`git worktree list --porcelain -z`).
 
 mod checkpoint;
 mod comando;

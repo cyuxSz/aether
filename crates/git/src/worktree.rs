@@ -66,7 +66,17 @@ impl Repo {
     }
 
     pub fn listar_worktrees(&self) -> Result<Vec<Worktree>, GitError> {
-        let salida = git(&self.raiz, &args!["worktree", "list", "--porcelain", "-z"])?;
+        let salida = git(&self.raiz, &args!["worktree", "list", "--porcelain", "-z"]).map_err(
+            |e| match e {
+                // Uso incorrecto (código 129): git anterior a 2.36 no conoce `-z` aquí.
+                GitError::Comando {
+                    codigo: Some(129), ..
+                } => GitError::Salida(
+                    "`git worktree list -z` requiere git >= 2.36; actualiza git".into(),
+                ),
+                otro => otro,
+            },
+        )?;
         Ok(parsear_porcelain(&salida))
     }
 

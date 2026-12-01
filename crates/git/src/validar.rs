@@ -11,6 +11,8 @@ pub fn validar_rama(nombre: &str) -> Result<(), GitError> {
     if nombre.is_empty() {
         return mal("vacía");
     }
+    // `+` inicial: git no lo rechaza como nombre, pero en un refspec (`+rama:rama`) forzaría
+    // el push; se prohíbe por defensa en profundidad.
     if nombre.starts_with('-') || nombre.starts_with('+') {
         return mal("empieza con '-' o '+'");
     }
@@ -42,7 +44,7 @@ pub fn validar_rama(nombre: &str) -> Result<(), GitError> {
 }
 
 /// Valida el identificador de un hilo: 1–64 caracteres `[A-Za-z0-9._-]`, sin `-`/`.` inicial,
-/// sin `..` y sin terminar en `.lock`.
+/// sin `..` y sin terminar en `.` ni en `.lock` (sin distinguir mayúsculas).
 pub fn validar_hilo(hilo: &str) -> Result<(), GitError> {
     let mal = |m: &str| invalido(format!("hilo {hilo:?}: {m}"));
     if hilo.is_empty() || hilo.len() > 64 {
@@ -51,8 +53,8 @@ pub fn validar_hilo(hilo: &str) -> Result<(), GitError> {
     if hilo.starts_with('-') || hilo.starts_with('.') || hilo.contains("..") {
         return mal("forma prohibida");
     }
-    if hilo.ends_with(".lock") {
-        return mal("componente termina en .lock");
+    if hilo.ends_with('.') || hilo.to_ascii_lowercase().ends_with(".lock") {
+        return mal("componente termina en '.' o en .lock");
     }
     if !hilo
         .chars()
