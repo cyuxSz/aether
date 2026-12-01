@@ -92,14 +92,52 @@ fn en_macos_home_relativo_se_ignora() {
 }
 
 #[cfg(unix)]
+mod raiz_temporal {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CONTADOR: AtomicU64 = AtomicU64::new(0);
+
+    /// Raiz temporal exclusiva que se borra al soltarla, aunque el test falle.
+    pub struct Raiz(PathBuf);
+
+    impl Raiz {
+        pub fn nueva() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let nombre = format!(
+                "aether-prueba-{}-{}-{}",
+                std::process::id(),
+                CONTADOR.fetch_add(1, Ordering::Relaxed),
+                nanos
+            );
+            let ruta = std::env::temp_dir().join(nombre);
+            std::fs::create_dir(&ruta).unwrap();
+            Self(ruta)
+        }
+
+        pub fn ruta(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Raiz {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn el_directorio_se_crea_con_permisos_0700() {
     use std::os::unix::fs::PermissionsExt;
-    let base = std::env::temp_dir().join(format!("aether-prueba-{}", std::process::id()));
-    let dir = base.join("aether");
+    let raiz = raiz_temporal::Raiz::nueva();
+    let dir = raiz.ruta().join("aether");
     aether_app::rutas::crear_directorio(&dir).unwrap();
     let modo = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-    std::fs::remove_dir_all(&base).unwrap();
     assert_eq!(modo, 0o700);
 }
 
@@ -107,27 +145,29 @@ fn el_directorio_se_crea_con_permisos_0700() {
 #[test]
 fn los_padres_nuevos_no_quedan_en_0700() {
     use std::os::unix::fs::PermissionsExt;
-    let base = std::env::temp_dir().join(format!("aether-prueba-padres-{}", std::process::id()));
-    let padre = base.join("datos");
+    let raiz = raiz_temporal::Raiz::nueva();
+    // Referencia: modo con el que el sistema crea un directorio normal (depende del umask).
+    let referencia = raiz.ruta().join("referencia");
+    std::fs::create_dir(&referencia).unwrap();
+    let modo_referencia = std::fs::metadata(&referencia).unwrap().permissions().mode() & 0o777;
+    let padre = raiz.ruta().join("datos");
     let dir = padre.join("aether");
     aether_app::rutas::crear_directorio(&dir).unwrap();
     let modo = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
     let modo_padre = std::fs::metadata(&padre).unwrap().permissions().mode() & 0o777;
-    std::fs::remove_dir_all(&base).unwrap();
     assert_eq!(modo, 0o700);
-    assert_ne!(modo_padre, 0o700);
+    assert_eq!(modo_padre, modo_referencia);
 }
 
 #[cfg(unix)]
 #[test]
 fn un_directorio_existente_se_ajusta_a_0700() {
     use std::os::unix::fs::PermissionsExt;
-    let base = std::env::temp_dir().join(format!("aether-prueba-ex-{}", std::process::id()));
-    let dir = base.join("aether");
+    let raiz = raiz_temporal::Raiz::nueva();
+    let dir = raiz.ruta().join("aether");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     aether_app::rutas::crear_directorio(&dir).unwrap();
     let modo = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-    std::fs::remove_dir_all(&base).unwrap();
     assert_eq!(modo, 0o700);
 }

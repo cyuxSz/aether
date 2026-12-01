@@ -4,8 +4,8 @@ use aether_app::modelo_barra::{Fila, ModeloBarra};
 use aether_app::tema::{Apariencia, Tema};
 use aether_core::dominio::EstadoHilo;
 use gpui::{
-    Context, FocusHandle, Focusable, IntoElement, Render, Rgba, Window, WindowAppearance, actions,
-    div, prelude::*, px, rgb,
+    Context, FocusHandle, Focusable, IntoElement, Render, Rgba, ScrollHandle, Window,
+    WindowAppearance, actions, div, prelude::*, px, rgb,
 };
 
 actions!(aether, [Arriba, Abajo, Activar, AlternarTema]);
@@ -62,6 +62,7 @@ pub struct Vista {
     contenido: Contenido,
     tema: Tema,
     foco: FocusHandle,
+    desplazamiento: ScrollHandle,
 }
 
 impl Vista {
@@ -72,6 +73,7 @@ impl Vista {
             contenido,
             tema: Tema::default(),
             foco: cx.focus_handle(),
+            desplazamiento: ScrollHandle::new(),
         }
     }
 
@@ -94,15 +96,23 @@ impl Vista {
     }
 
     fn arriba(&mut self, _: &Arriba, _: &mut Window, cx: &mut Context<Self>) {
+        let desplazamiento = self.desplazamiento.clone();
         if let Some(m) = self.modelo_mut() {
             m.mover_arriba();
+            if let Some(i) = m.indice_cursor() {
+                desplazamiento.scroll_to_item(i);
+            }
             cx.notify();
         }
     }
 
     fn abajo(&mut self, _: &Abajo, _: &mut Window, cx: &mut Context<Self>) {
+        let desplazamiento = self.desplazamiento.clone();
         if let Some(m) = self.modelo_mut() {
             m.mover_abajo();
+            if let Some(i) = m.indice_cursor() {
+                desplazamiento.scroll_to_item(i);
+            }
             cx.notify();
         }
     }
@@ -172,6 +182,7 @@ impl Vista {
             .flex_col()
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.desplazamiento)
             .p_2()
             .gap_0p5();
         for (i, fila) in filas.iter().enumerate() {
