@@ -485,6 +485,51 @@ fn turno_terminado_de_otro_hilo_es_inconsistente_y_hace_rollback() {
 }
 
 #[test]
+fn segundo_turno_iniciado_sobre_estado_viejo_se_rechaza_y_hace_rollback() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    for c in [
+        Comando::CrearProyecto {
+            id: proyecto,
+            nombre: "aether".into(),
+            ruta: "C:/a".into(),
+        },
+        Comando::CrearHilo {
+            id: hilo,
+            proyecto,
+            titulo: "h".into(),
+            proveedor: "claude".into(),
+        },
+    ] {
+        almacen.ejecutar(c, T0).unwrap();
+    }
+    let viejo = almacen.estado().clone();
+    let primero = TurnoId::nuevo();
+    almacen
+        .ejecutar(Comando::IniciarTurno { id: primero, hilo }, T1)
+        .unwrap();
+    // Decidido sobre el estado anterior al primer turno.
+    let segundo = TurnoId::nuevo();
+    let eventos =
+        aether_core::orquestador::decidir(&viejo, &Comando::IniciarTurno { id: segundo, hilo }, T2)
+            .unwrap();
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let r = almacen.commit(eventos, T2);
+    assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    assert_eq!(
+        almacen.turno_activo(hilo).unwrap().map(|t| t.id),
+        Some(primero)
+    );
+    assert_eq!(
+        almacen.estado().turno_activo(hilo).map(|t| t.id),
+        Some(primero)
+    );
+    assert!(almacen.estado().turno(segundo).is_none());
+}
+
+#[test]
 fn aprobacion_resuelta_con_turno_ajeno_es_inconsistente_y_hace_rollback() {
     let mut almacen = Almacen::en_memoria().unwrap();
     let ids = poblar(&mut almacen);

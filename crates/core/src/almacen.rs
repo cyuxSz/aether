@@ -72,6 +72,9 @@ CREATE TABLE aprobaciones (
 );
 CREATE INDEX idx_hilos_proyecto ON hilos(proyecto);
 CREATE INDEX idx_turnos_hilo ON turnos(hilo);
+-- Respaldo: a lo mucho un turno no terminal (corriendo / esperando_aprobacion) por hilo.
+CREATE UNIQUE INDEX idx_turnos_hilo_activo ON turnos(hilo)
+    WHERE estado IN ('corriendo', 'esperando_aprobacion');
 CREATE INDEX idx_mensajes_hilo ON mensajes(hilo);
 CREATE INDEX idx_aprobaciones_turno ON aprobaciones(turno);
 ";
@@ -292,7 +295,8 @@ impl Almacen {
     ///
     /// La cola es acotada (`CAPACIDAD_SUSCRIPTOR`): un suscriptor que se atrasa
     /// queda desconectado y `Suscripcion::atrasada()` lo distingue de un cierre
-    /// normal; debe ponerse al dia con `eventos_desde(seq)` y volver a suscribirse.
+    /// normal; debe volver a suscribirse primero, luego ponerse al dia con
+    /// `eventos_desde(ultimo_seq)` y descartar los `seq` repetidos.
     pub fn suscribir(&mut self) -> Suscripcion {
         let (emisor, receptor) = sync_channel(CAPACIDAD_SUSCRIPTOR);
         let atrasado = Arc::new(AtomicBool::new(false));
@@ -615,6 +619,21 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             )?;
         }
         Evento::TurnoIniciado { turno } => {
+            let activos: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM turnos WHERE hilo = ?1 AND estado IN (?2, ?3)",
+                params![
+                    turno.hilo.to_string(),
+                    EstadoTurno::Corriendo.como_texto(),
+                    EstadoTurno::EsperandoAprobacion.como_texto()
+                ],
+                |f| f.get(0),
+            )?;
+            if activos > 0 {
+                return Err(ErrorAlmacen::Inconsistente(format!(
+                    "el hilo {} ya tiene un turno activo",
+                    turno.hilo
+                )));
+            }
             tx.execute(
                 "INSERT INTO turnos (id, hilo, estado, inicio, fin) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
