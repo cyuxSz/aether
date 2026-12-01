@@ -1,14 +1,6 @@
-# Avisos de terceros
-
-Aether toma ideas de arquitectura y, en partes que se indican en cada archivo, código portado de
-**t3code** (https://github.com/pingdotgg/t3code, commit `67dce2868bb5aa0687acbc2a31163ef438a771c7`).
-
-t3code se distribuye con esta licencia:
-
-```
 MIT License
 
-Copyright (c) 2026 T3 Tools Inc.
+Copyright (c) 2026 Luis Eduardo Mendoza Menéndez
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -27,6 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-```
-
-Aether no usa el nombre ni la marca «T3».
