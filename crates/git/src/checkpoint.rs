@@ -343,17 +343,18 @@ impl Repo {
 
 /// Enlace simbólico, junction o cualquier reparse point.
 fn es_enlace(m: &std::fs::Metadata) -> bool {
-    if m.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const REPARSE_POINT: u32 = 0x400;
-        if m.file_attributes() & REPARSE_POINT != 0 {
-            return true;
-        }
-    }
+    m.file_type().is_symlink() || es_reparse_point(m)
+}
+
+#[cfg(windows)]
+fn es_reparse_point(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+    m.file_attributes() & REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn es_reparse_point(_m: &std::fs::Metadata) -> bool {
     false
 }
 
