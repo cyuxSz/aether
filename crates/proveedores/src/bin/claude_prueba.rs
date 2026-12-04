@@ -1,0 +1,409 @@
+//! Binario auxiliar para tests de integración del adaptador de Claude Code.
+//!
+//! Se controla mediante la variable de entorno `AETHER_PRUEBA_MODO`:
+//! - `reproducir`: valida los flags obligatorios, lee `AETHER_PRUEBA_FIXTURE`,
+//!   comprueba las líneas `<< ` recibidas por stdin y emite las líneas `>> ` por stdout.
+//!   Si `AETHER_PRUEBA_SEGUIMIENTO=1`, tras el primer turno espera un segundo mensaje
+//!   `user` por stdin y responde con un asistente y un resultado.
+//! - `eco_args`: lee `initialize`, emite los argumentos recibidos y sale con 0.
+//! - `eco_env`: lee `initialize`, emite los valores de `AETHER_PRUEBA_VARS` y sale con 0.
+//! - `terco`: valida flags, lee `initialize` y `user`, emite `system/init` y duerme.
+//! - `crudo_y_desconocido`: emite una línea no JSON, eventos desconocidos y un `result`.
+//! - `tormenta_aprobaciones`: emite `AETHER_PRUEBA_CANTIDAD` solicitudes `can_use_tool`.
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+use std::thread::sleep;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+const FLAGS_OBLIGATORIOS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--permission-mode",
+    "default",
+    "--permission-prompts",
+    "host",
+    "--permission-prompt-tool",
+    "stdio",
+];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let modo = std::env::var("AETHER_PRUEBA_MODO").unwrap_or_default();
+    let stdin = io::stdin();
+    let mut lector = stdin.lock();
+    let mut salida = io::stdout().lock();
+
+    match modo.as_str() {
+        "eco_args" => {
+            let _ = leer_initialize(&mut lector);
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            escribir_json(
+                &mut salida,
+                &json!({"type": "prueba_args", "args": args, "cwd": cwd}),
+            );
+        }
+        "eco_env" => {
+            let _ = leer_initialize(&mut lector);
+            let nombres = std::env::var("AETHER_PRUEBA_VARS").unwrap_or_default();
+            let mut mapa = serde_json::Map::new();
+            for nombre in nombres.split(',').filter(|s| !s.is_empty()) {
+                let val = match std::env::var(nombre) {
+                    Ok(v) => Value::String(v),
+                    Err(_) => Value::Null,
+                };
+                mapa.insert(nombre.to_string(), val);
+            }
+            escribir_json(&mut salida, &json!({"type": "prueba_env", "vars": mapa}));
+        }
+        "terco" => {
+            validar_flags(&args);
+            let _ = leer_initialize(&mut lector);
+            let _ = leer_usuario(&mut lector);
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": "00000000-0000-4000-8000-000000000099",
+                    "cwd": "C:\\repo",
+                    "model": "claude-haiku-5-5",
+                    "permissionMode": "default",
+                    "claude_code_version": "2.1.336",
+                    "tools": ["Read"]
+                }),
+            );
+            loop {
+                sleep(Duration::from_secs(3600));
+            }
+        }
+        "crudo_y_desconocido" => {
+            validar_flags(&args);
+            let _ = leer_initialize(&mut lector);
+            let _ = leer_usuario(&mut lector);
+            let _ = writeln!(salida, "advertencia no json en stdout");
+            let _ = salida.flush();
+            escribir_json(&mut salida, &json!({"type": "evento_futuro", "dato": 42}));
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "system",
+                    "subtype": "subtipo_futuro",
+                    "session_id": "00000000-0000-4000-8000-000000000001"
+                }),
+            );
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "result": "ok",
+                    "session_id": "00000000-0000-4000-8000-000000000001"
+                }),
+            );
+        }
+        "tormenta_aprobaciones" => {
+            validar_flags(&args);
+            let _ = leer_initialize(&mut lector);
+            let _ = leer_usuario(&mut lector);
+            let cantidad: usize = std::env::var("AETHER_PRUEBA_CANTIDAD")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(70);
+            for i in 0..cantidad {
+                escribir_json(
+                    &mut salida,
+                    &json!({
+                        "type": "control_request",
+                        "request_id": format!("req-tormenta-{i}"),
+                        "request": {
+                            "subtype": "can_use_tool",
+                            "tool_name": "Write",
+                            "input": {"file_path": "C:\\repo\\x.txt", "content": "x"}
+                        }
+                    }),
+                );
+            }
+            esperar_eof(&mut lector);
+        }
+        "reproducir" => {
+            validar_flags(&args);
+            reproducir_fixture(&mut lector, &mut salida);
+        }
+        otro => {
+            eprintln!("modo de prueba desconocido: {otro}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn validar_flags(args: &[String]) {
+    let mut i = 0;
+    while i + FLAGS_OBLIGATORIOS.len() <= args.len() {
+        let coincide = FLAGS_OBLIGATORIOS
+            .iter()
+            .enumerate()
+            .all(|(j, esperado)| args[i + j] == *esperado);
+        if coincide {
+            return;
+        }
+        i += 1;
+    }
+    eprintln!("faltan flags obligatorios en argv: {args:?}");
+    std::process::exit(2);
+}
+
+fn leer_linea_json(lector: &mut impl BufRead) -> Value {
+    let mut linea = String::new();
+    match lector.read_line(&mut linea) {
+        Ok(0) => {
+            eprintln!("stdin se cerró antes de recibir el mensaje esperado");
+            std::process::exit(3);
+        }
+        Ok(_) => serde_json::from_str(linea.trim()).unwrap_or_else(|e| {
+            eprintln!("JSON inválido en stdin ({e}): {linea}");
+            std::process::exit(3);
+        }),
+        Err(e) => {
+            eprintln!("error leyendo stdin: {e}");
+            std::process::exit(3);
+        }
+    }
+}
+
+fn leer_initialize(lector: &mut impl BufRead) -> String {
+    let v = leer_linea_json(lector);
+    let ok = v.get("type").and_then(Value::as_str) == Some("control_request")
+        && v.pointer("/request/subtype").and_then(Value::as_str) == Some("initialize");
+    let rid = v
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !ok || rid.trim().is_empty() {
+        eprintln!("se esperaba control_request/initialize válido, llegó: {v}");
+        std::process::exit(3);
+    }
+    rid
+}
+
+fn leer_usuario(lector: &mut impl BufRead) -> String {
+    let v = leer_linea_json(lector);
+    let ok = v.get("type").and_then(Value::as_str) == Some("user")
+        && v.pointer("/message/role").and_then(Value::as_str) == Some("user");
+    let contenido = v
+        .pointer("/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !ok || contenido.trim().is_empty() {
+        eprintln!("se esperaba mensaje user válido, llegó: {v}");
+        std::process::exit(3);
+    }
+    contenido
+}
+
+fn reproducir_fixture(lector: &mut impl BufRead, salida: &mut impl Write) {
+    let ruta = std::env::var("AETHER_PRUEBA_FIXTURE").unwrap_or_else(|_| {
+        eprintln!("falta AETHER_PRUEBA_FIXTURE");
+        std::process::exit(2);
+    });
+    let texto = std::fs::read_to_string(&ruta).unwrap_or_else(|e| {
+        eprintln!("no se pudo leer el fixture {ruta}: {e}");
+        std::process::exit(2);
+    });
+    let lineas: Vec<&str> = texto.lines().filter(|l| !l.trim().is_empty()).collect();
+    let es_log = lineas
+        .iter()
+        .any(|l| l.starts_with("<< ") || l.starts_with(">> "));
+
+    let mut codigo_salida = 0;
+    let mut mapa_ids: HashMap<String, String> = HashMap::new();
+
+    if !es_log {
+        let _ = leer_initialize(lector);
+        let _ = leer_usuario(lector);
+        for l in lineas {
+            let v: Value = serde_json::from_str(l).expect("fixture JSON válido");
+            escribir_json(salida, &v);
+        }
+    } else {
+        let primera_entrada = lineas.iter().find(|l| l.starts_with("<< ")).copied();
+        let espera_init_explicito = primera_entrada
+            .and_then(|l| serde_json::from_str::<Value>(&l[3..]).ok())
+            .is_some_and(|v| {
+                v.get("type").and_then(Value::as_str) == Some("control_request")
+                    && v.pointer("/request/subtype").and_then(Value::as_str) == Some("initialize")
+            });
+        if !espera_init_explicito {
+            let _ = leer_initialize(lector);
+        }
+
+        for l in lineas {
+            if let Some(resto) = l.strip_prefix("## exit ") {
+                if let Ok(c) = resto.trim().parse::<i32>() {
+                    codigo_salida = c;
+                }
+                continue;
+            }
+            if l.starts_with("## ") {
+                continue;
+            }
+            if let Some(cuerpo) = l.strip_prefix("<< ") {
+                let esperado: Value = serde_json::from_str(cuerpo).expect("fixture << válido");
+                validar_entrada(lector, &esperado, &mut mapa_ids);
+            } else if let Some(cuerpo) = l.strip_prefix(">> ") {
+                let mut evento: Value = serde_json::from_str(cuerpo).expect("fixture >> válido");
+                sustituir_request_id(&mut evento, &mapa_ids);
+                escribir_json(salida, &evento);
+            }
+        }
+    }
+
+    if std::env::var("AETHER_PRUEBA_SEGUIMIENTO").as_deref() == Ok("1") {
+        let texto_seg = leer_usuario(lector);
+        let respuesta = format!("seguimiento: {texto_seg}");
+        escribir_json(
+            salida,
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_000000000000000000000099",
+                    "model": "claude-haiku-5-5",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": respuesta}]
+                },
+                "session_id": "00000000-0000-4000-8000-000000000003"
+            }),
+        );
+        escribir_json(
+            salida,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": respuesta,
+                "session_id": "00000000-0000-4000-8000-000000000003"
+            }),
+        );
+    }
+
+    esperar_eof(lector);
+    if codigo_salida != 0 {
+        std::process::exit(codigo_salida);
+    }
+}
+
+fn validar_entrada(
+    lector: &mut impl BufRead,
+    esperado: &Value,
+    mapa_ids: &mut HashMap<String, String>,
+) {
+    match esperado.get("type").and_then(Value::as_str) {
+        Some("control_request") => {
+            let sub = esperado.pointer("/request/subtype").and_then(Value::as_str);
+            let recibido = leer_linea_json(lector);
+            let ok = recibido.get("type").and_then(Value::as_str) == Some("control_request")
+                && recibido.pointer("/request/subtype").and_then(Value::as_str) == sub;
+            let rid_real = recibido
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !ok || rid_real.trim().is_empty() {
+                eprintln!(
+                    "control_request inesperado: se esperaba subtype={sub:?}, llegó {recibido}"
+                );
+                std::process::exit(3);
+            }
+            if let Some(rid_fijo) = esperado.get("request_id").and_then(Value::as_str) {
+                mapa_ids.insert(rid_fijo.to_string(), rid_real.to_string());
+            }
+        }
+        Some("user") => {
+            let _ = leer_usuario(lector);
+        }
+        Some("control_response") => {
+            let recibido = leer_linea_json(lector);
+            let esp_rid = esperado.pointer("/response/request_id");
+            let esp_sub = esperado.pointer("/response/subtype");
+            let esp_beh = esperado.pointer("/response/response/behavior");
+            let ok = recibido.get("type").and_then(Value::as_str) == Some("control_response")
+                && recibido.pointer("/response/request_id") == esp_rid
+                && recibido.pointer("/response/subtype") == esp_sub
+                && recibido.pointer("/response/response/behavior") == esp_beh;
+            if !ok {
+                eprintln!("control_response inesperado: esperado {esperado}, llegó {recibido}");
+                std::process::exit(3);
+            }
+            if esp_beh.and_then(Value::as_str) == Some("allow") {
+                if recibido.pointer("/response/response/updatedInput")
+                    != esperado.pointer("/response/response/updatedInput")
+                {
+                    eprintln!(
+                        "updatedInput inesperado: esperado {}, llegó {}",
+                        esperado
+                            .pointer("/response/response/updatedInput")
+                            .unwrap_or(&Value::Null),
+                        recibido
+                            .pointer("/response/response/updatedInput")
+                            .unwrap_or(&Value::Null),
+                    );
+                    std::process::exit(3);
+                }
+            } else if esp_beh.and_then(Value::as_str) == Some("deny") {
+                let msg = recibido
+                    .pointer("/response/response/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if msg.trim().is_empty() {
+                    eprintln!("mensaje de denegación vacío en control_response: {recibido}");
+                    std::process::exit(3);
+                }
+            }
+        }
+        otro => {
+            eprintln!("tipo de entrada inesperado en fixture: {otro:?}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn sustituir_request_id(evento: &mut Value, mapa_ids: &HashMap<String, String>) {
+    if evento.get("type").and_then(Value::as_str) != Some("control_response") {
+        return;
+    }
+    if let Some(rid) = evento
+        .pointer_mut("/response/request_id")
+        .and_then(|v| v.as_str().map(str::to_string))
+        && let Some(real) = mapa_ids.get(&rid)
+        && let Some(slot) = evento.pointer_mut("/response/request_id")
+    {
+        *slot = Value::String(real.clone());
+    }
+}
+
+fn escribir_json(salida: &mut impl Write, v: &Value) {
+    let s = serde_json::to_string(v).expect("serializar JSON");
+    let _ = writeln!(salida, "{s}");
+    let _ = salida.flush();
+}
+
+fn esperar_eof(lector: &mut impl BufRead) {
+    let mut linea = String::new();
+    loop {
+        linea.clear();
+        match lector.read_line(&mut linea) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
