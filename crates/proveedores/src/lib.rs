@@ -1,6 +1,7 @@
 //! Adaptadores de agentes (Claude Code, OpenCode y agentes ACP) sobre una interfaz común por capacidades.
 
 pub mod acp;
+pub mod agente;
 pub mod claude;
 
 /// Capacidades declaradas por un proveedor de agentes.
