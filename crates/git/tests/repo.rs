@@ -380,7 +380,11 @@ fn restaurar_rechazada_no_crea_checkpoint_de_seguridad() {
     fs::create_dir(raiz.join("vendor")).unwrap();
     git(&raiz.join("vendor"), &["init", "-q"]);
     fs::write(raiz.join("vendor/x"), "x").unwrap();
-    assert!(repo.restaurar_checkpoint(&cp).is_err());
+    assert!(matches!(
+        repo.restaurar_checkpoint(&cp),
+        Err(GitError::Salida(_))
+    ));
+    assert!(raiz.join("vendor/x").exists());
     assert_eq!(repo.listar_checkpoints("h").unwrap().len(), 1);
 }
 

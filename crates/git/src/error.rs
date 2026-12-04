@@ -22,6 +22,7 @@ pub enum GitError {
     #[error("restauración fallida ({causa}); el estado previo está en {referencia}")]
     RestauracionFallida {
         referencia: String,
+        #[source]
         causa: Box<GitError>,
     },
 }

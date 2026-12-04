@@ -163,6 +163,7 @@ impl Repo {
     /// haber borrado nada ni crear el checkpoint de seguridad. Si falla ya con el árbol en
     /// marcha, devuelve `RestauracionFallida` con la referencia del checkpoint de seguridad.
     pub fn restaurar_checkpoint(&self, cp: &Checkpoint) -> Result<Checkpoint, GitError> {
+        validar_hilo(&cp.hilo)?;
         if cp.commit.is_empty() || !cp.commit.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(GitError::ArgumentoInvalido(format!(
                 "commit de checkpoint {:?} no válido",
