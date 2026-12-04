@@ -4,7 +4,10 @@ use aether_core::dominio::{
     Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Instante, Mensaje, Rol, Turno,
 };
 use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
-use aether_core::orquestador::{Comando, ErrorDecision, Estado, Evento, aplicar, decidir};
+use aether_core::orquestador::{
+    Comando, ErrorDecision, Estado, Evento, HistoricoDecision, aplicar, decidir,
+    decidir_con_historico,
+};
 
 const T0: Instante = Instante(1_700_000_000_000);
 const T1: Instante = Instante(1_700_000_005_000);
@@ -316,11 +319,15 @@ fn flujo_de_turno_completo() {
         },
         T1,
     );
-    assert_eq!(tipos(&eventos), ["aprobacion_resuelta"]);
     assert_eq!(
-        estado.aprobacion(aprobacion).unwrap().estado,
-        EstadoAprobacion::Aprobada
+        eventos,
+        vec![Evento::AprobacionResuelta {
+            aprobacion,
+            turno,
+            estado: EstadoAprobacion::Aprobada,
+        }]
     );
+    assert!(estado.aprobacion(aprobacion).is_none());
     assert_eq!(estado.turno(turno).unwrap().estado, EstadoTurno::Corriendo);
 
     let eventos = ejecutar(
@@ -328,10 +335,16 @@ fn flujo_de_turno_completo() {
         Comando::TerminarTurno { turno, exito: true },
         T1,
     );
-    assert_eq!(tipos(&eventos), ["turno_terminado"]);
-    let t = estado.turno(turno).unwrap();
-    assert_eq!(t.estado, EstadoTurno::Completado);
-    assert_eq!(t.fin, Some(T1));
+    assert_eq!(
+        eventos,
+        vec![Evento::TurnoTerminado {
+            turno,
+            hilo,
+            estado: EstadoTurno::Completado,
+            fin: T1,
+        }]
+    );
+    assert!(estado.turno(turno).is_none());
     assert_eq!(estado.hilo(hilo).unwrap().estado, EstadoHilo::Inactivo);
     assert!(estado.turno_activo(hilo).is_none());
 }
@@ -339,7 +352,7 @@ fn flujo_de_turno_completo() {
 #[test]
 fn resolver_rechazando_devuelve_el_turno_a_corriendo() {
     let (mut estado, _, turno, aprobacion) = con_aprobacion();
-    ejecutar(
+    let eventos = ejecutar(
         &mut estado,
         Comando::ResolverAprobacion {
             id: aprobacion,
@@ -348,16 +361,21 @@ fn resolver_rechazando_devuelve_el_turno_a_corriendo() {
         T1,
     );
     assert_eq!(
-        estado.aprobacion(aprobacion).unwrap().estado,
-        EstadoAprobacion::Rechazada
+        eventos,
+        vec![Evento::AprobacionResuelta {
+            aprobacion,
+            turno,
+            estado: EstadoAprobacion::Rechazada,
+        }]
     );
+    assert!(estado.aprobacion(aprobacion).is_none());
     assert_eq!(estado.turno(turno).unwrap().estado, EstadoTurno::Corriendo);
 }
 
 #[test]
 fn terminar_sin_exito_marca_fallido() {
     let (mut estado, hilo, turno) = con_turno();
-    ejecutar(
+    let eventos = ejecutar(
         &mut estado,
         Comando::TerminarTurno {
             turno,
@@ -365,7 +383,16 @@ fn terminar_sin_exito_marca_fallido() {
         },
         T1,
     );
-    assert_eq!(estado.turno(turno).unwrap().estado, EstadoTurno::Fallido);
+    assert_eq!(
+        eventos,
+        vec![Evento::TurnoTerminado {
+            turno,
+            hilo,
+            estado: EstadoTurno::Fallido,
+            fin: T1,
+        }]
+    );
+    assert!(estado.turno(turno).is_none());
     assert_eq!(estado.hilo(hilo).unwrap().estado, EstadoHilo::Inactivo);
 }
 
@@ -373,14 +400,24 @@ fn terminar_sin_exito_marca_fallido() {
 fn cancelar_rechaza_aprobaciones_pendientes_y_termina_el_turno() {
     let (mut estado, hilo, turno, aprobacion) = con_aprobacion();
     let eventos = ejecutar(&mut estado, Comando::CancelarTurno { turno }, T1);
-    assert_eq!(tipos(&eventos), ["aprobacion_resuelta", "turno_terminado"]);
     assert_eq!(
-        estado.aprobacion(aprobacion).unwrap().estado,
-        EstadoAprobacion::Rechazada
+        eventos,
+        vec![
+            Evento::AprobacionResuelta {
+                aprobacion,
+                turno,
+                estado: EstadoAprobacion::Rechazada,
+            },
+            Evento::TurnoTerminado {
+                turno,
+                hilo,
+                estado: EstadoTurno::Cancelado,
+                fin: T1,
+            },
+        ]
     );
-    let t = estado.turno(turno).unwrap();
-    assert_eq!(t.estado, EstadoTurno::Cancelado);
-    assert_eq!(t.fin, Some(T1));
+    assert!(estado.aprobacion(aprobacion).is_none());
+    assert!(estado.turno(turno).is_none());
     assert!(estado.turno_activo(hilo).is_none());
 }
 
@@ -401,6 +438,12 @@ fn tras_terminar_se_puede_iniciar_otro_turno() {
 
 fn error(estado: &Estado, comando: Comando) -> ErrorDecision {
     decidir(estado, &comando, T1).expect_err("el comando debe rechazarse")
+}
+
+/// Rechazo cuando la entidad cerrada ya no esta en memoria y solo se conoce su
+/// estado persistido.
+fn error_con(estado: &Estado, historico: HistoricoDecision, comando: Comando) -> ErrorDecision {
+    decidir_con_historico(estado, &historico, &comando, T1).expect_err("el comando debe rechazarse")
 }
 
 #[test]
@@ -607,8 +650,12 @@ fn rechaza_resolver_aprobacion_inexistente_o_ya_resuelta() {
         },
         T1,
     );
-    let e = error(
+    let e = error_con(
         &estado,
+        HistoricoDecision {
+            turno: None,
+            aprobacion: Some(EstadoAprobacion::Aprobada),
+        },
         Comando::ResolverAprobacion {
             id: aprobacion,
             aprobada: false,
@@ -631,8 +678,12 @@ fn rechaza_aprobacion_con_id_duplicado() {
         },
         T1,
     );
-    let e = error(
+    let e = error_con(
         &estado,
+        HistoricoDecision {
+            turno: None,
+            aprobacion: Some(EstadoAprobacion::Aprobada),
+        },
         Comando::PedirAprobacion {
             id: aprobacion,
             turno,
@@ -653,10 +704,15 @@ fn rechaza_terminar_o_cancelar_un_turno_ya_terminado() {
         Comando::TerminarTurno { turno, exito: true },
         T1,
     );
-    let e = error(&estado, Comando::CancelarTurno { turno });
+    let terminado = HistoricoDecision {
+        turno: Some(EstadoTurno::Completado),
+        aprobacion: None,
+    };
+    let e = error_con(&estado, terminado, Comando::CancelarTurno { turno });
     assert!(matches!(e, ErrorDecision::TurnoYaTerminado { .. }), "{e:?}");
-    let e = error(
+    let e = error_con(
         &estado,
+        terminado,
         Comando::TerminarTurno {
             turno,
             exito: false,

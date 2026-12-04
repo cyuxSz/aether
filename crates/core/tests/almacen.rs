@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aether_core::almacen::{Almacen, ErrorAlmacen};
+use aether_core::almacen::{Almacen, ErrorAlmacen, TamanoEstado};
 use aether_core::dominio::{
     Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje, Rol,
 };
@@ -412,8 +412,13 @@ fn reabrir_la_bd_conserva_proyecciones_estado_y_seq() {
     // Y lo resuelto tambien persiste.
     let almacen = Almacen::abrir(&bd.0).unwrap();
     assert_eq!(
-        almacen.estado().aprobacion(ids.aprobacion).unwrap().estado,
-        EstadoAprobacion::Aprobada
+        almacen
+            .aprobaciones_de_turno(ids.turno)
+            .unwrap()
+            .iter()
+            .find(|a| a.id == ids.aprobacion)
+            .map(|a| a.estado),
+        Some(EstadoAprobacion::Aprobada)
     );
     assert_eq!(
         almacen.turno_activo(ids.hilo).unwrap().unwrap().estado,
@@ -666,8 +671,13 @@ fn segunda_resolucion_de_la_misma_aprobacion_falla_y_la_primera_queda() {
     assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
     assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
     assert_eq!(
-        almacen.estado().aprobacion(ids.aprobacion).unwrap().estado,
-        EstadoAprobacion::Aprobada
+        almacen
+            .aprobaciones_de_turno(ids.turno)
+            .unwrap()
+            .iter()
+            .find(|a| a.id == ids.aprobacion)
+            .map(|a| a.estado),
+        Some(EstadoAprobacion::Aprobada)
     );
 }
 
@@ -998,7 +1008,7 @@ fn turno_terminado_con_estado_no_terminal_se_rechaza() {
 #[test]
 fn turno_terminado_repetido_no_reescribe_el_estado_final() {
     let mut almacen = Almacen::en_memoria().unwrap();
-    let (_, _, turno) = turno_corriendo(&mut almacen);
+    let (_, hilo, turno) = turno_corriendo(&mut almacen);
     let viejo = almacen.estado().clone();
     let eventos = decidir_sobre(&viejo, Comando::TerminarTurno { turno, exito: true });
     almacen
@@ -1006,7 +1016,12 @@ fn turno_terminado_repetido_no_reescribe_el_estado_final() {
         .unwrap();
     assert_rechazo_sin_cambios(&mut almacen, eventos);
     assert_eq!(
-        almacen.estado().turno(turno).map(|t| t.estado),
+        almacen
+            .turnos_de_hilo(hilo)
+            .unwrap()
+            .iter()
+            .find(|t| t.id == turno)
+            .map(|t| t.estado),
         Some(EstadoTurno::Cancelado)
     );
 }
@@ -1043,7 +1058,12 @@ fn turno_terminado_viejo_no_libera_el_hilo_de_un_turno_nuevo() {
     );
     assert_eq!(estado_hilo(&almacen, proyecto, hilo), EstadoHilo::Ocupado);
     assert_eq!(
-        almacen.estado().turno(primero).map(|t| t.estado),
+        almacen
+            .turnos_de_hilo(hilo)
+            .unwrap()
+            .iter()
+            .find(|t| t.id == primero)
+            .map(|t| t.estado),
         Some(EstadoTurno::Completado)
     );
 }
@@ -1084,4 +1104,794 @@ fn abrir_ajusta_a_0600_una_bd_existente() {
     let almacen = Almacen::abrir(&bd.0).unwrap();
     assert_eq!(almacen.version_esquema().unwrap(), 1);
     assert_eq!(modo(&bd.0), 0o600);
+}
+
+// ---------- Estado acotado en memoria y consultas historicas ----------
+
+/// Crea un proyecto y un hilo listos para ejecutar turnos.
+fn crear_proyecto_y_hilo(almacen: &mut Almacen) -> (ProyectoId, HiloId) {
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::CrearProyecto {
+                id: proyecto,
+                nombre: "aether".into(),
+                ruta: "C:/proyectos/aether".into(),
+            },
+            T0,
+        )
+        .unwrap();
+    almacen
+        .ejecutar(
+            Comando::CrearHilo {
+                id: hilo,
+                proyecto,
+                titulo: "Principal".into(),
+                proveedor: "claude".into(),
+            },
+            T0,
+        )
+        .unwrap();
+    (proyecto, hilo)
+}
+
+/// Agrega un hilo adicional al proyecto indicado.
+fn agregar_hilo(almacen: &mut Almacen, proyecto: ProyectoId, titulo: &str) -> HiloId {
+    let hilo = HiloId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::CrearHilo {
+                id: hilo,
+                proyecto,
+                titulo: titulo.into(),
+                proveedor: "claude".into(),
+            },
+            T0,
+        )
+        .unwrap();
+    hilo
+}
+
+/// Ejecuta un turno completo con una aprobacion y lo cierra en el estado final indicado.
+fn ejecutar_turno_cerrado(
+    almacen: &mut Almacen,
+    hilo: HiloId,
+    final_esperado: EstadoTurno,
+) -> (TurnoId, AprobacionId) {
+    let turno = TurnoId::nuevo();
+    let aprobacion = AprobacionId::nuevo();
+    almacen
+        .ejecutar(Comando::IniciarTurno { id: turno, hilo }, T0)
+        .unwrap();
+    almacen
+        .ejecutar(
+            Comando::PedirAprobacion {
+                id: aprobacion,
+                turno,
+                descripcion: "Ejecutar herramienta".into(),
+            },
+            T1,
+        )
+        .unwrap();
+    match final_esperado {
+        EstadoTurno::Completado => {
+            almacen
+                .ejecutar(
+                    Comando::ResolverAprobacion {
+                        id: aprobacion,
+                        aprobada: true,
+                    },
+                    T1,
+                )
+                .unwrap();
+            almacen
+                .ejecutar(Comando::TerminarTurno { turno, exito: true }, T2)
+                .unwrap();
+        }
+        EstadoTurno::Fallido => {
+            almacen
+                .ejecutar(
+                    Comando::ResolverAprobacion {
+                        id: aprobacion,
+                        aprobada: false,
+                    },
+                    T1,
+                )
+                .unwrap();
+            almacen
+                .ejecutar(
+                    Comando::TerminarTurno {
+                        turno,
+                        exito: false,
+                    },
+                    T2,
+                )
+                .unwrap();
+        }
+        EstadoTurno::Cancelado => {
+            almacen
+                .ejecutar(Comando::CancelarTurno { turno }, T2)
+                .unwrap();
+        }
+        otro => panic!("estado terminal esperado, recibido {otro:?}"),
+    }
+    (turno, aprobacion)
+}
+
+#[test]
+fn estado_en_memoria_no_retiene_turnos_terminados_ni_aprobaciones_resueltas() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (proyecto, hilo_historial) = crear_proyecto_y_hilo(&mut almacen);
+    let hilo_activo = agregar_hilo(&mut almacen, proyecto, "Activo");
+
+    let mut muestras_turnos = Vec::new();
+    let mut muestras_aprobaciones = Vec::new();
+    for i in 0..30 {
+        let final_turno = match i % 3 {
+            0 => EstadoTurno::Completado,
+            1 => EstadoTurno::Fallido,
+            _ => EstadoTurno::Cancelado,
+        };
+        let (t, a) = ejecutar_turno_cerrado(&mut almacen, hilo_historial, final_turno);
+        if i < 3 {
+            muestras_turnos.push(t);
+            muestras_aprobaciones.push(a);
+        }
+    }
+
+    // Deja un turno activo con una aprobacion pendiente en el segundo hilo.
+    let turno_activo = TurnoId::nuevo();
+    let aprobacion_pendiente = AprobacionId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::IniciarTurno {
+                id: turno_activo,
+                hilo: hilo_activo,
+            },
+            T0,
+        )
+        .unwrap();
+    almacen
+        .ejecutar(
+            Comando::PedirAprobacion {
+                id: aprobacion_pendiente,
+                turno: turno_activo,
+                descripcion: "Pendiente".into(),
+            },
+            T1,
+        )
+        .unwrap();
+
+    assert_eq!(
+        almacen.tamano_estado(),
+        TamanoEstado {
+            proyectos: 1,
+            hilos: 2,
+            turnos: 1,
+            aprobaciones: 1,
+        }
+    );
+    let estado = almacen.estado();
+    assert_eq!(
+        estado.turno(turno_activo).map(|t| t.estado),
+        Some(EstadoTurno::EsperandoAprobacion)
+    );
+    assert_eq!(
+        estado.aprobacion(aprobacion_pendiente).map(|a| a.estado),
+        Some(EstadoAprobacion::Pendiente)
+    );
+    for t in muestras_turnos {
+        assert!(estado.turno(t).is_none(), "turno terminado retenido: {t}");
+    }
+    for a in muestras_aprobaciones {
+        assert!(
+            estado.aprobacion(a).is_none(),
+            "aprobacion resuelta retenida: {a}"
+        );
+    }
+}
+
+#[test]
+fn reabrir_bd_con_historial_carga_solo_turnos_activos_y_aprobaciones_pendientes() {
+    let bd = BdTemporal::nueva("reabrir-acotado");
+    let (t_cerrado, a_cerrada, t_corriendo, a_resuelta_en_activo, t_esperando, a_pendiente) = {
+        let mut almacen = Almacen::abrir(&bd.0).unwrap();
+        let (proyecto, hilo_historial) = crear_proyecto_y_hilo(&mut almacen);
+        let hilo_corriendo = agregar_hilo(&mut almacen, proyecto, "Corriendo");
+        let hilo_esperando = agregar_hilo(&mut almacen, proyecto, "Esperando");
+
+        let (t_cerrado, a_cerrada) =
+            ejecutar_turno_cerrado(&mut almacen, hilo_historial, EstadoTurno::Completado);
+        for i in 1..40 {
+            let fin = match i % 3 {
+                0 => EstadoTurno::Completado,
+                1 => EstadoTurno::Fallido,
+                _ => EstadoTurno::Cancelado,
+            };
+            ejecutar_turno_cerrado(&mut almacen, hilo_historial, fin);
+        }
+
+        // Turno activo corriendo que ya tuvo una aprobacion resuelta.
+        let t_corriendo = TurnoId::nuevo();
+        let a_resuelta_en_activo = AprobacionId::nuevo();
+        almacen
+            .ejecutar(
+                Comando::IniciarTurno {
+                    id: t_corriendo,
+                    hilo: hilo_corriendo,
+                },
+                T0,
+            )
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::PedirAprobacion {
+                    id: a_resuelta_en_activo,
+                    turno: t_corriendo,
+                    descripcion: "Paso previo".into(),
+                },
+                T1,
+            )
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::ResolverAprobacion {
+                    id: a_resuelta_en_activo,
+                    aprobada: true,
+                },
+                T1,
+            )
+            .unwrap();
+
+        // Turno activo esperando aprobacion pendiente.
+        let t_esperando = TurnoId::nuevo();
+        let a_pendiente = AprobacionId::nuevo();
+        almacen
+            .ejecutar(
+                Comando::IniciarTurno {
+                    id: t_esperando,
+                    hilo: hilo_esperando,
+                },
+                T0,
+            )
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::PedirAprobacion {
+                    id: a_pendiente,
+                    turno: t_esperando,
+                    descripcion: "Aprobar comando".into(),
+                },
+                T1,
+            )
+            .unwrap();
+
+        (
+            t_cerrado,
+            a_cerrada,
+            t_corriendo,
+            a_resuelta_en_activo,
+            t_esperando,
+            a_pendiente,
+        )
+    };
+
+    let almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(
+        almacen.tamano_estado(),
+        TamanoEstado {
+            proyectos: 1,
+            hilos: 3,
+            turnos: 2,
+            aprobaciones: 1,
+        }
+    );
+    let estado = almacen.estado();
+    assert_eq!(
+        estado.turno(t_corriendo).map(|t| t.estado),
+        Some(EstadoTurno::Corriendo)
+    );
+    assert_eq!(
+        estado.turno(t_esperando).map(|t| t.estado),
+        Some(EstadoTurno::EsperandoAprobacion)
+    );
+    assert_eq!(
+        estado.aprobacion(a_pendiente).map(|a| a.estado),
+        Some(EstadoAprobacion::Pendiente)
+    );
+    assert!(estado.turno(t_cerrado).is_none());
+    assert!(estado.aprobacion(a_cerrada).is_none());
+    assert!(estado.aprobacion(a_resuelta_en_activo).is_none());
+}
+
+#[test]
+fn consultas_bajo_demanda_devuelven_historial_completo_de_turnos_y_aprobaciones() {
+    let bd = BdTemporal::nueva("consultas-historial");
+    let (hilo, hilo_vacio, t1, a1, a2, t2, t3, a3, t4, a4) = {
+        let mut almacen = Almacen::abrir(&bd.0).unwrap();
+        let (proyecto, hilo) = crear_proyecto_y_hilo(&mut almacen);
+        let hilo_vacio = agregar_hilo(&mut almacen, proyecto, "Vacio");
+
+        // Turno 1: completado con dos aprobaciones (aprobada y rechazada).
+        let t1 = TurnoId::nuevo();
+        let a1 = AprobacionId::nuevo();
+        let a2 = AprobacionId::nuevo();
+        almacen
+            .ejecutar(Comando::IniciarTurno { id: t1, hilo }, T0)
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::PedirAprobacion {
+                    id: a1,
+                    turno: t1,
+                    descripcion: "Primera".into(),
+                },
+                T0,
+            )
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::ResolverAprobacion {
+                    id: a1,
+                    aprobada: true,
+                },
+                T0,
+            )
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::PedirAprobacion {
+                    id: a2,
+                    turno: t1,
+                    descripcion: "Segunda".into(),
+                },
+                T1,
+            )
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::ResolverAprobacion {
+                    id: a2,
+                    aprobada: false,
+                },
+                T1,
+            )
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::TerminarTurno {
+                    turno: t1,
+                    exito: true,
+                },
+                T1,
+            )
+            .unwrap();
+
+        // Turno 2: fallido sin aprobaciones.
+        let t2 = TurnoId::nuevo();
+        almacen
+            .ejecutar(Comando::IniciarTurno { id: t2, hilo }, T1)
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::TerminarTurno {
+                    turno: t2,
+                    exito: false,
+                },
+                T2,
+            )
+            .unwrap();
+
+        // Turno 3: cancelado con aprobacion rechazada al cancelar.
+        let t3 = TurnoId::nuevo();
+        let a3 = AprobacionId::nuevo();
+        almacen
+            .ejecutar(Comando::IniciarTurno { id: t3, hilo }, T2)
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::PedirAprobacion {
+                    id: a3,
+                    turno: t3,
+                    descripcion: "Cancelada".into(),
+                },
+                T2,
+            )
+            .unwrap();
+        almacen
+            .ejecutar(Comando::CancelarTurno { turno: t3 }, T2)
+            .unwrap();
+
+        // Turno 4: activo esperando aprobacion pendiente.
+        let t4 = TurnoId::nuevo();
+        let a4 = AprobacionId::nuevo();
+        almacen
+            .ejecutar(Comando::IniciarTurno { id: t4, hilo }, T2)
+            .unwrap();
+        almacen
+            .ejecutar(
+                Comando::PedirAprobacion {
+                    id: a4,
+                    turno: t4,
+                    descripcion: "Pendiente".into(),
+                },
+                T2,
+            )
+            .unwrap();
+
+        let verificar = |almacen: &Almacen| {
+            let turnos = almacen.turnos_de_hilo(hilo).unwrap();
+            assert_eq!(
+                turnos.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![t1, t2, t3, t4]
+            );
+            assert_eq!(
+                turnos.iter().map(|t| t.estado).collect::<Vec<_>>(),
+                vec![
+                    EstadoTurno::Completado,
+                    EstadoTurno::Fallido,
+                    EstadoTurno::Cancelado,
+                    EstadoTurno::EsperandoAprobacion,
+                ]
+            );
+            assert_eq!(turnos[0].inicio, T0);
+            assert_eq!(turnos[0].fin, Some(T1));
+            assert_eq!(turnos[3].fin, None);
+            assert!(almacen.turnos_de_hilo(hilo_vacio).unwrap().is_empty());
+            assert!(almacen.turnos_de_hilo(HiloId::nuevo()).unwrap().is_empty());
+
+            let aprob_t1 = almacen.aprobaciones_de_turno(t1).unwrap();
+            assert_eq!(
+                aprob_t1.iter().map(|a| a.id).collect::<Vec<_>>(),
+                vec![a1, a2]
+            );
+            assert_eq!(aprob_t1[0].estado, EstadoAprobacion::Aprobada);
+            assert_eq!(aprob_t1[0].descripcion, "Primera");
+            assert_eq!(aprob_t1[1].estado, EstadoAprobacion::Rechazada);
+            assert_eq!(aprob_t1[1].descripcion, "Segunda");
+            assert!(almacen.aprobaciones_de_turno(t2).unwrap().is_empty());
+
+            let aprob_t3 = almacen.aprobaciones_de_turno(t3).unwrap();
+            assert_eq!(aprob_t3.len(), 1);
+            assert_eq!(aprob_t3[0].id, a3);
+            assert_eq!(aprob_t3[0].estado, EstadoAprobacion::Rechazada);
+
+            let aprob_t4 = almacen.aprobaciones_de_turno(t4).unwrap();
+            assert_eq!(aprob_t4.len(), 1);
+            assert_eq!(aprob_t4[0].id, a4);
+            assert_eq!(aprob_t4[0].estado, EstadoAprobacion::Pendiente);
+
+            assert!(
+                almacen
+                    .aprobaciones_de_turno(TurnoId::nuevo())
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+        verificar(&almacen);
+        (hilo, hilo_vacio, t1, a1, a2, t2, t3, a3, t4, a4)
+    };
+
+    // Las mismas consultas bajo demanda funcionan tras reabrir la BD.
+    let almacen = Almacen::abrir(&bd.0).unwrap();
+    let turnos = almacen.turnos_de_hilo(hilo).unwrap();
+    assert_eq!(
+        turnos.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![t1, t2, t3, t4]
+    );
+    assert_eq!(turnos[0].estado, EstadoTurno::Completado);
+    assert_eq!(turnos[1].estado, EstadoTurno::Fallido);
+    assert_eq!(turnos[2].estado, EstadoTurno::Cancelado);
+    assert_eq!(turnos[3].estado, EstadoTurno::EsperandoAprobacion);
+    assert!(almacen.turnos_de_hilo(hilo_vacio).unwrap().is_empty());
+
+    let aprob_t1 = almacen.aprobaciones_de_turno(t1).unwrap();
+    assert_eq!(
+        aprob_t1.iter().map(|a| a.id).collect::<Vec<_>>(),
+        vec![a1, a2]
+    );
+    assert_eq!(almacen.aprobaciones_de_turno(t3).unwrap()[0].id, a3);
+    assert_eq!(almacen.aprobaciones_de_turno(t4).unwrap()[0].id, a4);
+}
+
+#[test]
+fn errores_de_decision_sobre_entidades_cerradas_se_mantienen_sin_retenerlas_en_memoria() {
+    let bd = BdTemporal::nueva("errores-entidades-cerradas");
+    let mut almacen = Almacen::abrir(&bd.0).unwrap();
+    let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let (t_completado, a_aprobada) =
+        ejecutar_turno_cerrado(&mut almacen, hilo, EstadoTurno::Completado);
+    let (t_cancelado, a_rechazada) =
+        ejecutar_turno_cerrado(&mut almacen, hilo, EstadoTurno::Cancelado);
+
+    let verificar = |almacen: &mut Almacen| {
+        assert_eq!(almacen.tamano_estado().turnos, 0);
+        assert_eq!(almacen.tamano_estado().aprobaciones, 0);
+        let eventos_antes = almacen.eventos_desde(0).unwrap().len();
+
+        let e = almacen
+            .ejecutar(
+                Comando::ResolverAprobacion {
+                    id: a_aprobada,
+                    aprobada: false,
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::AprobacionYaResuelta(id)) if id == a_aprobada),
+            "{e:?}"
+        );
+
+        let e = almacen
+            .ejecutar(
+                Comando::ResolverAprobacion {
+                    id: a_rechazada,
+                    aprobada: true,
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::AprobacionYaResuelta(id)) if id == a_rechazada),
+            "{e:?}"
+        );
+
+        let inexistente_a = AprobacionId::nuevo();
+        let e = almacen
+            .ejecutar(
+                Comando::ResolverAprobacion {
+                    id: inexistente_a,
+                    aprobada: true,
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::AprobacionNoExiste(id)) if id == inexistente_a),
+            "{e:?}"
+        );
+
+        let e = almacen
+            .ejecutar(
+                Comando::TerminarTurno {
+                    turno: t_completado,
+                    exito: false,
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::TurnoYaTerminado(id)) if id == t_completado),
+            "{e:?}"
+        );
+
+        let e = almacen
+            .ejecutar(Comando::CancelarTurno { turno: t_cancelado }, T2)
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::TurnoYaTerminado(id)) if id == t_cancelado),
+            "{e:?}"
+        );
+
+        let inexistente_t = TurnoId::nuevo();
+        let e = almacen
+            .ejecutar(
+                Comando::CancelarTurno {
+                    turno: inexistente_t,
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::TurnoNoExiste(id)) if id == inexistente_t),
+            "{e:?}"
+        );
+
+        let e = almacen
+            .ejecutar(
+                Comando::AgregarSalidaAsistente {
+                    id: MensajeId::nuevo(),
+                    turno: t_completado,
+                    contenido: "tarde".into(),
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::TurnoNoCorriendo(id)) if id == t_completado),
+            "{e:?}"
+        );
+
+        let e = almacen
+            .ejecutar(
+                Comando::PedirAprobacion {
+                    id: AprobacionId::nuevo(),
+                    turno: t_completado,
+                    descripcion: "tarde".into(),
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::TurnoNoCorriendo(id)) if id == t_completado),
+            "{e:?}"
+        );
+
+        // Precedencia: sobre turno cerrado con id de aprobacion ya usado prevalece AprobacionYaExiste.
+        let e = almacen
+            .ejecutar(
+                Comando::PedirAprobacion {
+                    id: a_aprobada,
+                    turno: t_completado,
+                    descripcion: "duplicada".into(),
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::AprobacionYaExiste(id)) if id == a_aprobada),
+            "{e:?}"
+        );
+
+        let e = almacen
+            .ejecutar(
+                Comando::IniciarTurno {
+                    id: t_completado,
+                    hilo,
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::TurnoYaExiste(id)) if id == t_completado),
+            "{e:?}"
+        );
+
+        assert_eq!(
+            almacen.eventos_desde(0).unwrap().len(),
+            eventos_antes,
+            "los rechazos no deben escribir eventos"
+        );
+
+        // Reutilizar el id de una aprobacion ya resuelta sobre un turno activo nuevo.
+        let t_activo = TurnoId::nuevo();
+        almacen
+            .ejecutar(Comando::IniciarTurno { id: t_activo, hilo }, T2)
+            .unwrap();
+        let e = almacen
+            .ejecutar(
+                Comando::PedirAprobacion {
+                    id: a_aprobada,
+                    turno: t_activo,
+                    descripcion: "duplicada".into(),
+                },
+                T2,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e, ErrorAlmacen::Decision(ErrorDecision::AprobacionYaExiste(id)) if id == a_aprobada),
+            "{e:?}"
+        );
+        almacen
+            .ejecutar(
+                Comando::TerminarTurno {
+                    turno: t_activo,
+                    exito: true,
+                },
+                T2,
+            )
+            .unwrap();
+    };
+
+    verificar(&mut almacen);
+    drop(almacen);
+
+    let mut reabierto = Almacen::abrir(&bd.0).unwrap();
+    verificar(&mut reabierto);
+}
+
+#[test]
+fn refrescar_desde_otra_conexion_solo_carga_activos_y_pendientes() {
+    let bd = BdTemporal::nueva("refrescar-acotado");
+    let mut a = Almacen::abrir(&bd.0).unwrap();
+    let mut b = Almacen::abrir(&bd.0).unwrap();
+
+    let (proyecto, hilo_historial) = crear_proyecto_y_hilo(&mut a);
+    let hilo_activo = agregar_hilo(&mut a, proyecto, "Activo");
+
+    let (t_cerrado, a_resuelta) =
+        ejecutar_turno_cerrado(&mut a, hilo_historial, EstadoTurno::Completado);
+    for i in 1..20 {
+        let fin = if i % 2 == 0 {
+            EstadoTurno::Fallido
+        } else {
+            EstadoTurno::Cancelado
+        };
+        ejecutar_turno_cerrado(&mut a, hilo_historial, fin);
+    }
+
+    let t_activo = TurnoId::nuevo();
+    let a_pendiente = AprobacionId::nuevo();
+    a.ejecutar(
+        Comando::IniciarTurno {
+            id: t_activo,
+            hilo: hilo_activo,
+        },
+        T0,
+    )
+    .unwrap();
+    a.ejecutar(
+        Comando::PedirAprobacion {
+            id: a_pendiente,
+            turno: t_activo,
+            descripcion: "Esperando".into(),
+        },
+        T1,
+    )
+    .unwrap();
+
+    assert!(b.refrescar().unwrap());
+    assert_eq!(
+        b.tamano_estado(),
+        TamanoEstado {
+            proyectos: 1,
+            hilos: 2,
+            turnos: 1,
+            aprobaciones: 1,
+        }
+    );
+    assert_eq!(b.estado(), a.estado());
+    assert_eq!(b.turnos_de_hilo(hilo_historial).unwrap().len(), 20);
+
+    let e = b
+        .ejecutar(
+            Comando::ResolverAprobacion {
+                id: a_resuelta,
+                aprobada: false,
+            },
+            T2,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e, ErrorAlmacen::Decision(ErrorDecision::AprobacionYaResuelta(id)) if id == a_resuelta),
+        "{e:?}"
+    );
+    let e = b
+        .ejecutar(Comando::CancelarTurno { turno: t_cerrado }, T2)
+        .unwrap_err();
+    assert!(
+        matches!(e, ErrorAlmacen::Decision(ErrorDecision::TurnoYaTerminado(id)) if id == t_cerrado),
+        "{e:?}"
+    );
+
+    // Cuando `a` cierra el turno activo, `b.refrescar()` tambien lo libera de memoria.
+    a.ejecutar(
+        Comando::ResolverAprobacion {
+            id: a_pendiente,
+            aprobada: true,
+        },
+        T2,
+    )
+    .unwrap();
+    a.ejecutar(
+        Comando::TerminarTurno {
+            turno: t_activo,
+            exito: true,
+        },
+        T2,
+    )
+    .unwrap();
+    assert!(b.refrescar().unwrap());
+    assert_eq!(
+        b.tamano_estado(),
+        TamanoEstado {
+            proyectos: 1,
+            hilos: 2,
+            turnos: 0,
+            aprobaciones: 0,
+        }
+    );
+    assert_eq!(b.estado(), a.estado());
 }
