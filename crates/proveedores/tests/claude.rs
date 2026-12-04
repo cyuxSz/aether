@@ -700,10 +700,8 @@ fn fixtures_no_contienen_datos_sensibles() {
                 continue;
             }
             if linea.starts_with("## ") {
-                assert!(
-                    !linea.to_ascii_lowercase().contains("c:\\users\\"),
-                    "metadatos con ruta de perfil en {nombre}"
-                );
+                // Las líneas de metadatos son texto libre: se revisan como cadena.
+                revisar(&Value::String(linea.to_owned()), nombre);
                 continue;
             }
             let cuerpo = linea
