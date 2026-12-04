@@ -607,17 +607,13 @@ mod pruebas {
         std::fs::create_dir(&fuera).unwrap();
         std::fs::write(fuera.join("valioso"), "v").unwrap();
         std::os::unix::fs::symlink(&fuera, repo.raiz.join("d")).unwrap();
-        // Un symlink no rastreado es una entrada sobrante: se puede quitar el enlace
-        // (sin tocar su destino) o rechazar; nunca escribir ni borrar a través de él.
-        match repo.restaurar_checkpoint(&cp) {
-            Ok(()) => {
-                let m = std::fs::symlink_metadata(repo.raiz.join("d")).unwrap();
-                assert!(m.is_dir(), "d debe ser un directorio real");
-                assert_eq!(std::fs::read_to_string(repo.raiz.join("d/f")).unwrap(), "x");
-                assert!(!fuera.join("f").exists());
-            }
-            Err(e) => assert!(matches!(e, GitError::ArgumentoInvalido(_)), "{e:?}"),
-        }
+        // Un symlink no rastreado es una entrada sobrante: se quita el enlace sin
+        // tocar su destino y se restaura el directorio real.
+        repo.restaurar_checkpoint(&cp).unwrap();
+        let m = std::fs::symlink_metadata(repo.raiz.join("d")).unwrap();
+        assert!(m.is_dir(), "d debe ser un directorio real");
+        assert_eq!(std::fs::read_to_string(repo.raiz.join("d/f")).unwrap(), "x");
+        assert!(!fuera.join("f").exists());
         assert_eq!(std::fs::read_to_string(fuera.join("valioso")).unwrap(), "v");
     }
 
