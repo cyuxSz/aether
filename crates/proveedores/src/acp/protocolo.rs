@@ -312,6 +312,8 @@ pub struct SolicitudPermiso {
     pub session_id: String,
     pub llamada: LlamadaHerramienta,
     pub opciones: Vec<OpcionPermiso>,
+    /// Tamaño en bytes del `toolCall` serializado tal como lo envió el agente.
+    pub bytes_llamada: usize,
 }
 
 /// Opción seleccionable dentro de `session/request_permission.params.options`.
@@ -475,7 +477,7 @@ fn validar_id_cliente(id: &IdRpc) -> Result<(), ErrorAcp> {
     }
 }
 
-fn id_desde_valor(valor: &Value) -> Result<IdRpc, ErrorAcp> {
+pub(super) fn id_desde_valor(valor: &Value) -> Result<IdRpc, ErrorAcp> {
     match valor {
         Value::Number(n) => n
             .as_i64()
@@ -729,6 +731,7 @@ fn solicitud_permiso(id: IdRpc, params: &Value) -> Result<SolicitudPermiso, Erro
     let llamada = params
         .get("toolCall")
         .ok_or_else(|| protocolo("session/request_permission sin toolCall"))?;
+    let bytes_llamada = serde_json::to_vec(llamada)?.len();
     let llamada = llamada_desde(herramienta(objeto(llamada, "toolCall")?)?);
 
     let lista = params
@@ -750,8 +753,8 @@ fn solicitud_permiso(id: IdRpc, params: &Value) -> Result<SolicitudPermiso, Erro
         }
         opciones.push(OpcionPermiso {
             option_id,
-            nombre: texto_visible(&texto_opcional(item, "name").unwrap_or_default()),
-            tipo: tipo_opcion(&texto_opcional(item, "kind").unwrap_or_default()),
+            nombre: texto_visible(&texto_requerido(item, "name")?),
+            tipo: tipo_opcion(&texto_requerido(item, "kind")?),
         });
     }
     Ok(SolicitudPermiso {
@@ -759,6 +762,7 @@ fn solicitud_permiso(id: IdRpc, params: &Value) -> Result<SolicitudPermiso, Erro
         session_id,
         llamada,
         opciones,
+        bytes_llamada,
     })
 }
 
@@ -890,20 +894,34 @@ fn opcion_config(valor: &Value) -> Option<OpcionConfig> {
         opciones: o
             .get("options")
             .and_then(Value::as_array)
-            .map(|l| {
-                l.iter()
-                    .filter_map(|e| {
-                        let e = e.as_object()?;
-                        Some(ValorOpcionConfig {
-                            valor: e.get("value")?.as_str()?.to_owned(),
-                            nombre: texto_opcional(e, "name").unwrap_or_default(),
-                            descripcion: texto_opcional(e, "description"),
-                        })
-                    })
-                    .collect()
-            })
+            .map(|l| valores_config(l))
             .unwrap_or_default(),
     })
+}
+
+/// Decodifica los valores de un selector; los grupos (`options` anidadas sin
+/// `value` propio) se aplanan conservando el orden.
+fn valores_config(lista: &[Value]) -> Vec<ValorOpcionConfig> {
+    let mut salida = Vec::new();
+    for e in lista {
+        let Some(e) = e.as_object() else { continue };
+        if let Some(valor) = e.get("value").and_then(Value::as_str) {
+            salida.push(ValorOpcionConfig {
+                valor: valor.to_owned(),
+                nombre: texto_opcional(e, "name").unwrap_or_default(),
+                descripcion: texto_opcional(e, "description"),
+            });
+        } else if let Some(grupo) = e.get("options").and_then(Value::as_array) {
+            salida.extend(grupo.iter().filter_map(Value::as_object).filter_map(|g| {
+                Some(ValorOpcionConfig {
+                    valor: g.get("value")?.as_str()?.to_owned(),
+                    nombre: texto_opcional(g, "name").unwrap_or_default(),
+                    descripcion: texto_opcional(g, "description"),
+                })
+            }));
+        }
+    }
+    salida
 }
 
 /// Decodifica el objeto `result` de la respuesta a `session/new`.
@@ -966,6 +984,9 @@ pub fn codificar_nueva_sesion(id: &IdRpc, cwd: &str) -> Result<Value, ErrorAcp> 
     validar_id_cliente(id)?;
     if cwd.trim().is_empty() || cwd.contains('\0') {
         return Err(entrada("cwd inválido: vacío o con carácter nulo"));
+    }
+    if !std::path::Path::new(cwd).is_absolute() {
+        return Err(entrada("cwd inválido: debe ser una ruta absoluta"));
     }
     Ok(json!({
         "jsonrpc": "2.0",

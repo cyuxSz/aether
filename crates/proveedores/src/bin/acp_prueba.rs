@@ -23,6 +23,10 @@
 //! - `permiso_invalido`: emite permisos fuera de turno y de otra sesión y exige `cancelled`.
 //! - `version_distinta`: responde a `initialize` con una versión de protocolo distinta.
 //! - `handshake_enorme`: emite más de 4 MiB de notificaciones durante el handshake.
+//! - `silencio_handshake`: lee `initialize` y no responde, manteniendo stdout abierto.
+//! - `respuesta_ambigua`: responde a `session/prompt` con `result` y `error` a la vez.
+//! - `tormenta_y_otra_sesion`: emite el máximo de permisos pendientes y luego uno de
+//!   otra sesión que debe recibir `cancelled`.
 //! - `result_y_salir`: responde a `session/prompt` con `end_turn` y sale de inmediato.
 
 use std::collections::HashMap;
@@ -523,6 +527,36 @@ fn main() {
                 }),
             );
         }
+        "respuesta_ambigua" => {
+            let _ = completar_handshake(&mut lector, &mut salida, SESSION_ID_BASE);
+            let (id_prompt, _) = leer_prompt(&mut lector, SESSION_ID_BASE);
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id_prompt,
+                    "result": {"stopReason": "end_turn"},
+                    "error": {"code": -32000, "message": "ambigua"}
+                }),
+            );
+            esperar_eof(&mut lector);
+        }
+        "tormenta_y_otra_sesion" => {
+            let _ = completar_handshake(&mut lector, &mut salida, SESSION_ID_BASE);
+            let _ = leer_prompt(&mut lector, SESSION_ID_BASE);
+            for i in 0..64 {
+                emitir_permiso(&mut salida, &format!("p-{i}"), SESSION_ID_BASE);
+            }
+            emitir_permiso(&mut salida, "p-otra-sesion", "ses_otra");
+            exigir_cancelado(&mut lector, "p-otra-sesion");
+            esperar_eof(&mut lector);
+        }
+        "silencio_handshake" => {
+            let _ = leer_initialize(&mut lector);
+            loop {
+                sleep(Duration::from_secs(3600));
+            }
+        }
         "reproducir" => {
             reproducir_fixture(&mut lector, &mut salida);
         }
@@ -766,7 +800,7 @@ fn reproducir_fixture(lector: &mut impl BufRead, salida: &mut impl Write) {
         );
     }
 
-    esperar_eof(lector);
+    exigir_eof(lector);
 }
 
 fn validar_entrada_fixture(
@@ -840,6 +874,25 @@ fn esperar_eof(lector: &mut impl BufRead) {
         match lector.read_line(&mut linea) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+    }
+}
+
+/// Acepta EOF pero falla si el cliente envía cualquier mensaje adicional.
+fn exigir_eof(lector: &mut impl BufRead) {
+    let mut linea = String::new();
+    loop {
+        linea.clear();
+        match lector.read_line(&mut linea) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if linea.trim().is_empty() => {}
+            Ok(_) => {
+                eprintln!(
+                    "mensaje adicional tras el fin de la reproducción: {}",
+                    linea.trim()
+                );
+                std::process::exit(3);
+            }
         }
     }
 }

@@ -12,13 +12,16 @@ use crate::{EstadoEnvio, ModoEnvio};
 
 use super::ErrorAcp;
 use super::protocolo::{
-    DecisionPermiso, EventoAcp, IdRpc, InfoInicializacion, InfoSesionNueva, LlamadaHerramienta,
-    MAX_BYTES_PROMPT, MensajeRpc, RazonParada, ResultadoTurno, SolicitudPermiso, VERSION_PROTOCOLO,
+    DecisionPermiso, EventoAcp, IdRpc, InfoInicializacion, InfoSesionNueva, MAX_BYTES_PROMPT,
+    MensajeRpc, RazonParada, ResultadoTurno, SolicitudPermiso, VERSION_PROTOCOLO,
     codificar_cancelacion, codificar_error_metodo_no_encontrado, codificar_inicializacion,
     codificar_nueva_sesion, codificar_prompt, codificar_respuesta_permiso,
     decodificar_respuesta_inicializacion, decodificar_respuesta_nueva_sesion,
-    decodificar_respuesta_prompt, decodificar_valor,
+    decodificar_respuesta_prompt, decodificar_valor, id_desde_valor,
 };
+
+/// Plazo por defecto para cada respuesta del handshake.
+pub const PLAZO_HANDSHAKE_POR_DEFECTO: Duration = Duration::from_secs(45);
 
 /// Límite de mensajes encolados localmente en espera del fin de turno.
 pub const MAX_COLA_SEGUIMIENTO: usize = 16;
@@ -68,6 +71,8 @@ pub struct ConfigAcp {
     pub env: Vec<(OsString, OsString)>,
     /// Plazo de cierre amable antes de matar el árbol al cancelar.
     pub plazo_amable: Option<Duration>,
+    /// Plazo máximo para cada respuesta del handshake (`initialize` y `session/new`).
+    pub plazo_handshake: Duration,
 }
 
 impl ConfigAcp {
@@ -79,6 +84,7 @@ impl ConfigAcp {
             cwd: None,
             env: Vec::new(),
             plazo_amable: None,
+            plazo_handshake: PLAZO_HANDSHAKE_POR_DEFECTO,
         }
     }
 
@@ -302,7 +308,32 @@ struct Handshake {
     eventos: BufferHandshake,
 }
 
-async fn handshake(proceso: &mut Proceso, cwd: &str) -> Result<Handshake, ErrorAcp> {
+/// Espera la respuesta `metodo` del handshake acotada por `plazo`.
+async fn esperar_respuesta_con_plazo(
+    proceso: &mut Proceso,
+    peticiones: &mut HashMap<IdRpc, TipoPeticion>,
+    buffer: &mut BufferHandshake,
+    metodo: &str,
+    plazo: Duration,
+) -> Result<Value, ErrorAcp> {
+    match tokio::time::timeout(
+        plazo,
+        esperar_respuesta(proceso, peticiones, buffer, metodo),
+    )
+    .await
+    {
+        Ok(resultado) => resultado,
+        Err(_) => Err(ErrorAcp::PlazoAgotado {
+            metodo: metodo.to_owned(),
+        }),
+    }
+}
+
+async fn handshake(
+    proceso: &mut Proceso,
+    cwd: &str,
+    plazo: Duration,
+) -> Result<Handshake, ErrorAcp> {
     let mut peticiones = HashMap::new();
     let mut eventos = BufferHandshake::default();
 
@@ -310,7 +341,9 @@ async fn handshake(proceso: &mut Proceso, cwd: &str) -> Result<Handshake, ErrorA
     let init = codificar_inicializacion(&id_init)?;
     registrar_peticion(&mut peticiones, id_init, TipoPeticion::Inicializar)?;
     proceso.escribir_json(&init).await?;
-    let resultado = esperar_respuesta(proceso, &mut peticiones, &mut eventos, "initialize").await?;
+    let resultado =
+        esperar_respuesta_con_plazo(proceso, &mut peticiones, &mut eventos, "initialize", plazo)
+            .await?;
     let inicializacion = decodificar_respuesta_inicializacion(&resultado)?;
     if inicializacion.protocol_version != VERSION_PROTOCOLO {
         return Err(ErrorAcp::Protocolo(
@@ -323,7 +356,8 @@ async fn handshake(proceso: &mut Proceso, cwd: &str) -> Result<Handshake, ErrorA
     registrar_peticion(&mut peticiones, id_nueva, TipoPeticion::NuevaSesion)?;
     proceso.escribir_json(&nueva).await?;
     let resultado =
-        esperar_respuesta(proceso, &mut peticiones, &mut eventos, "session/new").await?;
+        esperar_respuesta_con_plazo(proceso, &mut peticiones, &mut eventos, "session/new", plazo)
+            .await?;
     let info_sesion = decodificar_respuesta_nueva_sesion(&resultado)?;
 
     Ok(Handshake {
@@ -331,32 +365,6 @@ async fn handshake(proceso: &mut Proceso, cwd: &str) -> Result<Handshake, ErrorA
         info_sesion,
         eventos,
     })
-}
-
-/// Tamaño aproximado, en bytes serializados, de la carga de una llamada.
-fn bytes_llamada(llamada: &LlamadaHerramienta) -> Result<usize, ErrorAcp> {
-    let mut total = llamada.tool_call_id.len();
-    for texto in [
-        &llamada.nombre,
-        &llamada.titulo,
-        &llamada.tipo,
-        &llamada.estado,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        total = total.saturating_add(texto.len());
-    }
-    for u in &llamada.ubicaciones {
-        total = total.saturating_add(u.ruta.len());
-    }
-    if let Some(v) = &llamada.entrada_cruda {
-        total = total.saturating_add(serde_json::to_vec(v)?.len());
-    }
-    for v in &llamada.contenido {
-        total = total.saturating_add(serde_json::to_vec(v)?.len());
-    }
-    Ok(total)
 }
 
 /// Sesión activa de un agente ACP sobre pipes stdio.
@@ -382,12 +390,13 @@ pub struct SesionAcp {
 impl SesionAcp {
     /// Lanza el proceso y completa el handshake `initialize` + `session/new`.
     ///
-    /// Si el handshake falla, el proceso hijo se cancela antes de devolver el error.
+    /// Si el handshake falla o excede `plazo_handshake`, el proceso hijo se
+    /// cancela antes de devolver el error.
     pub async fn iniciar(config: ConfigAcp) -> Result<Self, ErrorAcp> {
         let spec = construir_spec(&config)?;
         let cwd = config.cwd_efectivo()?;
         let mut proceso = aether_procesos::lanzar(spec)?;
-        match handshake(&mut proceso, &cwd).await {
+        match handshake(&mut proceso, &cwd, config.plazo_handshake).await {
             Ok(h) => Ok(Self {
                 proceso,
                 session_id: h.info_sesion.session_id.clone(),
@@ -461,6 +470,19 @@ impl SesionAcp {
                 posicion: self.cola_seguimiento.len(),
             });
         }
+        if !self.cola_seguimiento.is_empty() {
+            // Hay un seguimiento retenido por un fallo de escritura: debe salir
+            // antes que el mensaje nuevo, que queda detrás en la cola.
+            if self.cola_seguimiento.len() >= MAX_COLA_SEGUIMIENTO {
+                return Err(ErrorAcp::ColaLlena {
+                    maximo: MAX_COLA_SEGUIMIENTO,
+                });
+            }
+            self.cola_seguimiento.push_back(contenido);
+            let posicion = self.cola_seguimiento.len();
+            self.despachar_seguimiento().await?;
+            return Ok(EstadoEnvio::Encolado { posicion });
+        }
         self.enviar_prompt(&contenido).await?;
         self.turno_activo = true;
         self.turno_interrumpido = false;
@@ -482,7 +504,13 @@ impl SesionAcp {
                 return Ok(None);
             }
             Some(Linea::Cruda(s)) => return Ok(Some(EventoAcp::LineaCruda(s))),
-            Some(Linea::Json(v)) => decodificar_valor(v)?,
+            Some(Linea::Json(v)) => match decodificar_valor(v.clone()) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.descartar_respuesta_ilegible(&v);
+                    return Err(e);
+                }
+            },
             Some(Linea::Truncada { bytes }) => {
                 return Err(ErrorAcp::Protocolo(format!(
                     "línea de stdout descartada por exceder el tope ({bytes} bytes)"
@@ -490,6 +518,22 @@ impl SesionAcp {
             }
         };
         self.procesar(mensaje).await.map(Some)
+    }
+
+    /// Si un mensaje ilegible es la respuesta a un prompt pendiente, cierra ese
+    /// turno y descarta sus seguimientos; con un id desconocido no hace nada.
+    fn descartar_respuesta_ilegible(&mut self, valor: &Value) {
+        let Some(obj) = valor.as_object() else { return };
+        if obj.contains_key("method") {
+            return;
+        }
+        let Some(id) = obj.get("id").and_then(|v| id_desde_valor(v).ok()) else {
+            return;
+        };
+        if self.peticiones.get(&id) == Some(&TipoPeticion::Prompt) {
+            self.peticiones.remove(&id);
+            self.abandonar_turno_fallido();
+        }
     }
 
     async fn procesar(&mut self, mensaje: MensajeRpc) -> Result<EventoAcp, ErrorAcp> {
@@ -542,22 +586,22 @@ impl SesionAcp {
                 "id de solicitud de permiso duplicado".to_owned(),
             ));
         }
-        if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
-            return Err(ErrorAcp::DemasiadasAprobaciones {
-                maximo: MAX_APROBACIONES_PENDIENTES,
-            });
-        }
         // Una solicitud fuera de turno, de otra sesión, con carga enorme o con
         // el turno ya interrumpido no se retiene: se cancela de inmediato y el
         // evento se emite sin quedar pendiente.
         if !self.turno_activo
             || self.turno_interrumpido
             || sol.session_id != self.session_id
-            || bytes_llamada(&sol.llamada)? > MAX_BYTES_ENTRADA_APROBACION
+            || sol.bytes_llamada > MAX_BYTES_ENTRADA_APROBACION
         {
             let respuesta = codificar_respuesta_permiso(&sol.id, &DecisionPermiso::Cancelar)?;
             self.proceso.escribir_json(&respuesta).await?;
             return Ok(EventoAcp::SolicitudPermiso(sol));
+        }
+        if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
+            return Err(ErrorAcp::DemasiadasAprobaciones {
+                maximo: MAX_APROBACIONES_PENDIENTES,
+            });
         }
         self.aprobaciones.push(AprobacionPendiente {
             id: sol.id.clone(),
@@ -575,14 +619,21 @@ impl SesionAcp {
             self.cola_seguimiento.clear();
             return Ok(());
         }
+        self.despachar_seguimiento().await
+    }
+
+    /// Despacha el primer seguimiento de la cola, si existe.
+    ///
+    /// El mensaje solo sale de la cola si la escritura tuvo éxito; si falla por
+    /// E/S, se conserva y el error se reporta más adelante para no perder el
+    /// resultado que ya llegó.
+    async fn despachar_seguimiento(&mut self) -> Result<(), ErrorAcp> {
         if let Some(siguiente) = self.cola_seguimiento.front().cloned() {
-            // El mensaje solo sale de la cola si la escritura tuvo éxito; si
-            // falla, se conserva y el error se reporta más adelante para no
-            // perder el resultado que ya llegó.
             match self.enviar_prompt(&siguiente).await {
                 Ok(()) => {
                     self.cola_seguimiento.pop_front();
                     self.turno_activo = true;
+                    self.turno_interrumpido = false;
                 }
                 Err(ErrorAcp::Io(e)) => self.error_pendiente = Some(e),
                 Err(e) => return Err(e),
