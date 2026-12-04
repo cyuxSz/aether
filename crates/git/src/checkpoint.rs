@@ -202,14 +202,23 @@ impl Repo {
         Ok(())
     }
 
-    /// Falla si una ruta de archivo de la instantánea es hoy un directorio con algo que no
-    /// está en `sobran`: el checkout forzado lo borraría entero (ignorados, repos anidados).
+    /// Falla si el checkout forzado destruiría datos ajenos a la restauración:
+    /// - una ruta de la instantánea es hoy un directorio con algo que no está en `sobran`;
+    /// - una ruta es hoy un enlace (simbólico, junction, reparse point) y la instantánea no
+    ///   guarda un enlace simbólico ahí: el checkout podría vaciar el destino del enlace;
+    /// - un ancestro de una ruta existe y no es un directorio real, y la restauración no lo
+    ///   iba a borrar de todos modos (rastreado hoy o en `sobran`).
     fn rechazar_colisiones(
         &self,
         indice: &IndiceTemporal,
         sobran: &[&str],
     ) -> Result<(), GitError> {
         let propios: HashSet<PathBuf> = sobran.iter().map(PathBuf::from).collect();
+        let rastreados: HashSet<PathBuf> = git(&self.raiz, &args!["ls-files", "-z"])?
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
         let entradas = indice.git_bytes(&self.raiz, &args!["ls-files", "-z", "-s"])?;
         for entrada in entradas.split(|b| *b == 0).filter(|e| !e.is_empty()) {
             let Some(tab) = entrada.iter().position(|b| *b == b'\t') else {
@@ -219,11 +228,40 @@ impl Repo {
             if entrada.starts_with(b"160000 ") {
                 continue;
             }
+            let es_symlink = entrada.starts_with(b"120000 ");
             let rel = bytes_a_ruta(&entrada[tab + 1..])?;
-            let es_dir = std::fs::symlink_metadata(self.raiz.join(&rel))
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
-            if es_dir && let Some(ajeno) = self.contenido_ajeno(&rel, &propios)? {
+            // Ancestros: deben ser directorios reales o ir a ser borrados por la restauración.
+            let mut acumulada = PathBuf::new();
+            let padre = rel.parent().unwrap_or(Path::new(""));
+            for comp in padre.components() {
+                acumulada.push(comp);
+                let Ok(m) = std::fs::symlink_metadata(self.raiz.join(&acumulada)) else {
+                    break;
+                };
+                if m.is_dir() && !es_enlace(&m) {
+                    continue;
+                }
+                if propios.contains(&acumulada) || rastreados.contains(&acumulada) {
+                    break;
+                }
+                return Err(GitError::ArgumentoInvalido(format!(
+                    "no se puede restaurar: {acumulada:?} (ancestro de {rel:?}) existe y no es un directorio, y se perdería"
+                )));
+            }
+            let Ok(m) = std::fs::symlink_metadata(self.raiz.join(&rel)) else {
+                continue;
+            };
+            if es_enlace(&m) {
+                if es_symlink && m.file_type().is_symlink() {
+                    continue;
+                }
+                return Err(GitError::ArgumentoInvalido(format!(
+                    "no se puede restaurar: {rel:?} es hoy un enlace y su destino podría perderse"
+                )));
+            }
+            if m.is_dir()
+                && let Some(ajeno) = self.contenido_ajeno(&rel, &propios)?
+            {
                 return Err(GitError::ArgumentoInvalido(format!(
                     "no se puede restaurar: {rel:?} es hoy un directorio y {ajeno:?} se perdería"
                 )));
@@ -271,6 +309,22 @@ impl Repo {
         }
         Ok(())
     }
+}
+
+/// Enlace simbólico, junction o cualquier reparse point.
+fn es_enlace(m: &std::fs::Metadata) -> bool {
+    if m.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if m.file_attributes() & REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -404,5 +458,86 @@ mod pruebas {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "a");
+    }
+
+    fn instantanea_con_d_f() -> (tempfile::TempDir, Repo, Checkpoint) {
+        let (t, repo) = repo();
+        std::fs::create_dir(repo.raiz.join("d")).unwrap();
+        std::fs::write(repo.raiz.join("d/f"), "x").unwrap();
+        let cp = repo.guardar_checkpoint("h").unwrap();
+        std::fs::remove_dir_all(repo.raiz.join("d")).unwrap();
+        (t, repo, cp)
+    }
+
+    /// mklink no acepta el prefijo de rutas extendidas ni barras normales.
+    #[cfg(windows)]
+    fn sin_prefijo(p: &Path) -> PathBuf {
+        let s = p.to_string_lossy();
+        PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).replace('/', r"\"))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_en_destino_se_rechaza_sin_tocar_su_contenido() {
+        let (t, repo, cp) = instantanea_con_d_f();
+        let fuera = t.path().join("fuera");
+        std::fs::create_dir(&fuera).unwrap();
+        std::fs::write(fuera.join("valioso"), "v").unwrap();
+        let salida = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(sin_prefijo(&repo.raiz.join("d")))
+            .arg(sin_prefijo(&fuera))
+            .output();
+        let ok = match &salida {
+            Ok(o) => o.status.success(),
+            Err(_) => false,
+        };
+        if !ok {
+            eprintln!("OMITIDO: mklink /J no está disponible en este entorno: {salida:?}");
+            return;
+        }
+        let e = repo.restaurar_checkpoint(&cp).unwrap_err();
+        assert!(matches!(e, GitError::ArgumentoInvalido(_)), "{e:?}");
+        assert_eq!(std::fs::read_to_string(fuera.join("valioso")).unwrap(), "v");
+        assert!(std::fs::symlink_metadata(repo.raiz.join("d")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_a_directorio_en_destino_se_rechaza() {
+        let (t, repo, cp) = instantanea_con_d_f();
+        let fuera = t.path().join("fuera");
+        std::fs::create_dir(&fuera).unwrap();
+        std::fs::write(fuera.join("valioso"), "v").unwrap();
+        std::os::unix::fs::symlink(&fuera, repo.raiz.join("d")).unwrap();
+        let e = repo.restaurar_checkpoint(&cp).unwrap_err();
+        assert!(matches!(e, GitError::ArgumentoInvalido(_)), "{e:?}");
+        assert_eq!(std::fs::read_to_string(fuera.join("valioso")).unwrap(), "v");
+    }
+
+    #[test]
+    fn ancestro_ignorado_que_es_archivo_se_rechaza() {
+        let (_t, repo, cp) = instantanea_con_d_f();
+        std::fs::write(
+            repo.raiz.join(".git/info/exclude"),
+            "d
+",
+        )
+        .unwrap();
+        std::fs::write(repo.raiz.join("d"), "ignorado").unwrap();
+        let e = repo.restaurar_checkpoint(&cp).unwrap_err();
+        assert!(matches!(e, GitError::ArgumentoInvalido(_)), "{e:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.raiz.join("d")).unwrap(),
+            "ignorado"
+        );
+    }
+
+    #[test]
+    fn ancestro_archivo_no_ignorado_se_restaura() {
+        let (_t, repo, cp) = instantanea_con_d_f();
+        std::fs::write(repo.raiz.join("d"), "nuevo").unwrap();
+        repo.restaurar_checkpoint(&cp).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.raiz.join("d/f")).unwrap(), "x");
     }
 }
