@@ -138,6 +138,24 @@ pub enum ErrorDecision {
     AprobacionYaResuelta(AprobacionId),
 }
 
+/// Contadores de entidades retenidas en memoria dentro de `Estado`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TamanoEstado {
+    pub proyectos: usize,
+    pub hilos: usize,
+    pub turnos: usize,
+    pub aprobaciones: usize,
+}
+
+/// Estado persistido de las entidades cerradas que refiere un comando y que
+/// ya no estan en memoria. Permite a `decidir_con_historico` rechazar con el
+/// mismo error que si siguieran en `Estado`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoricoDecision {
+    pub turno: Option<EstadoTurno>,
+    pub aprobacion: Option<EstadoAprobacion>,
+}
+
 /// Proyeccion en memoria (sin mensajes). Mapas ordenados para ser determinista.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Estado {
@@ -148,6 +166,16 @@ pub struct Estado {
 }
 
 impl Estado {
+    /// Cantidad de entidades retenidas actualmente en memoria.
+    pub fn tamano(&self) -> TamanoEstado {
+        TamanoEstado {
+            proyectos: self.proyectos.len(),
+            hilos: self.hilos.len(),
+            turnos: self.turnos.len(),
+            aprobaciones: self.aprobaciones.len(),
+        }
+    }
+
     pub fn proyecto(&self, id: ProyectoId) -> Option<&Proyecto> {
         self.proyectos.get(&id)
     }
@@ -172,6 +200,7 @@ impl Estado {
     }
 
     /// Construye el estado desde entidades ya persistidas (uso del almacen al reabrir).
+    /// Solo retiene turnos no terminales y aprobaciones pendientes.
     pub(crate) fn cargar(
         proyectos: Vec<Proyecto>,
         hilos: Vec<Hilo>,
@@ -181,8 +210,16 @@ impl Estado {
         Self {
             proyectos: proyectos.into_iter().map(|x| (x.id, x)).collect(),
             hilos: hilos.into_iter().map(|x| (x.id, x)).collect(),
-            turnos: turnos.into_iter().map(|x| (x.id, x)).collect(),
-            aprobaciones: aprobaciones.into_iter().map(|x| (x.id, x)).collect(),
+            turnos: turnos
+                .into_iter()
+                .filter(|x| !x.estado.es_terminal())
+                .map(|x| (x.id, x))
+                .collect(),
+            aprobaciones: aprobaciones
+                .into_iter()
+                .filter(|x| x.estado == EstadoAprobacion::Pendiente)
+                .map(|x| (x.id, x))
+                .collect(),
         }
     }
 }
@@ -197,7 +234,26 @@ pub fn decidir(
     comando: &Comando,
     ahora: Instante,
 ) -> Result<Vec<Evento>, ErrorDecision> {
+    decidir_con_historico(estado, &HistoricoDecision::default(), comando, ahora)
+}
+
+/// Igual que `decidir`, pero consulta `historico` cuando el comando refiere a
+/// un turno o aprobacion ya cerrados que no estan en `estado`.
+pub fn decidir_con_historico(
+    estado: &Estado,
+    historico: &HistoricoDecision,
+    comando: &Comando,
+    ahora: Instante,
+) -> Result<Vec<Evento>, ErrorDecision> {
     use ErrorDecision as E;
+    // Error para un turno ausente de `estado`: cerrado si hay historico, si no inexistente.
+    let turno_ausente = |id: TurnoId, si_cerrado: ErrorDecision| {
+        if historico.turno.is_some() {
+            si_cerrado
+        } else {
+            E::TurnoNoExiste(id)
+        }
+    };
     match comando {
         Comando::CrearProyecto { id, nombre, ruta } => {
             if estado.proyectos.contains_key(id) {
@@ -271,7 +327,7 @@ pub fn decidir(
             if !estado.hilos.contains_key(hilo) {
                 return Err(E::HiloNoExiste(*hilo));
             }
-            if estado.turnos.contains_key(id) {
+            if estado.turnos.contains_key(id) || historico.turno.is_some() {
                 return Err(E::TurnoYaExiste(*id));
             }
             if estado.turno_activo(*hilo).is_some() {
@@ -292,6 +348,9 @@ pub fn decidir(
             turno,
             contenido,
         } => {
+            if !estado.turnos.contains_key(turno) {
+                return Err(turno_ausente(*turno, E::TurnoNoCorriendo(*turno)));
+            }
             let t = turno_corriendo(estado, *turno, E::TurnoNoCorriendo(*turno))?;
             if vacio(contenido) {
                 return Err(E::ContenidoVacio { campo: "contenido" });
@@ -312,11 +371,14 @@ pub fn decidir(
             turno,
             descripcion,
         } => {
-            if !estado.turnos.contains_key(turno) {
+            if !estado.turnos.contains_key(turno) && historico.turno.is_none() {
                 return Err(E::TurnoNoExiste(*turno));
             }
-            if estado.aprobaciones.contains_key(id) {
+            if estado.aprobaciones.contains_key(id) || historico.aprobacion.is_some() {
                 return Err(E::AprobacionYaExiste(*id));
+            }
+            if !estado.turnos.contains_key(turno) {
+                return Err(E::TurnoNoCorriendo(*turno));
             }
             turno_corriendo(estado, *turno, E::TurnoNoCorriendo(*turno))?;
             if vacio(descripcion) {
@@ -334,10 +396,13 @@ pub fn decidir(
             }])
         }
         Comando::ResolverAprobacion { id, aprobada } => {
-            let a = estado
-                .aprobaciones
-                .get(id)
-                .ok_or(E::AprobacionNoExiste(*id))?;
+            let Some(a) = estado.aprobaciones.get(id) else {
+                return Err(if historico.aprobacion.is_some() {
+                    E::AprobacionYaResuelta(*id)
+                } else {
+                    E::AprobacionNoExiste(*id)
+                });
+            };
             if a.estado != EstadoAprobacion::Pendiente {
                 return Err(E::AprobacionYaResuelta(*id));
             }
@@ -352,6 +417,9 @@ pub fn decidir(
             }])
         }
         Comando::TerminarTurno { turno, exito } => {
+            if !estado.turnos.contains_key(turno) {
+                return Err(turno_ausente(*turno, E::TurnoYaTerminado(*turno)));
+            }
             let t = turno_corriendo(estado, *turno, E::TurnoYaTerminado(*turno))?;
             Ok(vec![Evento::TurnoTerminado {
                 turno: *turno,
@@ -365,7 +433,9 @@ pub fn decidir(
             }])
         }
         Comando::CancelarTurno { turno } => {
-            let t = estado.turnos.get(turno).ok_or(E::TurnoNoExiste(*turno))?;
+            let Some(t) = estado.turnos.get(turno) else {
+                return Err(turno_ausente(*turno, E::TurnoYaTerminado(*turno)));
+            };
             if t.estado.es_terminal() {
                 return Err(E::TurnoYaTerminado(*turno));
             }
@@ -434,29 +504,19 @@ pub fn aplicar(estado: &mut Estado, evento: &Evento) {
                 .insert(aprobacion.id, aprobacion.clone());
         }
         Evento::AprobacionResuelta {
-            aprobacion,
-            turno,
-            estado: nuevo,
+            aprobacion, turno, ..
         } => {
-            if let Some(a) = estado.aprobaciones.get_mut(aprobacion) {
-                a.estado = *nuevo;
-            }
+            // La aprobacion resuelta deja la memoria; su historial queda en el almacen.
+            estado.aprobaciones.remove(aprobacion);
             if let Some(t) = estado.turnos.get_mut(turno)
                 && t.estado == EstadoTurno::EsperandoAprobacion
             {
                 t.estado = EstadoTurno::Corriendo;
             }
         }
-        Evento::TurnoTerminado {
-            turno,
-            hilo,
-            estado: nuevo,
-            fin,
-        } => {
-            if let Some(t) = estado.turnos.get_mut(turno) {
-                t.estado = *nuevo;
-                t.fin = Some(*fin);
-            }
+        Evento::TurnoTerminado { turno, hilo, .. } => {
+            // El turno terminado deja la memoria; su historial queda en el almacen.
+            estado.turnos.remove(turno);
             if let Some(h) = estado.hilos.get_mut(hilo) {
                 h.estado = EstadoHilo::Inactivo;
             }
