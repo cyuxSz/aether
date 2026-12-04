@@ -1,41 +1,53 @@
 //! Tests del almacen SQLite y la suscripcion.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aether_core::almacen::{Almacen, ErrorAlmacen};
-use aether_core::dominio::{EstadoAprobacion, EstadoTurno, Hilo, Instante, Mensaje, Rol};
+use aether_core::dominio::{
+    Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje, Rol,
+};
 use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
-use aether_core::orquestador::{Comando, ErrorDecision, Evento};
+use aether_core::orquestador::{Comando, ErrorDecision, Estado, Evento};
 
 const T0: Instante = Instante(1_700_000_000_000);
 const T1: Instante = Instante(1_700_000_001_000);
 const T2: Instante = Instante(1_700_000_002_000);
 
-/// Ruta temporal unica por test; borra restos de corridas previas (incluye -wal/-shm).
+/// BD dentro de un directorio temporal propio del test, creado con
+/// `create_dir` (falla si ya existe) para no reutilizar rutas ajenas.
+/// Se borra completo al soltarse (incluye -wal/-shm).
 struct BdTemporal(PathBuf);
 
 impl BdTemporal {
     fn nueva(nombre: &str) -> Self {
-        let ruta =
-            std::env::temp_dir().join(format!("aether-core-{}-{}.db", std::process::id(), nombre));
-        let bd = BdTemporal(ruta);
-        bd.limpiar();
-        bd
-    }
-
-    fn limpiar(&self) {
-        for sufijo in ["", "-wal", "-shm"] {
-            let mut r = self.0.clone().into_os_string();
-            r.push(sufijo);
-            let _ = std::fs::remove_file(r);
+        static CONTADOR: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aether-core-{}-{}-{nanos}-{nombre}",
+            std::process::id(),
+            CONTADOR.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir(&dir).expect("directorio temporal nuevo");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        BdTemporal(dir.join("bd.db"))
     }
 }
 
 impl Drop for BdTemporal {
     fn drop(&mut self) {
-        self.limpiar();
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -814,4 +826,262 @@ fn refrescar_recarga_solo_si_otra_conexion_escribio() {
     assert!(b.refrescar().unwrap());
     assert_eq!(b.estado(), a.estado());
     assert!(!b.refrescar().unwrap());
+}
+
+// ---------- Eventos viejos o repetidos pasados a commit ----------
+
+/// Proyecto + hilo + turno corriendo, sin aprobaciones.
+fn turno_corriendo(almacen: &mut Almacen) -> (ProyectoId, HiloId, TurnoId) {
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    let turno = TurnoId::nuevo();
+    for c in [
+        Comando::CrearProyecto {
+            id: proyecto,
+            nombre: "p".into(),
+            ruta: "C:/p".into(),
+        },
+        Comando::CrearHilo {
+            id: hilo,
+            proyecto,
+            titulo: "h".into(),
+            proveedor: "claude".into(),
+        },
+        Comando::IniciarTurno { id: turno, hilo },
+    ] {
+        almacen.ejecutar(c, T0).unwrap();
+    }
+    (proyecto, hilo, turno)
+}
+
+/// Decide un comando sobre un estado (posiblemente viejo).
+fn decidir_sobre(estado: &Estado, comando: Comando) -> Vec<Evento> {
+    aether_core::orquestador::decidir(estado, &comando, T1).unwrap()
+}
+
+/// Exige rechazo `Inconsistente` sin eventos nuevos ni cambios en memoria.
+fn assert_rechazo_sin_cambios(almacen: &mut Almacen, eventos: Vec<Evento>) {
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let estado = almacen.estado().clone();
+    let r = almacen.commit(eventos, T2);
+    assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    assert_eq!(almacen.estado(), &estado);
+}
+
+fn estado_hilo(almacen: &Almacen, proyecto: ProyectoId, hilo: HiloId) -> EstadoHilo {
+    almacen
+        .hilos_de_proyecto(proyecto)
+        .unwrap()
+        .into_iter()
+        .find(|h| h.id == hilo)
+        .unwrap()
+        .estado
+}
+
+#[test]
+fn aprobacion_solicitada_no_pendiente_se_rechaza() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, hilo, turno) = turno_corriendo(&mut almacen);
+    assert_rechazo_sin_cambios(
+        &mut almacen,
+        vec![Evento::AprobacionSolicitada {
+            aprobacion: Aprobacion {
+                id: AprobacionId::nuevo(),
+                turno,
+                descripcion: "x".into(),
+                estado: EstadoAprobacion::Aprobada,
+            },
+        }],
+    );
+    assert_eq!(
+        almacen.turno_activo(hilo).unwrap().map(|t| t.estado),
+        Some(EstadoTurno::Corriendo)
+    );
+}
+
+#[test]
+fn aprobacion_solicitada_sobre_turno_ya_terminado_se_rechaza() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (proyecto, hilo, turno) = turno_corriendo(&mut almacen);
+    let viejo = almacen.estado().clone();
+    let id = AprobacionId::nuevo();
+    let eventos = decidir_sobre(
+        &viejo,
+        Comando::PedirAprobacion {
+            id,
+            turno,
+            descripcion: "x".into(),
+        },
+    );
+    almacen
+        .ejecutar(Comando::TerminarTurno { turno, exito: true }, T1)
+        .unwrap();
+    assert_rechazo_sin_cambios(&mut almacen, eventos);
+    assert!(almacen.turno_activo(hilo).unwrap().is_none());
+    assert_eq!(estado_hilo(&almacen, proyecto, hilo), EstadoHilo::Inactivo);
+    assert!(almacen.estado().aprobacion(id).is_none());
+}
+
+#[test]
+fn aprobacion_solicitada_sobre_turno_ya_esperando_se_rechaza() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, _, turno) = turno_corriendo(&mut almacen);
+    let viejo = almacen.estado().clone();
+    let segunda = AprobacionId::nuevo();
+    let eventos = decidir_sobre(
+        &viejo,
+        Comando::PedirAprobacion {
+            id: segunda,
+            turno,
+            descripcion: "segunda".into(),
+        },
+    );
+    almacen
+        .ejecutar(
+            Comando::PedirAprobacion {
+                id: AprobacionId::nuevo(),
+                turno,
+                descripcion: "primera".into(),
+            },
+            T1,
+        )
+        .unwrap();
+    assert_rechazo_sin_cambios(&mut almacen, eventos);
+    assert!(almacen.estado().aprobacion(segunda).is_none());
+}
+
+#[test]
+fn aprobacion_resuelta_como_pendiente_se_rechaza() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+    assert_rechazo_sin_cambios(
+        &mut almacen,
+        vec![Evento::AprobacionResuelta {
+            aprobacion: ids.aprobacion,
+            turno: ids.turno,
+            estado: EstadoAprobacion::Pendiente,
+        }],
+    );
+    // Sigue pendiente y se puede resolver despues.
+    almacen
+        .ejecutar(
+            Comando::ResolverAprobacion {
+                id: ids.aprobacion,
+                aprobada: true,
+            },
+            T2,
+        )
+        .unwrap();
+}
+
+#[test]
+fn turno_terminado_con_estado_no_terminal_se_rechaza() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (proyecto, hilo, turno) = turno_corriendo(&mut almacen);
+    assert_rechazo_sin_cambios(
+        &mut almacen,
+        vec![Evento::TurnoTerminado {
+            turno,
+            hilo,
+            estado: EstadoTurno::Corriendo,
+            fin: T2,
+        }],
+    );
+    assert_eq!(
+        almacen.turno_activo(hilo).unwrap().map(|t| t.id),
+        Some(turno)
+    );
+    assert_eq!(estado_hilo(&almacen, proyecto, hilo), EstadoHilo::Ocupado);
+}
+
+#[test]
+fn turno_terminado_repetido_no_reescribe_el_estado_final() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, _, turno) = turno_corriendo(&mut almacen);
+    let viejo = almacen.estado().clone();
+    let eventos = decidir_sobre(&viejo, Comando::TerminarTurno { turno, exito: true });
+    almacen
+        .ejecutar(Comando::CancelarTurno { turno }, T1)
+        .unwrap();
+    assert_rechazo_sin_cambios(&mut almacen, eventos);
+    assert_eq!(
+        almacen.estado().turno(turno).map(|t| t.estado),
+        Some(EstadoTurno::Cancelado)
+    );
+}
+
+#[test]
+fn turno_terminado_viejo_no_libera_el_hilo_de_un_turno_nuevo() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (proyecto, hilo, primero) = turno_corriendo(&mut almacen);
+    let viejo = almacen.estado().clone();
+    let eventos = decidir_sobre(
+        &viejo,
+        Comando::TerminarTurno {
+            turno: primero,
+            exito: false,
+        },
+    );
+    almacen
+        .ejecutar(
+            Comando::TerminarTurno {
+                turno: primero,
+                exito: true,
+            },
+            T1,
+        )
+        .unwrap();
+    let segundo = TurnoId::nuevo();
+    almacen
+        .ejecutar(Comando::IniciarTurno { id: segundo, hilo }, T1)
+        .unwrap();
+    assert_rechazo_sin_cambios(&mut almacen, eventos);
+    assert_eq!(
+        almacen.turno_activo(hilo).unwrap().map(|t| t.id),
+        Some(segundo)
+    );
+    assert_eq!(estado_hilo(&almacen, proyecto, hilo), EstadoHilo::Ocupado);
+    assert_eq!(
+        almacen.estado().turno(primero).map(|t| t.estado),
+        Some(EstadoTurno::Completado)
+    );
+}
+
+// ---------- Permisos del archivo de la BD ----------
+
+#[cfg(unix)]
+fn modo(ruta: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(ruta).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn abrir_crea_la_bd_con_permisos_0600() {
+    let bd = BdTemporal::nueva("permisos-nueva");
+    let mut almacen = Almacen::abrir(&bd.0).unwrap();
+    poblar(&mut almacen);
+    assert_eq!(modo(&bd.0), 0o600);
+    // SQLite crea -wal/-shm con el modo del archivo principal.
+    for sufijo in ["-wal", "-shm"] {
+        let mut r = bd.0.clone().into_os_string();
+        r.push(sufijo);
+        let r = PathBuf::from(r);
+        if r.exists() {
+            assert_eq!(modo(&r), 0o600, "{}", r.display());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn abrir_ajusta_a_0600_una_bd_existente() {
+    use std::os::unix::fs::PermissionsExt;
+    let bd = BdTemporal::nueva("permisos-existente");
+    drop(Almacen::abrir(&bd.0).unwrap());
+    std::fs::set_permissions(&bd.0, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(almacen.version_esquema().unwrap(), 1);
+    assert_eq!(modo(&bd.0), 0o600);
 }
