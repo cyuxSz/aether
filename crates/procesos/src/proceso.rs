@@ -61,7 +61,7 @@ pub struct Proceso {
     lineas: mpsc::Receiver<Entrada>,
     /// Líneas que `esperar` sacó del canal para no bloquear al hijo; se
     /// entregan antes que las del canal.
-    retenidas: VecDeque<Linea>,
+    retenidas: VecDeque<(Linea, usize)>,
     retenidas_coste: usize,
     capacidad_lineas: usize,
     presupuesto: usize,
@@ -305,7 +305,8 @@ impl Proceso {
     }
 
     pub async fn siguiente_linea(&mut self) -> Option<Linea> {
-        if let Some(l) = self.retenidas.pop_front() {
+        if let Some((l, coste)) = self.retenidas.pop_front() {
+            self.retenidas_coste = self.retenidas_coste.saturating_sub(coste);
             return Some(l);
         }
         self.lineas.recv().await.map(|e| e.linea)
@@ -335,7 +336,7 @@ impl Proceso {
             && self.retenidas_coste + e.coste <= self.presupuesto
         {
             self.retenidas_coste += e.coste;
-            self.retenidas.push_back(e.linea);
+            self.retenidas.push_back((e.linea, e.coste));
         }
     }
 
@@ -410,5 +411,28 @@ impl Proceso {
 impl Drop for Proceso {
     fn drop(&mut self) {
         self.arbol.matar();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Al consumir una línea retenida se devuelve su coste al contador.
+    #[tokio::test]
+    async fn consumir_lineas_retenidas_libera_su_coste() {
+        let exe = std::env::current_exe().expect("exe");
+        let mut p = lanzar(Spec::new(exe).args(["--list"])).expect("lanzar");
+        tokio::time::timeout(Duration::from_secs(30), p.esperar())
+            .await
+            .expect("plazo")
+            .expect("esperar");
+        assert!(p.retenidas_coste > 0, "debía retener alguna línea");
+        while tokio::time::timeout(Duration::from_secs(30), p.siguiente_linea())
+            .await
+            .expect("plazo")
+            .is_some()
+        {}
+        assert_eq!(p.retenidas_coste, 0);
     }
 }
