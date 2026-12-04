@@ -1,0 +1,700 @@
+//! Ciclo de vida de una sesión ACP sobre `aether-procesos`.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use aether_procesos::{Linea, Proceso, Spec, Terminacion};
+use serde_json::Value;
+
+use crate::{EstadoEnvio, ModoEnvio};
+
+use super::ErrorAcp;
+use super::protocolo::{
+    DecisionPermiso, EventoAcp, IdRpc, InfoInicializacion, InfoSesionNueva, LlamadaHerramienta,
+    MAX_BYTES_PROMPT, MensajeRpc, RazonParada, ResultadoTurno, SolicitudPermiso,
+    codificar_cancelacion, codificar_error_metodo_no_encontrado, codificar_inicializacion,
+    codificar_nueva_sesion, codificar_prompt, codificar_respuesta_permiso,
+    decodificar_respuesta_inicializacion, decodificar_respuesta_nueva_sesion,
+    decodificar_respuesta_prompt, decodificar_valor,
+};
+
+/// Límite de mensajes encolados localmente en espera del fin de turno.
+pub const MAX_COLA_SEGUIMIENTO: usize = 16;
+
+/// Límite de solicitudes de aprobación pendientes simultáneas.
+pub const MAX_APROBACIONES_PENDIENTES: usize = 64;
+
+/// Tamaño máximo, en bytes serializados, de la carga de una aprobación pendiente.
+pub const MAX_BYTES_ENTRADA_APROBACION: usize = 1024 * 1024;
+
+/// Límite de eventos almacenados en búfer durante el handshake inicial.
+pub const MAX_EVENTOS_HANDSHAKE: usize = 128;
+
+/// Límite de peticiones JSON-RPC propias en vuelo simultáneamente.
+pub const MAX_PETICIONES_PENDIENTES: usize = 64;
+
+/// Agente ACP oficial soportado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgenteAcp {
+    OpenCode,
+    Antigravity,
+}
+
+impl AgenteAcp {
+    /// Nombre del ejecutable oficial en `PATH`.
+    pub fn programa_por_defecto(self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "agy",
+        }
+    }
+}
+
+/// Configuración para iniciar una sesión ACP sobre stdio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigAcp {
+    /// Agente ACP objetivo (`OpenCode` o `Antigravity`).
+    pub agente: AgenteAcp,
+    /// Ejecutable a invocar (por defecto `"opencode"` o `"agy"` según `agente`).
+    pub programa: OsString,
+    /// Directorio de trabajo del subproceso y valor `cwd` enviado en `session/new`.
+    pub cwd: Option<PathBuf>,
+    /// Variables de entorno adicionales sobre la lista blanca del runner.
+    pub env: Vec<(OsString, OsString)>,
+    /// Plazo de cierre amable antes de matar el árbol al cancelar.
+    pub plazo_amable: Option<Duration>,
+}
+
+impl ConfigAcp {
+    /// Crea la configuración por defecto para el agente indicado.
+    pub fn con_agente(agente: AgenteAcp) -> Self {
+        Self {
+            agente,
+            programa: OsString::from(agente.programa_por_defecto()),
+            cwd: None,
+            env: Vec::new(),
+            plazo_amable: None,
+        }
+    }
+
+    /// Crea la configuración por defecto para OpenCode (`opencode acp`).
+    pub fn opencode() -> Self {
+        Self::con_agente(AgenteAcp::OpenCode)
+    }
+
+    /// Crea la configuración por defecto para Antigravity (`agy acp`).
+    pub fn antigravity() -> Self {
+        Self::con_agente(AgenteAcp::Antigravity)
+    }
+
+    /// Valida y construye la lista fija de argumentos del binario oficial.
+    ///
+    /// Siempre es `["acp"]`: no admite argumentos adicionales ni flags de permisos.
+    pub fn argumentos(&self) -> Result<Vec<String>, ErrorAcp> {
+        self.validar()?;
+        Ok(vec!["acp".to_owned()])
+    }
+
+    fn validar(&self) -> Result<(), ErrorAcp> {
+        let invalida = |msg: String| Err(ErrorAcp::ConfiguracionInvalida(msg));
+        if self.programa.is_empty() {
+            return invalida("programa vacío".to_owned());
+        }
+        if self.programa.to_string_lossy().contains('\0') {
+            return invalida("programa con carácter nulo".to_owned());
+        }
+        if let Some(cwd) = &self.cwd {
+            let texto = cwd.to_string_lossy();
+            if texto.is_empty() || texto.contains('\0') {
+                return invalida("cwd vacío o con carácter nulo".to_owned());
+            }
+            if !cwd.is_absolute() {
+                return invalida("cwd debe ser una ruta absoluta".to_owned());
+            }
+        }
+        for (clave, valor) in &self.env {
+            validar_env(clave, valor)?;
+        }
+        Ok(())
+    }
+
+    /// Directorio de trabajo efectivo enviado en `session/new`.
+    fn cwd_efectivo(&self) -> Result<String, ErrorAcp> {
+        let ruta = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir()?,
+        };
+        ruta.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| ErrorAcp::ConfiguracionInvalida("cwd no es UTF-8 válido".to_owned()))
+    }
+}
+
+fn validar_env(clave: &OsStr, valor: &OsStr) -> Result<(), ErrorAcp> {
+    let clave_txt = clave.to_string_lossy();
+    if clave_txt.is_empty() || clave_txt.contains(['=', '\0']) {
+        return Err(ErrorAcp::ConfiguracionInvalida(
+            "nombre de variable de entorno inválido".to_owned(),
+        ));
+    }
+    if valor.to_string_lossy().contains('\0') {
+        return Err(ErrorAcp::ConfiguracionInvalida(format!(
+            "valor de variable de entorno inválido para {clave_txt:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Valida `config` y construye el `Spec` listo para `aether_procesos::lanzar`.
+///
+/// El hijo recibe solo la lista blanca de entorno del runner más las
+/// variables explícitas de `config.env`.
+pub fn construir_spec(config: &ConfigAcp) -> Result<Spec, ErrorAcp> {
+    let args = config.argumentos()?;
+    let mut spec = Spec::new(&config.programa).args(args);
+    if let Some(cwd) = &config.cwd {
+        spec = spec.cwd(cwd);
+    }
+    for (clave, valor) in &config.env {
+        spec = spec.env(clave, valor);
+    }
+    if let Some(plazo) = config.plazo_amable {
+        spec = spec.plazo_amable(plazo);
+    }
+    Ok(spec)
+}
+
+/// Petición propia pendiente de respuesta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TipoPeticion {
+    Inicializar,
+    NuevaSesion,
+    Prompt,
+}
+
+/// Solicitud de permiso del agente pendiente de decisión.
+struct AprobacionPendiente {
+    id: IdRpc,
+    opciones: Vec<String>,
+}
+
+fn registrar_peticion(
+    peticiones: &mut HashMap<IdRpc, TipoPeticion>,
+    id: IdRpc,
+    tipo: TipoPeticion,
+) -> Result<(), ErrorAcp> {
+    if peticiones.len() >= MAX_PETICIONES_PENDIENTES {
+        return Err(ErrorAcp::Protocolo(
+            "demasiadas peticiones propias pendientes".to_owned(),
+        ));
+    }
+    peticiones.insert(id, tipo);
+    Ok(())
+}
+
+fn encolar_handshake(buffer: &mut VecDeque<EventoAcp>, evento: EventoAcp) -> Result<(), ErrorAcp> {
+    if buffer.len() >= MAX_EVENTOS_HANDSHAKE {
+        return Err(ErrorAcp::Protocolo(
+            "demasiados eventos durante el handshake".to_owned(),
+        ));
+    }
+    buffer.push_back(evento);
+    Ok(())
+}
+
+/// Espera la respuesta a la petición `id` del handshake, guardando en el
+/// búfer acotado cualquier otro evento que llegue mientras tanto.
+async fn esperar_respuesta(
+    proceso: &mut Proceso,
+    peticiones: &mut HashMap<IdRpc, TipoPeticion>,
+    buffer: &mut VecDeque<EventoAcp>,
+    metodo: &str,
+) -> Result<Value, ErrorAcp> {
+    loop {
+        let valor = match proceso.siguiente_linea().await {
+            None => {
+                return Err(ErrorAcp::Protocolo(format!(
+                    "el agente terminó antes de responder a {metodo}"
+                )));
+            }
+            Some(Linea::Cruda(s)) => {
+                encolar_handshake(buffer, EventoAcp::LineaCruda(s))?;
+                continue;
+            }
+            Some(Linea::Truncada { bytes }) => {
+                return Err(ErrorAcp::Protocolo(format!(
+                    "línea de stdout descartada por exceder el tope ({bytes} bytes)"
+                )));
+            }
+            Some(Linea::Json(v)) => v,
+        };
+        match decodificar_valor(valor)? {
+            MensajeRpc::RespuestaOk { id, resultado } => {
+                if peticiones.remove(&id).is_none() {
+                    return Err(ErrorAcp::Protocolo(
+                        "respuesta con id desconocido durante el handshake".to_owned(),
+                    ));
+                }
+                return Ok(resultado);
+            }
+            MensajeRpc::RespuestaError { id, error } => {
+                if peticiones.remove(&id).is_none() {
+                    return Err(ErrorAcp::Protocolo(
+                        "respuesta con id desconocido durante el handshake".to_owned(),
+                    ));
+                }
+                return Err(ErrorAcp::ErrorRpc {
+                    metodo: metodo.to_owned(),
+                    codigo: error.codigo,
+                    mensaje: error.mensaje,
+                    datos: error.datos,
+                });
+            }
+            MensajeRpc::SolicitudPermiso(_) => {
+                return Err(ErrorAcp::Protocolo(
+                    "solicitud de permiso antes de completar el handshake".to_owned(),
+                ));
+            }
+            MensajeRpc::PeticionNoSoportada { id, metodo, params } => {
+                rechazar_peticion(proceso, &id).await?;
+                encolar_handshake(
+                    buffer,
+                    EventoAcp::PeticionNoSoportada { id, metodo, params },
+                )?;
+            }
+            MensajeRpc::ActualizacionSesion(a) => {
+                encolar_handshake(buffer, EventoAcp::Actualizacion(a))?;
+            }
+            MensajeRpc::Desconocido(v) => encolar_handshake(buffer, EventoAcp::Desconocido(v))?,
+        }
+    }
+}
+
+async fn rechazar_peticion(proceso: &mut Proceso, id: &IdRpc) -> Result<(), ErrorAcp> {
+    let error = codificar_error_metodo_no_encontrado(id, "método no soportado por el cliente")?;
+    proceso.escribir_json(&error).await?;
+    Ok(())
+}
+
+/// Resultado del handshake inicial.
+struct Handshake {
+    inicializacion: InfoInicializacion,
+    info_sesion: InfoSesionNueva,
+    eventos: VecDeque<EventoAcp>,
+}
+
+async fn handshake(proceso: &mut Proceso, cwd: &str) -> Result<Handshake, ErrorAcp> {
+    let mut peticiones = HashMap::new();
+    let mut eventos = VecDeque::new();
+
+    let id_init = IdRpc::Numero(1);
+    let init = codificar_inicializacion(&id_init)?;
+    registrar_peticion(&mut peticiones, id_init, TipoPeticion::Inicializar)?;
+    proceso.escribir_json(&init).await?;
+    let resultado = esperar_respuesta(proceso, &mut peticiones, &mut eventos, "initialize").await?;
+    let inicializacion = decodificar_respuesta_inicializacion(&resultado)?;
+
+    let id_nueva = IdRpc::Numero(2);
+    let nueva = codificar_nueva_sesion(&id_nueva, cwd)?;
+    registrar_peticion(&mut peticiones, id_nueva, TipoPeticion::NuevaSesion)?;
+    proceso.escribir_json(&nueva).await?;
+    let resultado =
+        esperar_respuesta(proceso, &mut peticiones, &mut eventos, "session/new").await?;
+    let info_sesion = decodificar_respuesta_nueva_sesion(&resultado)?;
+
+    Ok(Handshake {
+        inicializacion,
+        info_sesion,
+        eventos,
+    })
+}
+
+/// Tamaño aproximado, en bytes serializados, de la carga de una llamada.
+fn bytes_llamada(llamada: &LlamadaHerramienta) -> Result<usize, ErrorAcp> {
+    let mut total = llamada.tool_call_id.len();
+    for texto in [
+        &llamada.nombre,
+        &llamada.titulo,
+        &llamada.tipo,
+        &llamada.estado,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        total = total.saturating_add(texto.len());
+    }
+    for u in &llamada.ubicaciones {
+        total = total.saturating_add(u.ruta.len());
+    }
+    if let Some(v) = &llamada.entrada_cruda {
+        total = total.saturating_add(serde_json::to_vec(v)?.len());
+    }
+    for v in &llamada.contenido {
+        total = total.saturating_add(serde_json::to_vec(v)?.len());
+    }
+    Ok(total)
+}
+
+/// Sesión activa de un agente ACP sobre pipes stdio.
+pub struct SesionAcp {
+    proceso: Proceso,
+    session_id: String,
+    inicializacion: InfoInicializacion,
+    info_sesion: InfoSesionNueva,
+    siguiente_id: i64,
+    peticiones: HashMap<IdRpc, TipoPeticion>,
+    turno_activo: bool,
+    turno_interrumpido: bool,
+    terminada: bool,
+    cola_seguimiento: VecDeque<String>,
+    aprobaciones: Vec<AprobacionPendiente>,
+    eventos_handshake: VecDeque<EventoAcp>,
+    /// Error de escritura ocurrido al despachar un seguimiento tras un
+    /// resultado. El resultado se entrega igualmente; el error se reporta una
+    /// sola vez en la siguiente operación.
+    error_pendiente: Option<std::io::Error>,
+}
+
+impl SesionAcp {
+    /// Lanza el proceso y completa el handshake `initialize` + `session/new`.
+    ///
+    /// Si el handshake falla, el proceso hijo se cancela antes de devolver el error.
+    pub async fn iniciar(config: ConfigAcp) -> Result<Self, ErrorAcp> {
+        let spec = construir_spec(&config)?;
+        let cwd = config.cwd_efectivo()?;
+        let mut proceso = aether_procesos::lanzar(spec)?;
+        match handshake(&mut proceso, &cwd).await {
+            Ok(h) => Ok(Self {
+                proceso,
+                session_id: h.info_sesion.session_id.clone(),
+                inicializacion: h.inicializacion,
+                info_sesion: h.info_sesion,
+                siguiente_id: 3,
+                peticiones: HashMap::new(),
+                turno_activo: false,
+                turno_interrumpido: false,
+                terminada: false,
+                cola_seguimiento: VecDeque::new(),
+                aprobaciones: Vec::new(),
+                eventos_handshake: h.eventos,
+                error_pendiente: None,
+            }),
+            Err(e) => {
+                let _ = proceso.cancelar().await;
+                Err(e)
+            }
+        }
+    }
+
+    fn nuevo_id(&mut self) -> IdRpc {
+        let id = self.siguiente_id;
+        self.siguiente_id = self.siguiente_id.saturating_add(1);
+        IdRpc::Numero(id)
+    }
+
+    /// Envía `session/prompt` registrando la petición como pendiente.
+    async fn enviar_prompt(&mut self, contenido: &str) -> Result<(), ErrorAcp> {
+        let id = self.nuevo_id();
+        let mensaje = codificar_prompt(&id, &self.session_id, contenido)?;
+        registrar_peticion(&mut self.peticiones, id.clone(), TipoPeticion::Prompt)?;
+        if let Err(e) = self.proceso.escribir_json(&mensaje).await {
+            self.peticiones.remove(&id);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Envía un mensaje de usuario según el modo indicado (`session/prompt`).
+    pub async fn enviar_mensaje(
+        &mut self,
+        contenido: impl Into<String>,
+        modo: ModoEnvio,
+    ) -> Result<EstadoEnvio, ErrorAcp> {
+        let contenido = contenido.into();
+        self.exigir_activa()?;
+        self.reportar_error_pendiente()?;
+        if modo == ModoEnvio::Dirigir {
+            return Err(ErrorAcp::CapacidadNoSoportada("steering"));
+        }
+        if contenido.trim().is_empty() {
+            return Err(ErrorAcp::EntradaInvalida(
+                "el contenido del prompt está vacío".to_owned(),
+            ));
+        }
+        if contenido.len() > MAX_BYTES_PROMPT {
+            return Err(ErrorAcp::EntradaInvalida(format!(
+                "el prompt excede el máximo de {MAX_BYTES_PROMPT} bytes"
+            )));
+        }
+        if self.turno_activo {
+            if self.cola_seguimiento.len() >= MAX_COLA_SEGUIMIENTO {
+                return Err(ErrorAcp::ColaLlena {
+                    maximo: MAX_COLA_SEGUIMIENTO,
+                });
+            }
+            self.cola_seguimiento.push_back(contenido);
+            return Ok(EstadoEnvio::Encolado {
+                posicion: self.cola_seguimiento.len(),
+            });
+        }
+        self.enviar_prompt(&contenido).await?;
+        self.turno_activo = true;
+        self.turno_interrumpido = false;
+        Ok(EstadoEnvio::Enviado)
+    }
+
+    /// Lee y procesa el siguiente evento de la sesión (`None` al llegar EOF).
+    ///
+    /// Una línea descartada por exceder el tope de tamaño se informa como
+    /// `ErrorAcp::Protocolo`, pero la sesión sigue viva.
+    pub async fn siguiente_evento(&mut self) -> Result<Option<EventoAcp>, ErrorAcp> {
+        self.reportar_error_pendiente()?;
+        if let Some(evento) = self.eventos_handshake.pop_front() {
+            return Ok(Some(evento));
+        }
+        let mensaje = match self.proceso.siguiente_linea().await {
+            None => {
+                self.marcar_terminada();
+                return Ok(None);
+            }
+            Some(Linea::Cruda(s)) => return Ok(Some(EventoAcp::LineaCruda(s))),
+            Some(Linea::Json(v)) => decodificar_valor(v)?,
+            Some(Linea::Truncada { bytes }) => {
+                return Err(ErrorAcp::Protocolo(format!(
+                    "línea de stdout descartada por exceder el tope ({bytes} bytes)"
+                )));
+            }
+        };
+        self.procesar(mensaje).await.map(Some)
+    }
+
+    async fn procesar(&mut self, mensaje: MensajeRpc) -> Result<EventoAcp, ErrorAcp> {
+        match mensaje {
+            MensajeRpc::RespuestaOk { id, resultado } => {
+                match self.peticiones.remove(&id) {
+                    Some(TipoPeticion::Prompt) => {}
+                    Some(TipoPeticion::Inicializar | TipoPeticion::NuevaSesion) | None => {
+                        return Err(ErrorAcp::Protocolo(
+                            "respuesta con id desconocido o repetido".to_owned(),
+                        ));
+                    }
+                }
+                match decodificar_respuesta_prompt(&resultado) {
+                    Ok(res) => {
+                        self.terminar_turno(&res).await?;
+                        Ok(EventoAcp::Resultado(res))
+                    }
+                    Err(e) => {
+                        self.abandonar_turno();
+                        Err(e)
+                    }
+                }
+            }
+            MensajeRpc::RespuestaError { id, error } => {
+                match self.peticiones.remove(&id) {
+                    Some(TipoPeticion::Prompt) => {}
+                    Some(TipoPeticion::Inicializar | TipoPeticion::NuevaSesion) | None => {
+                        return Err(ErrorAcp::Protocolo(
+                            "respuesta con id desconocido o repetido".to_owned(),
+                        ));
+                    }
+                }
+                self.abandonar_turno();
+                Ok(EventoAcp::ErrorTurno(error))
+            }
+            MensajeRpc::SolicitudPermiso(sol) => self.registrar_permiso(sol).await,
+            MensajeRpc::PeticionNoSoportada { id, metodo, params } => {
+                rechazar_peticion(&mut self.proceso, &id).await?;
+                Ok(EventoAcp::PeticionNoSoportada { id, metodo, params })
+            }
+            MensajeRpc::ActualizacionSesion(a) => Ok(EventoAcp::Actualizacion(a)),
+            MensajeRpc::Desconocido(v) => Ok(EventoAcp::Desconocido(v)),
+        }
+    }
+
+    async fn registrar_permiso(&mut self, sol: SolicitudPermiso) -> Result<EventoAcp, ErrorAcp> {
+        if self.aprobaciones.iter().any(|a| a.id == sol.id) {
+            return Err(ErrorAcp::Protocolo(
+                "id de solicitud de permiso duplicado".to_owned(),
+            ));
+        }
+        if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
+            return Err(ErrorAcp::DemasiadasAprobaciones {
+                maximo: MAX_APROBACIONES_PENDIENTES,
+            });
+        }
+        // Una carga enorme o un turno ya interrumpido no se retienen: se
+        // cancela de inmediato y el evento se emite sin quedar pendiente.
+        if self.turno_interrumpido || bytes_llamada(&sol.llamada)? > MAX_BYTES_ENTRADA_APROBACION {
+            let respuesta = codificar_respuesta_permiso(&sol.id, &DecisionPermiso::Cancelar)?;
+            self.proceso.escribir_json(&respuesta).await?;
+            return Ok(EventoAcp::SolicitudPermiso(sol));
+        }
+        self.aprobaciones.push(AprobacionPendiente {
+            id: sol.id.clone(),
+            opciones: sol.opciones.iter().map(|o| o.option_id.clone()).collect(),
+        });
+        Ok(EventoAcp::SolicitudPermiso(sol))
+    }
+
+    /// Cierra el turno con el resultado recibido y despacha el siguiente seguimiento si procede.
+    async fn terminar_turno(&mut self, res: &ResultadoTurno) -> Result<(), ErrorAcp> {
+        let interrumpido = self.turno_interrumpido;
+        self.abandonar_turno();
+        if interrumpido || res.stop_reason != RazonParada::EndTurn {
+            // Los seguimientos de un turno cortado o no terminado con normalidad quedan obsoletos.
+            self.cola_seguimiento.clear();
+            return Ok(());
+        }
+        if let Some(siguiente) = self.cola_seguimiento.front().cloned() {
+            // El mensaje solo sale de la cola si la escritura tuvo éxito; si
+            // falla, se conserva y el error se reporta más adelante para no
+            // perder el resultado que ya llegó.
+            match self.enviar_prompt(&siguiente).await {
+                Ok(()) => {
+                    self.cola_seguimiento.pop_front();
+                    self.turno_activo = true;
+                }
+                Err(ErrorAcp::Io(e)) => self.error_pendiente = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Marca el turno como terminado y descarta aprobaciones remanentes.
+    fn abandonar_turno(&mut self) {
+        self.aprobaciones.clear();
+        self.turno_activo = false;
+        self.turno_interrumpido = false;
+    }
+
+    /// Responde a una solicitud de aprobación (`session/request_permission`) pendiente.
+    pub async fn responder_aprobacion(
+        &mut self,
+        id: &IdRpc,
+        decision: DecisionPermiso,
+    ) -> Result<(), ErrorAcp> {
+        self.exigir_activa()?;
+        let Some(posicion) = self.aprobaciones.iter().position(|a| a.id == *id) else {
+            return Err(ErrorAcp::AprobacionDesconocida(id.to_string()));
+        };
+        if let DecisionPermiso::Seleccionar { option_id } = &decision
+            && !self.aprobaciones[posicion].opciones.contains(option_id)
+        {
+            return Err(ErrorAcp::OpcionPermisoInvalida(option_id.clone()));
+        }
+        let respuesta = codificar_respuesta_permiso(id, &decision)?;
+        // Se retira antes de escribir para impedir respuestas dobles aunque falle la E/S.
+        self.aprobaciones.remove(posicion);
+        self.proceso.escribir_json(&respuesta).await?;
+        Ok(())
+    }
+
+    /// Interrumpe el turno activo mediante la notificación `session/cancel` y
+    /// cancela cualquier solicitud de permiso que siga pendiente.
+    pub async fn interrumpir_turno(&mut self) -> Result<(), ErrorAcp> {
+        self.exigir_activa()?;
+        if !self.turno_activo {
+            return Err(ErrorAcp::SinTurnoActivo);
+        }
+        let cancelacion = codificar_cancelacion(&self.session_id)?;
+        self.cola_seguimiento.clear();
+        self.turno_interrumpido = true;
+        let pendientes = std::mem::take(&mut self.aprobaciones);
+        self.proceso.escribir_json(&cancelacion).await?;
+        for aprobacion in pendientes {
+            let respuesta =
+                codificar_respuesta_permiso(&aprobacion.id, &DecisionPermiso::Cancelar)?;
+            self.proceso.escribir_json(&respuesta).await?;
+        }
+        Ok(())
+    }
+
+    /// Cancela toda la sesión matando el árbol de procesos.
+    pub async fn cancelar(&mut self) -> Result<Terminacion, ErrorAcp> {
+        self.marcar_terminada();
+        Ok(self.proceso.cancelar().await?)
+    }
+
+    /// Cierra stdin y espera la terminación ordenada del subproceso.
+    pub async fn cerrar(&mut self) -> Result<Terminacion, ErrorAcp> {
+        self.marcar_terminada();
+        self.proceso.cerrar_stdin().await?;
+        Ok(self.proceso.esperar().await?)
+    }
+
+    /// Identificador de sesión devuelto por `session/new`.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Metadatos negociados en `initialize`.
+    pub fn inicializacion(&self) -> &InfoInicializacion {
+        &self.inicializacion
+    }
+
+    /// Metadatos devueltos en `session/new` (`modes`, `models`, `configOptions`).
+    pub fn info_sesion(&self) -> &InfoSesionNueva {
+        &self.info_sesion
+    }
+
+    /// Indica si hay un turno (`session/prompt`) actualmente en curso.
+    pub fn turno_activo(&self) -> bool {
+        self.turno_activo
+    }
+
+    /// Cantidad de mensajes de seguimiento esperando el fin de turno.
+    pub fn pendientes_seguimiento(&self) -> usize {
+        self.cola_seguimiento.len()
+    }
+
+    /// Cantidad de solicitudes de aprobación aún sin responder.
+    pub fn aprobaciones_pendientes(&self) -> usize {
+        self.aprobaciones.len()
+    }
+
+    /// Últimos bytes registrados en stderr del subproceso.
+    pub fn stderr_reciente(&self) -> String {
+        self.proceso.stderr_reciente()
+    }
+
+    /// Terminación del subproceso si ya terminó; `None` si sigue en marcha.
+    pub fn terminacion_actual(&self) -> Option<Terminacion> {
+        *self.proceso.terminacion().borrow()
+    }
+
+    /// PID del proceso hijo, si está disponible.
+    pub fn pid(&self) -> Option<u32> {
+        self.proceso.pid()
+    }
+
+    /// Entrega (una sola vez) el error de escritura diferido, si existe.
+    fn reportar_error_pendiente(&mut self) -> Result<(), ErrorAcp> {
+        match self.error_pendiente.take() {
+            Some(e) => Err(ErrorAcp::Io(e)),
+            None => Ok(()),
+        }
+    }
+
+    fn exigir_activa(&self) -> Result<(), ErrorAcp> {
+        if self.terminada {
+            Err(ErrorAcp::SesionTerminada)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn marcar_terminada(&mut self) {
+        self.terminada = true;
+        self.turno_activo = false;
+        self.turno_interrumpido = false;
+        self.cola_seguimiento.clear();
+        self.aprobaciones.clear();
+        self.peticiones.clear();
+        self.eventos_handshake.clear();
+        self.error_pendiente = None;
+    }
+}
