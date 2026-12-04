@@ -10,8 +10,9 @@ use tempfile::TempDir;
 // ---------- utilidades ----------
 
 /// Variables que redirigen el repo o fijan la identidad y que un entorno externo podría traer.
-const VARIABLES_GIT: [&str; 11] = [
+const VARIABLES_GIT: [&str; 12] = [
     "GIT_DIR",
+    "GIT_CONFIG",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
@@ -618,8 +619,9 @@ fn variables_git_no_permitidas_heredadas_no_tienen_efecto() {
     const MARCA: &str = "AETHER_PRUEBA_LISTA_BLANCA";
     if std::env::var_os(MARCA).is_none() {
         let vacio = TempDir::new().unwrap();
-        // Con GIT_EXEC_PATH vacío git no encontraría sus subcomandos; con
-        // GIT_LITERAL_PATHSPECS el pathspec `*.txt` dejaría de expandirse.
+        // GIT_DIR apuntando a un sitio sin repo haría fallar cualquier comando, y
+        // GIT_AUTHOR_DATE cambiaría la fecha visible del commit: si el filtro dejara pasar
+        // alguna, el test hijo fallaría.
         let salida = sin_variables_git(&mut Command::new(std::env::current_exe().unwrap()))
             .args([
                 "--exact",
@@ -627,8 +629,9 @@ fn variables_git_no_permitidas_heredadas_no_tienen_efecto() {
                 "--nocapture",
             ])
             .env(MARCA, "1")
-            .env("GIT_EXEC_PATH", vacio.path())
-            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_DIR", vacio.path())
+            .env("GIT_AUTHOR_DATE", "2001-02-03T04:05:06Z")
+            .env("GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z")
             .output()
             .unwrap();
         assert!(
@@ -639,6 +642,8 @@ fn variables_git_no_permitidas_heredadas_no_tienen_efecto() {
         );
         return;
     }
+    // El fixture se prepara sin las variables de redirección; el wrapper las recibe en su
+    // entorno heredado (las vuelve a poner el proceso padre solo para esta parte).
     let (_tmp, raiz) = repo_temporal();
     let repo = Repo::abrir(&raiz).unwrap();
     fs::write(raiz.join("b.txt"), "x").unwrap();
@@ -647,6 +652,131 @@ fn variables_git_no_permitidas_heredadas_no_tienen_efecto() {
         git(&raiz, &["log", "-1", "--format=%s"]),
         "con variables heredadas"
     );
+    assert!(
+        !git(&raiz, &["log", "-1", "--format=%ad", "--date=short"]).starts_with("2001"),
+        "la fecha heredada no debía aplicarse"
+    );
+}
+
+#[test]
+fn diff_no_toca_el_indice_compartido_con_split_index() {
+    let (_tmp, raiz) = repo_temporal();
+    git(&raiz, &["config", "core.splitIndex", "true"]);
+    git(&raiz, &["config", "splitIndex.sharedIndexExpire", "now"]);
+    git(&raiz, &["update-index", "--split-index"]);
+    fs::write(raiz.join("a.txt"), "dos").unwrap();
+    git(&raiz, &["status", "--short"]);
+    let compartidos = |raiz: &Path| -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(raiz.join(".git"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("sharedindex."))
+            .collect();
+        v.sort();
+        v
+    };
+    let antes = compartidos(&raiz);
+    assert!(
+        !antes.is_empty(),
+        "el fixture debía tener índice compartido"
+    );
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(compartidos(&raiz), antes);
+    assert!(git(&raiz, &["status", "--short"]).contains("a.txt"));
+}
+
+#[test]
+fn diff_no_escribe_notas_de_textconv_en_el_repo() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::write(
+        raiz.join(".gitattributes"),
+        "*.dat diff=cat
+",
+    )
+    .unwrap();
+    fs::write(
+        raiz.join("x.dat"),
+        "uno
+",
+    )
+    .unwrap();
+    git(&raiz, &["add", "-A"]);
+    git(&raiz, &["commit", "-q", "-m", "dat"]);
+    git(&raiz, &["config", "diff.cat.textconv", "cat"]);
+    git(&raiz, &["config", "diff.cat.cachetextconv", "true"]);
+    fs::write(
+        raiz.join("x.dat"),
+        "dos
+",
+    )
+    .unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(git(&raiz, &["for-each-ref", "refs/notes"]), "");
+}
+
+#[test]
+fn restaurar_rechaza_archivo_de_la_instantanea_que_hoy_es_directorio_con_ignorados() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::write(raiz.join("d"), "archivo").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let cp = repo.guardar_checkpoint("h").unwrap();
+    fs::remove_file(raiz.join("d")).unwrap();
+    fs::create_dir(raiz.join("d")).unwrap();
+    fs::write(raiz.join("d/private"), "secreto").unwrap();
+    fs::write(
+        raiz.join(".git/info/exclude"),
+        "d/private
+",
+    )
+    .unwrap();
+    fs::write(raiz.join("nuevo.txt"), "n").unwrap();
+    assert!(matches!(
+        repo.restaurar_checkpoint(&cp),
+        Err(GitError::ArgumentoInvalido(_))
+    ));
+    assert_eq!(leer(&raiz.join("d/private")), "secreto");
+    assert!(raiz.join("nuevo.txt").exists());
+}
+
+#[test]
+fn restaurar_archivo_que_hoy_es_directorio_con_solo_sobrantes_funciona() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::write(raiz.join("d"), "archivo").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let cp = repo.guardar_checkpoint("h").unwrap();
+    fs::remove_file(raiz.join("d")).unwrap();
+    fs::create_dir(raiz.join("d")).unwrap();
+    fs::write(raiz.join("d/otro"), "x").unwrap();
+    repo.restaurar_checkpoint(&cp).unwrap();
+    assert_eq!(leer(&raiz.join("d")), "archivo");
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_funciona_en_un_repo_con_dos_puntos_en_la_ruta() {
+    let tmp = TempDir::new().unwrap();
+    let raiz = tmp.path().join("proj:v2");
+    fs::create_dir(&raiz).unwrap();
+    git(&raiz, &["init", "-q", "--initial-branch=main"]);
+    for (k, v) in [
+        ("user.name", "Prueba"),
+        ("user.email", "prueba@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&raiz, &["config", k, v]);
+    }
+    fs::write(raiz.join("a.txt"), "uno").unwrap();
+    git(&raiz, &["add", "-A"]);
+    git(&raiz, &["commit", "-q", "-m", "i"]);
+    fs::write(raiz.join("a.txt"), "dos").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].ruta, Path::new("a.txt"));
 }
 
 // ---------- rutas sin pérdida ----------

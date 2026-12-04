@@ -76,6 +76,16 @@ pub(crate) fn ejecutar_bytes(
     let mut cmd = Command::new(programa);
     if programa == "git" {
         cmd.args(["-c", "core.quotePath=false"]);
+        if propio.indice.is_some() {
+            // Con un índice temporal git no debe escribir `sharedindex.*` en el .git real ni
+            // expirar el índice compartido que usa el índice del usuario.
+            cmd.args([
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "splitIndex.sharedIndexExpire=never",
+            ]);
+        }
     }
     cmd.args(argumentos).current_dir(dir).stdin(Stdio::null());
     cmd.env_clear().envs(entorno_git(std::env::vars_os()));
@@ -170,6 +180,31 @@ pub(crate) fn bytes_a_ruta(bytes: &[u8]) -> Result<PathBuf, GitError> {
     }
 }
 
+/// Codifica una ruta como una única entrada de `GIT_ALTERNATE_OBJECT_DIRECTORIES`. Git acepta
+/// entradas entre comillas estilo C, así que la ruta puede contener el separador (`:` en Unix)
+/// sin partirse. Se escapan `"`, `\\`, los bytes de control y los no ASCII (en octal), de modo
+/// que los bytes crudos de la ruta se conservan.
+pub(crate) fn codificar_alterno(ruta: &Path) -> OsString {
+    #[cfg(unix)]
+    let bytes: Vec<u8> = {
+        use std::os::unix::ffi::OsStrExt;
+        ruta.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes: Vec<u8> = ruta.to_string_lossy().into_owned().into_bytes();
+    let mut salida = String::from("\"");
+    for b in bytes {
+        match b {
+            b'"' => salida.push_str("\\\""),
+            b'\\' => salida.push_str("\\\\"),
+            0x20..=0x7e => salida.push(char::from(b)),
+            _ => salida.push_str(&format!("\\{b:03o}")),
+        }
+    }
+    salida.push('"');
+    OsString::from(salida)
+}
+
 /// Índice temporal en un directorio privado propio; se borra siempre al soltarse.
 pub(crate) struct IndiceTemporal {
     dir: PathBuf,
@@ -231,9 +266,7 @@ impl IndiceTemporal {
     /// directorio de objetos del repo como alterno de solo lectura.
     pub(crate) fn aislar_objetos(&mut self, objetos_repo: &Path) -> Result<(), GitError> {
         crear_dir_privado(&self.objetos)?;
-        let alternos = std::env::join_paths([objetos_repo])
-            .map_err(|e| GitError::Salida(format!("directorio de objetos no usable: {e}")))?;
-        self.alternos = Some(alternos);
+        self.alternos = Some(codificar_alterno(objetos_repo));
         Ok(())
     }
 
@@ -275,6 +308,15 @@ mod pruebas_entorno {
         assert_eq!(redactar_argumento("--title=t"), "--title=…");
         assert_eq!(redactar_argumento("--body=b"), "--body=…");
         assert_eq!(redactar_argumento("commit"), "commit");
+    }
+
+    #[test]
+    fn codifica_alternos_con_comillas_estilo_c() {
+        assert_eq!(codificar_alterno(Path::new("/a/b")), "\"/a/b\"");
+        assert_eq!(codificar_alterno(Path::new("/a:b")), "\"/a:b\"");
+        assert_eq!(codificar_alterno(Path::new("/a\"b")), "\"/a\\\"b\"");
+        assert_eq!(codificar_alterno(Path::new("/a\\b")), "\"/a\\\\b\"");
+        assert_eq!(codificar_alterno(Path::new("/ñ\t")), "\"/\\303\\261\\011\"");
     }
 
     fn par(k: &str) -> (OsString, OsString) {

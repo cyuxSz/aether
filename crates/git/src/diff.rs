@@ -401,6 +401,7 @@ impl Repo {
                 "--cached",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "-M",
                 base,
                 "--"

@@ -1,6 +1,7 @@
-use std::path::{Component, Path};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 
-use crate::comando::{IndiceTemporal, args, git, git_con_indice};
+use crate::comando::{IndiceTemporal, args, bytes_a_ruta, git, git_con_indice};
 use crate::error::GitError;
 use crate::validar::validar_hilo;
 use crate::worktree::Repo;
@@ -153,8 +154,13 @@ impl Repo {
     ///
     /// Atención: es destructivo. Borra los archivos no ignorados creados después de la
     /// instantánea (los no rastreados y no ignorados se pierden sin posibilidad de
-    /// recuperarlos). El llamador debe pedir confirmación al usuario o guardar antes un
-    /// checkpoint del estado actual.
+    /// recuperarlos). Es obligatorio guardar antes un checkpoint del estado actual, y además
+    /// el llamador debe obtener la confirmación del usuario: son dos requisitos distintos y
+    /// ninguno sustituye al otro.
+    ///
+    /// Si una ruta de archivo de la instantánea es hoy un directorio con contenido que la
+    /// restauración no borraría (ignorados, repos anidados), falla con `ArgumentoInvalido` sin
+    /// haber borrado nada.
     pub fn restaurar_checkpoint(&self, cp: &Checkpoint) -> Result<(), GitError> {
         if cp.commit.is_empty() || !cp.commit.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(GitError::ArgumentoInvalido(format!(
@@ -188,11 +194,62 @@ impl Repo {
                 )));
             }
         }
+        self.rechazar_colisiones(&indice, &sobran)?;
         for rel in sobran {
             self.borrar_relativo(Path::new(rel))?;
         }
         git_con_indice(&self.raiz, i, &args!["checkout-index", "-a", "-f"])?;
         Ok(())
+    }
+
+    /// Falla si una ruta de archivo de la instantánea es hoy un directorio con algo que no
+    /// está en `sobran`: el checkout forzado lo borraría entero (ignorados, repos anidados).
+    fn rechazar_colisiones(
+        &self,
+        indice: &IndiceTemporal,
+        sobran: &[&str],
+    ) -> Result<(), GitError> {
+        let propios: HashSet<PathBuf> = sobran.iter().map(PathBuf::from).collect();
+        let entradas = indice.git_bytes(&self.raiz, &args!["ls-files", "-z", "-s"])?;
+        for entrada in entradas.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let Some(tab) = entrada.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            // Los submódulos (160000) son directorios legítimos.
+            if entrada.starts_with(b"160000 ") {
+                continue;
+            }
+            let rel = bytes_a_ruta(&entrada[tab + 1..])?;
+            let es_dir = std::fs::symlink_metadata(self.raiz.join(&rel))
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if es_dir && let Some(ajeno) = self.contenido_ajeno(&rel, &propios)? {
+                return Err(GitError::ArgumentoInvalido(format!(
+                    "no se puede restaurar: {rel:?} es hoy un directorio y {ajeno:?} se perdería"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Primer elemento no directorio bajo `dir` (relativo a la raíz) que no está en `propios`.
+    fn contenido_ajeno(
+        &self,
+        dir: &Path,
+        propios: &HashSet<PathBuf>,
+    ) -> Result<Option<PathBuf>, GitError> {
+        for e in std::fs::read_dir(self.raiz.join(dir))? {
+            let e = e?;
+            let rel = dir.join(e.file_name());
+            if e.file_type()?.is_dir() {
+                if let Some(a) = self.contenido_ajeno(&rel, propios)? {
+                    return Ok(Some(a));
+                }
+            } else if !propios.contains(&rel) {
+                return Ok(Some(rel));
+            }
+        }
+        Ok(None)
     }
 
     fn borrar_relativo(&self, rel: &Path) -> Result<(), GitError> {
