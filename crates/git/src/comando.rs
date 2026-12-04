@@ -14,6 +14,10 @@ pub(crate) use args;
 /// Únicas variables `GIT_*` que se heredan: SSH, askpass, identidad y ubicación de la config
 /// global/sistema. Cualquier otra `GIT_*` (redirección de repo, índice u objetos, config
 /// inyectada, `GIT_EXEC_PATH`, `GIT_LITERAL_PATHSPECS`, fechas, ...) se descarta.
+///
+/// `GIT_SSH`, `GIT_SSH_COMMAND` y `GIT_ASKPASS` se heredan a propósito para usar las
+/// credenciales del usuario; por eso el entorno del proceso padre es una frontera de
+/// confianza: quien lo controla puede hacer que git ejecute un programa arbitrario.
 const GIT_PERMITIDAS: [&str; 11] = [
     "GIT_SSH",
     "GIT_SSH_COMMAND",
@@ -98,13 +102,24 @@ pub(crate) fn ejecutar_bytes(
     let resumen: Vec<String> = argumentos
         .iter()
         .take(2)
-        .map(|a| a.to_string_lossy().into_owned())
+        .map(|a| redactar_argumento(&a.to_string_lossy()))
         .collect();
     Err(GitError::Comando {
         comando: format!("{programa} {}", resumen.join(" ")),
         codigo: salida.status.code(),
         stderr,
     })
+}
+
+/// Oculta el valor de las opciones `--message=`, `--title=` y `--body=` para que el texto
+/// del usuario no aparezca en el resumen del error.
+fn redactar_argumento(a: &str) -> String {
+    for prefijo in ["--message=", "--title=", "--body="] {
+        if a.starts_with(prefijo) {
+            return format!("{prefijo}…");
+        }
+    }
+    a.to_string()
 }
 
 /// Como `ejecutar_bytes` pero con stdout decodificado de forma lossy (texto sin rutas).
@@ -253,6 +268,14 @@ impl Drop for IndiceTemporal {
 #[cfg(test)]
 mod pruebas_entorno {
     use super::*;
+
+    #[test]
+    fn redacta_el_valor_de_message_title_y_body() {
+        assert_eq!(redactar_argumento("--message=secreto"), "--message=…");
+        assert_eq!(redactar_argumento("--title=t"), "--title=…");
+        assert_eq!(redactar_argumento("--body=b"), "--body=…");
+        assert_eq!(redactar_argumento("commit"), "commit");
+    }
 
     fn par(k: &str) -> (OsString, OsString) {
         (OsString::from(k), OsString::from("v"))

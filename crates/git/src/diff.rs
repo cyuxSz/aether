@@ -294,7 +294,9 @@ impl Repo {
                 continue;
             }
             if !en_head.contains(ruta) {
-                nuevos_en_indice.push(ruta);
+                if self.apto_para_update_index(ruta)? {
+                    nuevos_en_indice.push(ruta);
+                }
             } else if *etiqueta == b'S' && !self.existe_en_arbol(ruta)? {
                 // Fuera del cono y sin materializar: no es un borrado.
                 ausentes_sparse.push(ruta);
@@ -326,6 +328,25 @@ impl Repo {
         }
         indice.git(&self.raiz, &a)?;
         Ok(())
+    }
+
+    /// Indica si `update-index --add --remove` puede procesar la ruta: no existe (se quita),
+    /// o es un archivo o symlink sin ningún padre symlink. Los directorios normales los cubre
+    /// `add -A`, y con un padre symlink o un directorio `update-index` abortaría.
+    fn apto_para_update_index(&self, ruta: &[u8]) -> Result<bool, GitError> {
+        let relativa = bytes_a_ruta(ruta)?;
+        let mut actual = self.raiz.clone();
+        let componentes: Vec<_> = relativa.components().collect();
+        for (i, c) in componentes.iter().enumerate() {
+            actual.push(c);
+            match std::fs::symlink_metadata(&actual) {
+                Err(_) => return Ok(true),
+                Ok(m) if i + 1 == componentes.len() => return Ok(!m.is_dir()),
+                Ok(m) if m.file_type().is_symlink() => return Ok(false),
+                Ok(_) => {}
+            }
+        }
+        Ok(true)
     }
 
     fn existe_en_arbol(&self, ruta: &[u8]) -> Result<bool, GitError> {

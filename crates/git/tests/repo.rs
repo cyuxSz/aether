@@ -778,6 +778,39 @@ fn diff_muestra_como_borrado_un_forzado_que_ya_no_existe() {
     assert_eq!(d[0].estado, EstadoArchivo::Borrado);
 }
 
+#[test]
+fn diff_con_ruta_del_indice_reemplazada_por_directorio() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::write(raiz.join("foo"), "a").unwrap();
+    git(&raiz, &["add", "foo"]);
+    fs::remove_file(raiz.join("foo")).unwrap();
+    fs::create_dir(raiz.join("foo")).unwrap();
+    fs::write(raiz.join("foo").join("x"), "b").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    let rutas: Vec<String> = d
+        .iter()
+        .map(|a| a.ruta.to_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(rutas, ["foo/x"], "{d:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_con_ruta_del_indice_bajo_un_padre_symlink() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::create_dir(raiz.join("real")).unwrap();
+    fs::create_dir(raiz.join("dir")).unwrap();
+    fs::write(raiz.join("dir").join("f"), "a").unwrap();
+    git(&raiz, &["add", "dir/f"]);
+    fs::remove_dir_all(raiz.join("dir")).unwrap();
+    std::os::unix::fs::symlink("real", raiz.join("dir")).unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    let rutas: Vec<&str> = d.iter().map(|a| a.ruta.to_str().unwrap()).collect();
+    assert_eq!(rutas, ["dir"], "{d:?}");
+}
+
 /// Archivos bajo `.git/objects` (ordenados) para comprobar que no aparecen objetos nuevos.
 fn objetos_sueltos(dir_git: &Path) -> Vec<PathBuf> {
     fn recorrer(d: &Path, salida: &mut Vec<PathBuf>) {

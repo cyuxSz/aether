@@ -84,6 +84,10 @@ impl Repo {
     }
 
     /// Elimina el worktree; sin `forzar` falla si hay cambios.
+    ///
+    /// Atención: con `forzar = true` se descartan los cambios sin confirmar del worktree
+    /// (incluidos archivos sin seguimiento) y no se pueden recuperar; el llamador debe
+    /// pedir confirmación al usuario antes.
     pub fn eliminar_worktree(&self, ruta: &Path, forzar: bool) -> Result<(), GitError> {
         validar_ruta(ruta)?;
         let mut a = Vec::from(args!["worktree", "remove"]);
