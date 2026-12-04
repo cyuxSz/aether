@@ -336,11 +336,17 @@ fn texto(v: &Value, clave: &str) -> Option<String> {
 const MAX_LONGITUD_IDENTIFICADOR: usize = 256;
 
 /// Caracteres de formato invisibles o de dirección bidi que no deben aparecer
-/// en identificadores: U+200B..U+200F, U+202A..U+202E, U+2066..U+2069 y U+FEFF.
+/// en identificadores: U+00AD, U+061C, U+200B..U+200F, U+2028..U+202E,
+/// U+2060..U+206F y U+FEFF.
 fn es_formato_invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
     )
 }
 

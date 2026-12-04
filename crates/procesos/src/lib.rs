@@ -8,4 +8,7 @@ mod proceso;
 mod spec;
 
 pub use proceso::{Linea, Proceso, Terminacion, lanzar};
-pub use spec::{CAPACIDAD_LINEAS_DEFECTO, CAPACIDAD_STDERR_DEFECTO, MAX_BYTES_LINEA_DEFECTO, Spec};
+pub use spec::{
+    CAPACIDAD_LINEAS_DEFECTO, CAPACIDAD_STDERR_DEFECTO, MAX_BYTES_EN_VUELO_DEFECTO,
+    MAX_BYTES_LINEA_DEFECTO, Spec,
+};

@@ -9,7 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["process", "io-util", "sync", "rt", "time"] }
+tokio = { workspace = true, features = ["process", "io-util", "sync", "rt", "time", "macros"] }
 serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
