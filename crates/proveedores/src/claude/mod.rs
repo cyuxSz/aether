@@ -46,5 +46,13 @@ pub enum ErrorClaude {
 
 /// Capacidades declaradas por el adaptador de Claude Code.
 pub fn capacidades() -> Capacidades {
-    todo!("pendiente de implementar")
+    Capacidades {
+        aprobaciones: true,
+        streaming_parcial: true,
+        interrupcion_turno: true,
+        // La inyección de mensajes a mitad de turno no está verificada en el CLI.
+        steering: false,
+        follow_up: true,
+        reanudar_sesion: true,
+    }
 }
