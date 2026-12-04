@@ -754,7 +754,7 @@ fn solicitud_permiso(id: IdRpc, params: &Value) -> Result<SolicitudPermiso, Erro
         opciones.push(OpcionPermiso {
             option_id,
             nombre: texto_visible(&texto_requerido(item, "name")?),
-            tipo: tipo_opcion(&texto_requerido(item, "kind")?),
+            tipo: tipo_opcion(&texto_visible(&texto_requerido(item, "kind")?)),
         });
     }
     Ok(SolicitudPermiso {

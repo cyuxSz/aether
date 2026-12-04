@@ -479,9 +479,11 @@ impl SesionAcp {
                 });
             }
             self.cola_seguimiento.push_back(contenido);
-            let posicion = self.cola_seguimiento.len();
             self.despachar_seguimiento().await?;
-            return Ok(EstadoEnvio::Encolado { posicion });
+            // El mensaje nuevo es el último de la cola tras el despacho.
+            return Ok(EstadoEnvio::Encolado {
+                posicion: self.cola_seguimiento.len(),
+            });
         }
         self.enviar_prompt(&contenido).await?;
         self.turno_activo = true;
@@ -504,13 +506,19 @@ impl SesionAcp {
                 return Ok(None);
             }
             Some(Linea::Cruda(s)) => return Ok(Some(EventoAcp::LineaCruda(s))),
-            Some(Linea::Json(v)) => match decodificar_valor(v.clone()) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.descartar_respuesta_ilegible(&v);
-                    return Err(e);
+            Some(Linea::Json(v)) => {
+                // El id se extrae antes para no copiar el mensaje completo.
+                let id_respuesta = id_de_respuesta(&v);
+                match decodificar_valor(v) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if let Some(id) = id_respuesta {
+                            self.descartar_respuesta_ilegible(&id);
+                        }
+                        return Err(e);
+                    }
                 }
-            },
+            }
             Some(Linea::Truncada { bytes }) => {
                 return Err(ErrorAcp::Protocolo(format!(
                     "línea de stdout descartada por exceder el tope ({bytes} bytes)"
@@ -522,16 +530,9 @@ impl SesionAcp {
 
     /// Si un mensaje ilegible es la respuesta a un prompt pendiente, cierra ese
     /// turno y descarta sus seguimientos; con un id desconocido no hace nada.
-    fn descartar_respuesta_ilegible(&mut self, valor: &Value) {
-        let Some(obj) = valor.as_object() else { return };
-        if obj.contains_key("method") {
-            return;
-        }
-        let Some(id) = obj.get("id").and_then(|v| id_desde_valor(v).ok()) else {
-            return;
-        };
-        if self.peticiones.get(&id) == Some(&TipoPeticion::Prompt) {
-            self.peticiones.remove(&id);
+    fn descartar_respuesta_ilegible(&mut self, id: &IdRpc) {
+        if self.peticiones.get(id) == Some(&TipoPeticion::Prompt) {
+            self.peticiones.remove(id);
             self.abandonar_turno_fallido();
         }
     }
@@ -632,6 +633,8 @@ impl SesionAcp {
             match self.enviar_prompt(&siguiente).await {
                 Ok(()) => {
                     self.cola_seguimiento.pop_front();
+                    // Un error de E/S anterior ya no aplica al turno nuevo.
+                    self.error_pendiente = None;
                     self.turno_activo = true;
                     self.turno_interrumpido = false;
                 }
@@ -784,4 +787,13 @@ impl SesionAcp {
         self.eventos_handshake.clear();
         self.error_pendiente = None;
     }
+}
+
+/// Id de un mensaje sin `method` (una respuesta), si es válido.
+fn id_de_respuesta(valor: &Value) -> Option<IdRpc> {
+    let obj = valor.as_object()?;
+    if obj.contains_key("method") {
+        return None;
+    }
+    obj.get("id").and_then(|v| id_desde_valor(v).ok())
 }
