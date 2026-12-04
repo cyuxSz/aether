@@ -12,6 +12,12 @@
 //! - `latido <ruta>`: agrega un byte a `ruta` cada 50 ms, para siempre.
 //! - `nieto <ruta> <terco|amable>`: lanza `latido <ruta>` como nieto, escribe
 //!   `{"nieto":<pid>}` y luego se comporta como `terco` o `amable`.
+//! - `larga <n>`: escribe `{"a":1}`, una línea de `n` bytes `x` y `{"b":2}`; sale con 0.
+//! - `rafaga <ruta>`: escribe líneas de 100 bytes sin parar y agrega un byte a
+//!   `ruta` por cada línea escrita (se detiene solo si el pipe se llena).
+//! - `muchas <n>`: escribe `n` líneas de 100 bytes y sale con 0.
+//! - `grande <n> <ruta>`: escribe líneas de `n` bytes sin parar y agrega un
+//!   byte a `ruta` por cada línea completa (se detiene si el pipe se llena).
 //! - `huerfano <ruta>`: lanza `latido <ruta>` como nieto y sale con 0 de inmediato.
 
 use std::io::{self, BufRead, Read, Write};
@@ -30,6 +36,56 @@ fn main() {
             let _ = writeln!(out, "hola no json");
             let _ = writeln!(out, "{{\"b\":2}}");
             let _ = out.flush();
+        }
+        "larga" => {
+            let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{{\"a\":1}}");
+            let _ = out.write_all(&vec![b'x'; n]);
+            let _ = writeln!(out);
+            let _ = writeln!(out, "{{\"b\":2}}");
+            let _ = out.flush();
+        }
+        "rafaga" => {
+            let ruta = args.get(1).expect("falta la ruta");
+            let mut cuenta = std::fs::File::create(ruta).expect("crear conteo");
+            let linea = format!(
+                "{{\"r\":\"{}\"}}
+",
+                "x".repeat(90)
+            );
+            let mut out = io::stdout().lock();
+            loop {
+                if out.write_all(linea.as_bytes()).is_err() || out.flush().is_err() {
+                    break;
+                }
+                let _ = cuenta.write_all(b".");
+            }
+        }
+        "muchas" => {
+            let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let linea = format!("{{\"m\":\"{}\"}}\n", "x".repeat(90));
+            let mut out = io::stdout().lock();
+            for _ in 0..n {
+                if out.write_all(linea.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            let _ = out.flush();
+        }
+        "grande" => {
+            let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let ruta = args.get(2).expect("falta la ruta");
+            let mut cuenta = std::fs::File::create(ruta).expect("crear conteo");
+            let mut linea = vec![b'x'; n];
+            linea.push(b'\n');
+            let mut out = io::stdout().lock();
+            loop {
+                if out.write_all(&linea).is_err() || out.flush().is_err() {
+                    break;
+                }
+                let _ = cuenta.write_all(b".");
+            }
         }
         "stderr" => {
             let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);

@@ -52,6 +52,18 @@ async fn esperar_latido_vivo(ruta: &Path) {
     }
 }
 
+/// Espera a que el archivo de conteo tenga al menos `min` bytes.
+async fn esperar_latido_vivo_con(ruta: &Path, min: u64) {
+    let inicio = Instant::now();
+    while tam(ruta) < min {
+        assert!(
+            inicio.elapsed() < Duration::from_secs(15),
+            "el hijo nunca empezó a escribir"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Comprueba que el archivo de latidos dejó de crecer (el nieto ya no existe).
 async fn assert_latido_detenido(ruta: &Path) {
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -363,4 +375,145 @@ async fn residuales_mueren_al_cosechar_al_hijo() {
         "el residual sigue vivo tras cosechar al hijo"
     );
     drop(p);
+}
+
+#[tokio::test]
+async fn linea_mas_larga_que_el_tope_se_descarta_y_la_lectura_continua() {
+    let mut p = lanzar(spec(&["larga", "100000"]).max_bytes_linea(1024)).expect("lanzar");
+    assert_eq!(siguiente_json(&mut p).await, json!({"a": 1}));
+    match con_limite(p.siguiente_linea()).await {
+        Some(Linea::Truncada { bytes }) => assert_eq!(bytes, 100_001),
+        otra => panic!("se esperaba línea truncada, llegó {otra:?}"),
+    }
+    assert_eq!(siguiente_json(&mut p).await, json!({"b": 2}));
+    assert!(con_limite(p.siguiente_linea()).await.is_none());
+    con_limite(p.esperar()).await.expect("esperar");
+}
+
+#[tokio::test]
+async fn linea_dentro_del_tope_no_se_trunca() {
+    let mut p = lanzar(spec(&["larga", "500"]).max_bytes_linea(1024)).expect("lanzar");
+    assert_eq!(siguiente_json(&mut p).await, json!({"a": 1}));
+    match con_limite(p.siguiente_linea()).await {
+        Some(Linea::Cruda(s)) => assert_eq!(s.len(), 500),
+        otra => panic!("se esperaba línea cruda, llegó {otra:?}"),
+    }
+    assert_eq!(siguiente_json(&mut p).await, json!({"b": 2}));
+    con_limite(p.esperar()).await.expect("esperar");
+}
+
+#[tokio::test]
+async fn capacidad_cero_se_rechaza() {
+    let e = lanzar(spec(&["mixto"]).capacidad_lineas(0))
+        .err()
+        .expect("debe fallar");
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+// Sin consumidor, el canal acotado frena al lector y el hijo se bloquea al
+// escribir; cancelar sigue terminando.
+#[tokio::test]
+async fn rafaga_sin_consumidor_bloquea_al_hijo_y_cancelar_termina() {
+    let dir = dir_temporal();
+    let ruta = ruta_latido(&dir);
+    let ruta_s = ruta.to_string_lossy().into_owned();
+    let cap = 16;
+    let mut p = lanzar(
+        spec(&["rafaga", &ruta_s])
+            .capacidad_lineas(cap)
+            .plazo_amable(Duration::from_millis(200)),
+    )
+    .expect("lanzar");
+    esperar_latido_vivo(&ruta).await;
+    // El conteo se estabiliza: el hijo quedó bloqueado en su escritura.
+    let mut previo = tam(&ruta);
+    let inicio = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ahora = tam(&ruta);
+        if ahora == previo {
+            break;
+        }
+        previo = ahora;
+        assert!(
+            inicio.elapsed() < Duration::from_secs(20),
+            "el hijo nunca se bloqueó"
+        );
+    }
+    // Cota: cola + línea en vuelo + BufReader (8 KiB) + pipe del SO (hasta
+    // 1 MiB en algunos sistemas), a 100 bytes por línea.
+    let max = cap as u64 + 2 + (8 * 1024 + 1024 * 1024) / 100;
+    assert!(previo <= max, "líneas escritas = {previo}, máximo {max}");
+    let t = con_limite(p.cancelar()).await.expect("cancelar");
+    assert!(t.forzada, "el hijo bloqueado no sale solo: {t:?}");
+    // Solo quedan las líneas encoladas, no una cantidad ilimitada.
+    let mut leidas = 0;
+    while con_limite(p.siguiente_linea()).await.is_some() {
+        leidas += 1;
+    }
+    assert!(leidas <= cap, "se leyeron {leidas} líneas, cap {cap}");
+}
+
+// El presupuesto de bytes frena al lector aunque el canal tenga hueco de sobra.
+#[tokio::test]
+async fn lineas_grandes_sin_consumidor_respetan_el_presupuesto_de_bytes() {
+    let dir = dir_temporal();
+    let ruta = ruta_latido(&dir);
+    let ruta_s = ruta.to_string_lossy().into_owned();
+    let mib = 1024 * 1024;
+    let mut p = lanzar(
+        spec(&["grande", &mib.to_string(), &ruta_s])
+            .max_bytes_linea(2 * mib)
+            .max_bytes_en_vuelo(4 * mib)
+            .plazo_amable(Duration::from_millis(200)),
+    )
+    .expect("lanzar");
+    esperar_latido_vivo_con(&ruta, 1).await;
+    let mut previo = tam(&ruta);
+    let inicio = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ahora = tam(&ruta);
+        if ahora == previo {
+            break;
+        }
+        previo = ahora;
+        assert!(
+            inicio.elapsed() < Duration::from_secs(20),
+            "el hijo nunca se bloqueó"
+        );
+    }
+    // Presupuesto (4 MiB) + línea retenida por el lector + línea en lectura
+    // + pipe del SO; muy por debajo de lo que cabría sin presupuesto.
+    assert!(previo <= 8, "líneas escritas = {previo}, máximo 8");
+    let t = con_limite(p.cancelar()).await.expect("cancelar");
+    assert!(t.forzada, "el hijo bloqueado no sale solo: {t:?}");
+    let mut leidas = 0;
+    while con_limite(p.siguiente_linea()).await.is_some() {
+        leidas += 1;
+    }
+    assert!(leidas <= 4, "se leyeron {leidas} líneas, máximo 4");
+}
+
+#[tokio::test]
+async fn presupuesto_de_bytes_cero_se_rechaza() {
+    let e = lanzar(spec(&["mixto"]).max_bytes_en_vuelo(0))
+        .err()
+        .expect("debe fallar");
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+// Aunque nadie lea, esperar no deja al hijo bloqueado escribiendo.
+#[tokio::test]
+async fn esperar_sin_consumidor_no_cuelga_con_muchas_lineas() {
+    let cap = 16;
+    let mut p = lanzar(spec(&["muchas", "20000"]).capacidad_lineas(cap)).expect("lanzar");
+    let t = con_limite(p.esperar()).await.expect("esperar");
+    assert!(t.exito(), "{t:?}");
+    let mut leidas = 0;
+    while con_limite(p.siguiente_linea()).await.is_some() {
+        leidas += 1;
+    }
+    assert!(leidas <= 2 * cap, "se conservaron {leidas} líneas");
+    assert!(leidas > 0, "debían conservarse algunas líneas");
 }

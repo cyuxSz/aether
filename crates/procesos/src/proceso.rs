@@ -1,5 +1,6 @@
 //! `Proceso`: hijo en ejecución con stdio en pipe.
 
+use std::collections::VecDeque;
 use std::io;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +9,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::anillo::Anillo;
@@ -20,6 +21,11 @@ use crate::spec::Spec;
 pub enum Linea {
     Json(serde_json::Value),
     Cruda(String),
+    /// Línea que superó `Spec::max_bytes_linea`: se descartó entera sin
+    /// acumularla. `bytes` es su tamaño total, saltos de línea incluidos.
+    Truncada {
+        bytes: u64,
+    },
 }
 
 /// Cómo terminó el proceso.
@@ -38,10 +44,27 @@ impl Terminacion {
 
 const TOPE_EOF: Duration = Duration::from_secs(1);
 
+/// Los permisos del presupuesto de bytes se cuentan en bloques de 1 KiB.
+const BLOQUE: usize = 1024;
+
+/// Línea encolada junto con los permisos de bytes que retiene mientras no se
+/// consume.
+struct Entrada {
+    linea: Linea,
+    coste: usize,
+    _permisos: OwnedSemaphorePermit,
+}
+
 pub struct Proceso {
     pid: Option<u32>,
     stdin: Option<ChildStdin>,
-    lineas: mpsc::UnboundedReceiver<Linea>,
+    lineas: mpsc::Receiver<Entrada>,
+    /// Líneas que `esperar` sacó del canal para no bloquear al hijo; se
+    /// entregan antes que las del canal.
+    retenidas: VecDeque<(Linea, usize)>,
+    retenidas_coste: usize,
+    capacidad_lineas: usize,
+    presupuesto: usize,
     stderr: Arc<Mutex<Anillo>>,
     term: watch::Receiver<Option<Terminacion>>,
     forzada: Arc<AtomicBool>,
@@ -52,6 +75,18 @@ pub struct Proceso {
 
 /// Lanza el proceso. Debe llamarse dentro de un runtime tokio.
 pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
+    if spec.capacidad_lineas == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "capacidad_lineas debe ser mayor que 0",
+        ));
+    }
+    if spec.max_bytes_en_vuelo == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "max_bytes_en_vuelo debe ser mayor que 0",
+        ));
+    }
     let mut cmd = spec.comando()?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -71,10 +106,17 @@ pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
     let stdout = hijo.stdout.take();
     let stderr_pipe = hijo.stderr.take();
 
-    let (tx, lineas) = mpsc::unbounded_channel();
+    let (tx, lineas) = mpsc::channel(spec.capacidad_lineas);
+    let presupuesto = (spec.max_bytes_en_vuelo / BLOQUE).max(1);
+    let semaforo = Arc::new(Semaphore::new(presupuesto));
     let mut lectores = Vec::new();
     if let Some(out) = stdout {
-        lectores.push(tokio::spawn(leer_stdout(out, tx)));
+        let cola = Cola {
+            tx,
+            semaforo,
+            presupuesto,
+        };
+        lectores.push(tokio::spawn(leer_stdout(out, cola, spec.max_bytes_linea)));
     }
     let stderr = Arc::new(Mutex::new(Anillo::new(spec.capacidad_stderr)));
     if let Some(err) = stderr_pipe {
@@ -100,6 +142,10 @@ pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
         pid,
         stdin,
         lineas,
+        retenidas: VecDeque::new(),
+        retenidas_coste: 0,
+        capacidad_lineas: spec.capacidad_lineas,
+        presupuesto,
         stderr,
         term,
         forzada,
@@ -120,29 +166,97 @@ fn senal(_st: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-async fn leer_stdout(out: tokio::process::ChildStdout, tx: mpsc::UnboundedSender<Linea>) {
+/// Lee stdout por líneas sin acumular nunca más de `max` bytes por línea.
+///
+/// Una línea que excede el tope se descarta hasta su salto de línea y se
+/// reporta como `Linea::Truncada`; la lectura posterior sigue normal.
+async fn leer_stdout(out: tokio::process::ChildStdout, tx: Cola, max: usize) {
     let mut lector = BufReader::new(out);
-    let mut buf = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut total: u64 = 0;
+    let mut descartando = false;
     loop {
-        buf.clear();
-        match lector.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        let (consumir, completa) = {
+            let trozo = match lector.fill_buf().await {
+                Ok(t) if !t.is_empty() => t,
+                _ => break,
+            };
+            let (n, completa) = match trozo.iter().position(|b| *b == b'\n') {
+                Some(p) => (p + 1, true),
+                None => (trozo.len(), false),
+            };
+            total += n as u64;
+            if !descartando {
+                if buf.len() + n > max {
+                    descartando = true;
+                    buf = Vec::new();
+                } else {
+                    buf.extend_from_slice(&trozo[..n]);
+                }
+            }
+            (n, completa)
+        };
+        lector.consume(consumir);
+        if completa {
+            if !emitir_linea(&mut buf, total, descartando, &tx).await {
+                return;
+            }
+            total = 0;
+            descartando = false;
         }
+    }
+    // EOF sin salto de línea final: la última línea parcial también se emite.
+    if total > 0 {
+        emitir_linea(&mut buf, total, descartando, &tx).await;
+    }
+}
+
+/// Canal de salida con contrapresión por líneas (capacidad del canal) y por
+/// bytes (semáforo en bloques de 1 KiB).
+struct Cola {
+    tx: mpsc::Sender<Entrada>,
+    semaforo: Arc<Semaphore>,
+    presupuesto: usize,
+}
+
+/// Emite la línea acumulada; devuelve `false` si el receptor ya no existe.
+///
+/// Si el consumidor no lee, el canal lleno o el presupuesto de bytes agotado
+/// hacen esperar al lector, que deja de vaciar el pipe y el hijo se bloquea
+/// al escribir (contrapresión). Los permisos se piden por el tamaño de la
+/// línea, limitado al presupuesto total para que una línea enorme pueda
+/// pasar sola.
+async fn emitir_linea(buf: &mut Vec<u8>, total: u64, descartada: bool, cola: &Cola) -> bool {
+    let (linea, bytes) = if descartada {
+        (Linea::Truncada { bytes: total }, 0)
+    } else {
         while matches!(buf.last(), Some(b'\n' | b'\r')) {
             buf.pop();
         }
         if buf.is_empty() {
-            continue;
+            return true;
         }
-        let linea = match serde_json::from_slice(&buf) {
+        let bytes = buf.len();
+        let linea = match serde_json::from_slice(buf) {
             Ok(v) => Linea::Json(v),
-            Err(_) => Linea::Cruda(String::from_utf8_lossy(&buf).into_owned()),
+            Err(_) => Linea::Cruda(String::from_utf8_lossy(buf).into_owned()),
         };
-        if tx.send(linea).is_err() {
-            break;
-        }
-    }
+        (linea, bytes)
+    };
+    buf.clear();
+    let coste = bytes.div_ceil(BLOQUE).clamp(1, cola.presupuesto);
+    let Ok(permisos) = Arc::clone(&cola.semaforo)
+        .acquire_many_owned(u32::try_from(coste).unwrap_or(u32::MAX))
+        .await
+    else {
+        return false;
+    };
+    let entrada = Entrada {
+        linea,
+        coste,
+        _permisos: permisos,
+    };
+    cola.tx.send(entrada).await.is_ok()
 }
 
 async fn leer_stderr(mut err: tokio::process::ChildStderr, anillo: Arc<Mutex<Anillo>>) {
@@ -191,7 +305,11 @@ impl Proceso {
     }
 
     pub async fn siguiente_linea(&mut self) -> Option<Linea> {
-        self.lineas.recv().await
+        if let Some((l, coste)) = self.retenidas.pop_front() {
+            self.retenidas_coste = self.retenidas_coste.saturating_sub(coste);
+            return Some(l);
+        }
+        self.lineas.recv().await.map(|e| e.linea)
     }
 
     pub fn stderr_reciente(&self) -> String {
@@ -211,16 +329,69 @@ impl Proceso {
         (*t).ok_or_else(|| io::Error::other("sin terminación"))
     }
 
-    async fn drenar(&mut self) {
-        for h in std::mem::take(&mut self.lectores) {
-            // Un nieto que heredó los pipes no debe colgarnos.
-            let _ = tokio::time::timeout(TOPE_EOF, h).await;
+    /// Guarda una línea sacada del canal si cabe en los topes de líneas y de
+    /// bytes; si no, la descarta. Sus permisos se liberan en ambos casos.
+    fn retener(&mut self, e: Entrada) {
+        if self.retenidas.len() < self.capacidad_lineas
+            && self.retenidas_coste + e.coste <= self.presupuesto
+        {
+            self.retenidas_coste += e.coste;
+            self.retenidas.push_back((e.linea, e.coste));
         }
     }
 
+    /// Espera a que los lectores terminen (con plazo). Con `vaciando`, sigue
+    /// sacando líneas del canal para que un lector bloqueado pueda avanzar.
+    async fn drenar(&mut self, vaciando: bool) {
+        for mut h in std::mem::take(&mut self.lectores) {
+            // Un nieto que heredó los pipes no debe colgarnos. Un lector
+            // bloqueado por un canal lleno que nadie consume se aborta al
+            // vencer el plazo; las líneas ya encoladas siguen disponibles.
+            if !vaciando {
+                if tokio::time::timeout(TOPE_EOF, &mut h).await.is_err() {
+                    h.abort();
+                }
+                continue;
+            }
+            let plazo = tokio::time::sleep(TOPE_EOF);
+            tokio::pin!(plazo);
+            let mut abierto = true;
+            loop {
+                tokio::select! {
+                    _ = &mut h => break,
+                    () = &mut plazo => {
+                        h.abort();
+                        break;
+                    }
+                    e = self.lineas.recv(), if abierto => match e {
+                        Some(e) => self.retener(e),
+                        None => abierto = false,
+                    },
+                }
+            }
+        }
+    }
+
+    /// Espera la terminación del hijo sin bloquearlo: mientras espera sigue
+    /// sacando líneas del canal. Se conservan para `siguiente_linea` hasta
+    /// `capacidad_lineas` líneas y el presupuesto de bytes; el resto se
+    /// descarta.
     pub async fn esperar(&mut self) -> io::Result<Terminacion> {
-        let t = self.evento().await?;
-        self.drenar().await;
+        let mut rx = self.term.clone();
+        let mut abierto = true;
+        let t = loop {
+            tokio::select! {
+                r = rx.wait_for(Option::is_some) => {
+                    let t = r.map_err(|_| io::Error::other("se perdió la tarea de espera"))?;
+                    break (*t).ok_or_else(|| io::Error::other("sin terminación"))?;
+                }
+                e = self.lineas.recv(), if abierto => match e {
+                    Some(e) => self.retener(e),
+                    None => abierto = false,
+                },
+            }
+        };
+        self.drenar(true).await;
         Ok(t)
     }
 
@@ -232,7 +403,7 @@ impl Proceso {
         }
         self.arbol.matar();
         let t = self.evento().await?;
-        self.drenar().await;
+        self.drenar(false).await;
         Ok(t)
     }
 }
@@ -240,5 +411,28 @@ impl Proceso {
 impl Drop for Proceso {
     fn drop(&mut self) {
         self.arbol.matar();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Al consumir una línea retenida se devuelve su coste al contador.
+    #[tokio::test]
+    async fn consumir_lineas_retenidas_libera_su_coste() {
+        let exe = std::env::current_exe().expect("exe");
+        let mut p = lanzar(Spec::new(exe).args(["--list"])).expect("lanzar");
+        tokio::time::timeout(Duration::from_secs(30), p.esperar())
+            .await
+            .expect("plazo")
+            .expect("esperar");
+        assert!(p.retenidas_coste > 0, "debía retener alguna línea");
+        while tokio::time::timeout(Duration::from_secs(30), p.siguiente_linea())
+            .await
+            .expect("plazo")
+            .is_some()
+        {}
+        assert_eq!(p.retenidas_coste, 0);
     }
 }
