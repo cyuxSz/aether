@@ -648,6 +648,45 @@ fn decodificar_fixtures_aprobacion_y_cancelar() {
 
 #[test]
 fn fixtures_no_contienen_datos_sensibles() {
+    // Se inspeccionan las cadenas ya decodificadas (claves y valores, a
+    // cualquier profundidad), no el texto crudo del JSON.
+    fn revisar(v: &Value, nombre: &str) {
+        let prohibidos = [
+            "appdata",
+            "c:\\users\\",
+            "c:/users/",
+            "/home/",
+            "/users/",
+            "@",
+        ];
+        let comprobar = |s: &str| {
+            let minus = s.to_ascii_lowercase().replace("\\\\", "\\");
+            for p in prohibidos {
+                assert!(
+                    !minus.contains(p),
+                    "el fixture {nombre} contiene dato sensible prohibido: {p}"
+                );
+            }
+        };
+        match v {
+            Value::String(s) => {
+                comprobar(s);
+                // Cadenas que a su vez contienen JSON.
+                if let Ok(interno) = serde_json::from_str::<Value>(s) {
+                    revisar(&interno, nombre);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| revisar(x, nombre)),
+            Value::Object(m) => {
+                for (k, x) in m {
+                    comprobar(k);
+                    revisar(x, nombre);
+                }
+            }
+            _ => {}
+        }
+    }
+
     for nombre in [
         "simple.ndjson",
         "permiso.ndjson",
@@ -656,22 +695,13 @@ fn fixtures_no_contienen_datos_sensibles() {
         "cancelar.log",
     ] {
         let texto = leer_fixture(nombre);
-        let minus = texto.to_ascii_lowercase();
-        for prohibido in [
-            "appdata",
-            "c:\\users\\",
-            "c:/users/",
-            "/home/",
-            "/users/",
-            "@",
-        ] {
-            assert!(
-                !minus.contains(prohibido),
-                "el fixture {nombre} contiene dato sensible prohibido: {prohibido}"
-            );
-        }
         for linea in texto.lines() {
-            if linea.trim().is_empty() || linea.starts_with("## ") {
+            if linea.trim().is_empty() {
+                continue;
+            }
+            if linea.starts_with("## ") {
+                // Las líneas de metadatos son texto libre: se revisan como cadena.
+                revisar(&Value::String(linea.to_owned()), nombre);
                 continue;
             }
             let cuerpo = linea
@@ -679,6 +709,7 @@ fn fixtures_no_contienen_datos_sensibles() {
                 .or_else(|| linea.strip_prefix(">> "))
                 .unwrap_or(linea);
             let v: Value = serde_json::from_str(cuerpo).expect("JSON válido en fixture");
+            revisar(&v, nombre);
             if v["type"] == "system" && v["subtype"] == "init" {
                 assert_eq!(v["cwd"], "C:\\repo", "cwd saneado en {nombre}");
                 assert!(
@@ -965,6 +996,51 @@ async fn e2e_limite_aprobaciones_pendientes() {
     let _ = con_limite(sesion.cancelar()).await.expect("cancelar");
 }
 
+// Una aprobación que no cabe se deniega en lugar de dejar al CLI esperando.
+#[tokio::test]
+async fn e2e_aprobacion_sobre_el_limite_se_deniega() {
+    let mut cfg = config_prueba("tormenta_aprobaciones");
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_CANTIDAD"),
+        OsString::from((MAX_APROBACIONES_PENDIENTES + 1).to_string()),
+    ));
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_ESPERA_DENY"),
+        OsString::from(format!("req-tormenta-{MAX_APROBACIONES_PENDIENTES}")),
+    ));
+    let mut sesion = con_limite(SesionClaude::iniciar(cfg))
+        .await
+        .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    for _ in 0..MAX_APROBACIONES_PENDIENTES {
+        let ev = con_limite(sesion.siguiente_evento())
+            .await
+            .expect("dentro del límite");
+        assert!(matches!(ev, Some(EventoClaude::SolicitudAprobacion(_))));
+    }
+    assert!(matches!(
+        con_limite(sesion.siguiente_evento()).await,
+        Err(ErrorClaude::DemasiadasAprobaciones { .. })
+    ));
+    assert_eq!(
+        sesion.aprobaciones_pendientes(),
+        MAX_APROBACIONES_PENDIENTES
+    );
+    // El CLI recibió la denegación de la solicitud que no cupo.
+    match con_limite(sesion.siguiente_evento()).await {
+        Ok(Some(EventoClaude::Resultado(r))) => {
+            assert_eq!(
+                r.resultado.as_deref(),
+                Some(format!("deny:req-tormenta-{MAX_APROBACIONES_PENDIENTES}").as_str())
+            );
+        }
+        otro => panic!("se esperaba el resultado con la denegación, llegó {otro:?}"),
+    }
+    let _ = con_limite(sesion.cancelar()).await.expect("cancelar");
+}
+
 // Interrupción de turno frente a cancelación del árbol de procesos.
 
 #[tokio::test]
@@ -1037,10 +1113,107 @@ async fn e2e_interrumpir_turno_con_fixture() {
     assert_eq!(term.codigo, Some(1));
 }
 
+// Un seguimiento aceptado después de interrumpir se envía al cerrar el turno.
+#[tokio::test]
+async fn e2e_seguimiento_tras_interrumpir_se_envia_al_terminar_el_turno() {
+    let mut cfg = config_reproducir("cancelar.log");
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_SEGUIMIENTO"),
+        OsString::from("1"),
+    ));
+    let mut sesion = con_limite(SesionClaude::iniciar(cfg))
+        .await
+        .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("cuenta del 1 al 300", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+
+    let mut interrumpido = false;
+    let mut resultados = 0;
+    let mut texto_final = None;
+    while let Some(ev) = con_limite(sesion.siguiente_evento()).await.expect("evento") {
+        match ev {
+            EventoClaude::Asistente(_) if !interrumpido => {
+                con_limite(sesion.interrumpir_turno())
+                    .await
+                    .expect("interrumpir");
+                let estado = con_limite(sesion.enviar_mensaje("despues", ModoEnvio::Seguir))
+                    .await
+                    .expect("encolar");
+                assert_eq!(estado, EstadoEnvio::Encolado { posicion: 1 });
+                interrumpido = true;
+            }
+            EventoClaude::Resultado(r) => {
+                resultados += 1;
+                if resultados == 1 {
+                    assert!(r.es_error);
+                    assert_eq!(sesion.pendientes_seguimiento(), 0);
+                    assert!(sesion.turno_activo(), "el seguimiento abre un turno nuevo");
+                } else {
+                    texto_final = r.resultado;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(texto_final.as_deref(), Some("seguimiento: despues"));
+    let _ = con_limite(sesion.cancelar()).await;
+}
+
+// Si la interrupción no se puede escribir, la cola de seguimiento se conserva.
+#[tokio::test]
+async fn e2e_interrupcion_fallida_conserva_la_cola() {
+    let mut sesion = con_limite(SesionClaude::iniciar(config_prueba("result_y_salir")))
+        .await
+        .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("primero", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    con_limite(sesion.enviar_mensaje("segundo", ModoEnvio::Seguir))
+        .await
+        .expect("encolar");
+    esperar_terminacion(&sesion).await;
+
+    assert!(matches!(
+        con_limite(sesion.interrumpir_turno()).await,
+        Err(ErrorClaude::Io(_))
+    ));
+    assert_eq!(sesion.pendientes_seguimiento(), 1);
+    let _ = con_limite(sesion.cancelar()).await;
+}
+
+// Perder una línea enorme con un turno activo puede haber perdido su `result`.
+#[tokio::test]
+async fn e2e_linea_enorme_con_turno_activo_deja_la_sesion_sin_escritura() {
+    let mut sesion = con_limite(SesionClaude::iniciar(config_prueba("result_enorme")))
+        .await
+        .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    assert!(matches!(
+        con_limite(sesion.siguiente_evento()).await,
+        Err(ErrorClaude::Protocolo(_))
+    ));
+    assert!(!sesion.turno_activo());
+    assert!(matches!(
+        sesion.enviar_mensaje("otro", ModoEnvio::Seguir).await,
+        Err(ErrorClaude::SesionTerminada)
+    ));
+    let _ = con_limite(sesion.cancelar()).await;
+}
+
 #[tokio::test]
 async fn e2e_cancelar_proceso_terco_mata_el_arbol() {
+    let dir = tempfile::tempdir().expect("directorio temporal");
+    let latido = dir.path().join("latido");
     let mut cfg = config_prueba("terco");
     cfg.plazo_amable = Some(Duration::from_millis(250));
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_LATIDO"),
+        latido.clone().into_os_string(),
+    ));
 
     let mut sesion = con_limite(SesionClaude::iniciar(cfg))
         .await
@@ -1055,6 +1228,17 @@ async fn e2e_cancelar_proceso_terco_mata_el_arbol() {
         .expect("evento init");
     assert!(matches!(init, EventoClaude::SistemaInit(_)));
 
+    // El nieto está vivo: su archivo de latidos crece.
+    let tam = |ruta: &Path| std::fs::metadata(ruta).map(|m| m.len()).unwrap_or(0);
+    let espera = Instant::now();
+    while tam(&latido) < 3 {
+        assert!(
+            espera.elapsed() < Duration::from_secs(15),
+            "el nieto nunca empezó a latir"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     let inicio = Instant::now();
     let term = con_limite(sesion.cancelar()).await.expect("cancelar");
     assert!(term.forzada);
@@ -1066,6 +1250,12 @@ async fn e2e_cancelar_proceso_terco_mata_el_arbol() {
         sesion.enviar_mensaje("despues", ModoEnvio::Seguir).await,
         Err(ErrorClaude::SesionTerminada)
     ));
+
+    // El nieto también murió: el archivo de latidos dejó de crecer.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let antes = tam(&latido);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(antes, tam(&latido), "el nieto sigue vivo tras cancelar");
 }
 
 // Capacidades declaradas, steering no soportado y cola de seguimiento.
@@ -1277,6 +1467,42 @@ fn identificadores_con_control_o_demasiado_largos_se_rechazan() {
     assert!(matches!(
         decodificar_valor(ok),
         Ok(EventoClaude::SolicitudAprobacion(_))
+    ));
+}
+
+// Los identificadores se validan igual al codificar que al decodificar.
+#[test]
+fn codificar_rechaza_los_mismos_identificadores_que_decodificar() {
+    let invalidos = [
+        "r".repeat(257),
+        format!("req{}[2J", char::from(27u8)),
+        "req\n1".to_string(),
+        "req\u{202E}1".to_string(),
+        "req\u{200B}1".to_string(),
+        String::new(),
+    ];
+    for id in &invalidos {
+        assert!(matches!(
+            codificar_inicializacion(id),
+            Err(ErrorClaude::EntradaInvalida(_))
+        ));
+        assert!(matches!(
+            codificar_interrupcion(id),
+            Err(ErrorClaude::EntradaInvalida(_))
+        ));
+    }
+    // Un identificador válido en el límite se conserva sin reescribirse y su
+    // respuesta se puede decodificar.
+    let id = "r".repeat(256);
+    let solicitud = codificar_inicializacion(&id).expect("válido");
+    assert_eq!(solicitud["request_id"], id.as_str());
+    let respuesta = json!({
+        "type": "control_response",
+        "response": {"subtype": "success", "request_id": id}
+    });
+    assert!(matches!(
+        decodificar_valor(respuesta),
+        Ok(EventoClaude::RespuestaControl(c)) if c.request_id == id
     ));
 }
 

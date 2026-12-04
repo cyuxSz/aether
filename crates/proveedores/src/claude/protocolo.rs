@@ -354,24 +354,30 @@ fn es_formato_invisible(c: char) -> bool {
     )
 }
 
-/// Rechaza (fail-closed) identificadores del subproceso con caracteres de
-/// control, de formato bidi/invisibles o demasiado largos, para que no inyecten secuencias en logs o
-/// terminal al interpolarse en mensajes de error.
-fn identificador_seguro(campo: &str, valor: String) -> Result<String, ErrorClaude> {
+/// Motivo por el que un identificador no es aceptable, si no lo es: demasiado
+/// largo o con caracteres de control o de formato bidi/invisibles, que podrían
+/// inyectar secuencias en logs o terminal al interpolarse en mensajes de error.
+fn problema_identificador(valor: &str) -> Option<String> {
     if valor.len() > MAX_LONGITUD_IDENTIFICADOR {
-        return Err(ErrorClaude::Protocolo(format!(
-            "{campo} demasiado largo (máximo {MAX_LONGITUD_IDENTIFICADOR} bytes)"
-        )));
+        return Some(format!(
+            "demasiado largo (máximo {MAX_LONGITUD_IDENTIFICADOR} bytes)"
+        ));
     }
     if valor
         .chars()
         .any(|c| c.is_control() || es_formato_invisible(c))
     {
-        return Err(ErrorClaude::Protocolo(format!(
-            "{campo} contiene caracteres de control o de formato invisibles"
-        )));
+        return Some("contiene caracteres de control o de formato invisibles".to_string());
     }
-    Ok(valor)
+    None
+}
+
+/// Rechaza (fail-closed) identificadores que vienen del subproceso.
+fn identificador_seguro(campo: &str, valor: String) -> Result<String, ErrorClaude> {
+    match problema_identificador(&valor) {
+        Some(motivo) => Err(ErrorClaude::Protocolo(format!("{campo} {motivo}"))),
+        None => Ok(valor),
+    }
 }
 
 fn texto_no_vacio(v: &Value, clave: &str) -> Option<String> {
@@ -710,7 +716,10 @@ fn validar_request_id(request_id: &str) -> Result<(), ErrorClaude> {
     if request_id.trim().is_empty() {
         return Err(ErrorClaude::EntradaInvalida("request_id vacío".to_string()));
     }
-    Ok(())
+    match problema_identificador(request_id) {
+        Some(motivo) => Err(ErrorClaude::EntradaInvalida(format!("request_id {motivo}"))),
+        None => Ok(()),
+    }
 }
 
 fn solicitud_control(request_id: &str, subtype: &str) -> Result<Value, ErrorClaude> {

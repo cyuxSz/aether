@@ -243,8 +243,10 @@ impl SesionClaude {
     /// Lee y decodifica el siguiente evento del subproceso (`None` al llegar EOF).
     ///
     /// Una línea descartada por exceder el tope de tamaño se informa como
-    /// `ErrorClaude::Protocolo`, pero la sesión sigue viva: solo se perdió esa
-    /// línea y las siguientes se pueden seguir leyendo con normalidad.
+    /// `ErrorClaude::Protocolo` y las siguientes se pueden seguir leyendo. Si
+    /// había un turno activo, la línea perdida pudo ser su `result`, así que no
+    /// se puede saber si el turno sigue: la sesión deja de aceptar escrituras
+    /// (`SesionTerminada`) y el llamador debe cerrarla o cancelarla.
     pub async fn siguiente_evento(&mut self) -> Result<Option<EventoClaude>, ErrorClaude> {
         self.reportar_error_pendiente()?;
         let evento = match self.proceso.siguiente_linea().await {
@@ -255,7 +257,11 @@ impl SesionClaude {
             Some(Linea::Cruda(s)) => return Ok(Some(EventoClaude::LineaCruda(s))),
             Some(Linea::Json(v)) => decodificar_valor(v)?,
             Some(Linea::Truncada { bytes }) => {
-                // La línea se descartó; la sesión sigue y el llamador ve el error.
+                // Sin el contenido no se sabe si era el `result` del turno: con
+                // un turno activo la sesión ya no puede seguir escribiéndose.
+                if self.turno_activo {
+                    self.marcar_terminada();
+                }
                 return Err(ErrorClaude::Protocolo(format!(
                     "línea de stdout descartada por exceder el tope ({bytes} bytes)"
                 )));
@@ -280,11 +286,6 @@ impl SesionClaude {
                         sol.request_id
                     )));
                 }
-                if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
-                    return Err(ErrorClaude::DemasiadasAprobaciones {
-                        maximo: MAX_APROBACIONES_PENDIENTES,
-                    });
-                }
                 // Una entrada enorme no se retiene: se deniega de inmediato y el
                 // evento se emite igualmente (sin quedar pendiente de respuesta).
                 let bytes = serde_json::to_vec(&sol.entrada)?.len();
@@ -299,6 +300,21 @@ impl SesionClaude {
                     self.proceso.escribir_json(&respuesta).await?;
                     return Ok(());
                 }
+                // Sin hueco para registrarla, la solicitud se deniega: de otro
+                // modo el CLI quedaría esperando una respuesta que nadie puede dar.
+                if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
+                    let decision = DecisionAprobacion::Denegar {
+                        mensaje: format!(
+                            "demasiadas aprobaciones pendientes (máximo {MAX_APROBACIONES_PENDIENTES})"
+                        ),
+                    };
+                    let respuesta =
+                        codificar_respuesta_aprobacion(&sol.request_id, &decision, None)?;
+                    self.proceso.escribir_json(&respuesta).await?;
+                    return Err(ErrorClaude::DemasiadasAprobaciones {
+                        maximo: MAX_APROBACIONES_PENDIENTES,
+                    });
+                }
                 self.aprobaciones
                     .insert(sol.request_id.clone(), sol.entrada.clone());
             }
@@ -310,8 +326,10 @@ impl SesionClaude {
                 let interrumpido = self.turno_interrumpido;
                 self.turno_activo = false;
                 self.turno_interrumpido = false;
-                if res.es_error || interrumpido {
-                    // Los seguimientos de un turno fallido o cortado quedan obsoletos.
+                if res.es_error && !interrumpido {
+                    // Los seguimientos de un turno fallido quedan obsoletos. En un
+                    // turno interrumpido la cola solo tiene mensajes posteriores a
+                    // la interrupción, que sí deben enviarse.
                     self.cola_seguimiento.clear();
                 } else if let Some(siguiente) = self.cola_seguimiento.front() {
                     // El mensaje solo sale de la cola si la escritura tuvo éxito;
@@ -360,9 +378,9 @@ impl SesionClaude {
         }
         let request_id = nuevo_request_id("int");
         let solicitud = codificar_interrupcion(&request_id)?;
+        self.proceso.escribir_json(&solicitud).await?;
         self.cola_seguimiento.clear();
         self.turno_interrumpido = true;
-        self.proceso.escribir_json(&solicitud).await?;
         Ok(request_id)
     }
 
