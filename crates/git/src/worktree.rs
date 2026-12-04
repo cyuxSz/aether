@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::comando::{args, git};
+use crate::comando::{args, bytes_a_ruta, git, git_bytes};
 use crate::error::GitError;
 use crate::validar::{validar_base, validar_rama, validar_ruta};
 
@@ -20,23 +20,23 @@ pub struct Worktree {
 }
 
 /// Quita un `\n` final y, después, un `\r` inmediatamente anterior; no toca otros espacios.
-fn quitar_fin_de_linea(s: &str) -> &str {
-    s.strip_suffix('\n')
-        .map(|t| t.strip_suffix('\r').unwrap_or(t))
+fn quitar_fin_de_linea(s: &[u8]) -> &[u8] {
+    s.strip_suffix(b"\n")
+        .map(|t| t.strip_suffix(b"\r").unwrap_or(t))
         .unwrap_or(s)
 }
 
 impl Repo {
     /// Abre el repo que contiene `ruta`; falla si no es un repo.
     pub fn abrir(ruta: impl AsRef<Path>) -> Result<Repo, GitError> {
-        let salida = git(ruta.as_ref(), &args!["rev-parse", "--show-toplevel"])?;
+        let salida = git_bytes(ruta.as_ref(), &args!["rev-parse", "--show-toplevel"])?;
         // Solo el terminador de línea: los espacios al borde pueden ser parte de la ruta.
         let top = quitar_fin_de_linea(&salida);
         if top.is_empty() {
             return Err(GitError::Salida("rev-parse sin raíz".into()));
         }
         Ok(Repo {
-            raiz: PathBuf::from(top),
+            raiz: bytes_a_ruta(top)?,
         })
     }
 
@@ -70,8 +70,8 @@ impl Repo {
     }
 
     pub fn listar_worktrees(&self) -> Result<Vec<Worktree>, GitError> {
-        let salida = git(&self.raiz, &args!["worktree", "list", "--porcelain", "-z"]).map_err(
-            |e| match e {
+        let salida = git_bytes(&self.raiz, &args!["worktree", "list", "--porcelain", "-z"])
+            .map_err(|e| match e {
                 // Uso incorrecto (código 129): git anterior a 2.36 no conoce `-z` aquí.
                 GitError::Comando {
                     codigo: Some(129), ..
@@ -79,9 +79,8 @@ impl Repo {
                     "`git worktree list -z` requiere git >= 2.36; actualiza git".into(),
                 ),
                 otro => otro,
-            },
-        )?;
-        Ok(parsear_porcelain(&salida))
+            })?;
+        parsear_porcelain(&salida)
     }
 
     /// Elimina el worktree; sin `forzar` falla si hay cambios.
@@ -99,18 +98,19 @@ impl Repo {
 
 /// Parsea `worktree list --porcelain -z`: campos terminados en NUL, registros separados
 /// por un campo vacío.
-fn parsear_porcelain(texto: &str) -> Vec<Worktree> {
+fn parsear_porcelain(texto: &[u8]) -> Result<Vec<Worktree>, GitError> {
     let mut lista = Vec::new();
     let mut actual: Option<Worktree> = None;
-    for campo in texto.split('\0') {
-        if let Some(r) = campo.strip_prefix("worktree ") {
+    for campo in texto.split(|b| *b == 0) {
+        if let Some(r) = campo.strip_prefix(b"worktree ") {
             lista.extend(actual.take());
             actual = Some(Worktree {
-                ruta: PathBuf::from(r),
+                ruta: bytes_a_ruta(r)?,
                 head: None,
                 rama: None,
             });
         } else if let Some(w) = actual.as_mut() {
+            let campo = String::from_utf8_lossy(campo);
             if let Some(h) = campo.strip_prefix("HEAD ") {
                 w.head = Some(h.to_string());
             } else if let Some(b) = campo.strip_prefix("branch ") {
@@ -119,7 +119,7 @@ fn parsear_porcelain(texto: &str) -> Vec<Worktree> {
         }
     }
     lista.extend(actual);
-    lista
+    Ok(lista)
 }
 
 #[cfg(test)]
@@ -128,20 +128,34 @@ mod pruebas {
 
     #[test]
     fn quitar_fin_de_linea_solo_quita_el_terminador() {
-        assert_eq!(quitar_fin_de_linea("a\n"), "a");
-        assert_eq!(quitar_fin_de_linea("a\r\n"), "a");
-        assert_eq!(quitar_fin_de_linea("a \n"), "a ");
-        assert_eq!(quitar_fin_de_linea("a"), "a");
+        assert_eq!(quitar_fin_de_linea(b"a\n"), b"a");
+        assert_eq!(quitar_fin_de_linea(b"a\r\n"), b"a");
+        assert_eq!(quitar_fin_de_linea(b"a \n"), b"a ");
+        assert_eq!(quitar_fin_de_linea(b"a"), b"a");
     }
 
     #[test]
     fn porcelain_nul_conserva_saltos_y_espacios_en_rutas() {
         let t = "worktree /a/con\nsalto \0HEAD abc\0branch refs/heads/main\0\0worktree /b\0HEAD def\0detached\0\0";
-        let l = parsear_porcelain(t);
+        let l = parsear_porcelain(t.as_bytes()).unwrap();
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].ruta, PathBuf::from("/a/con\nsalto "));
         assert_eq!(l[0].rama.as_deref(), Some("main"));
         assert_eq!(l[1].head.as_deref(), Some("def"));
         assert_eq!(l[1].rama, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn porcelain_conserva_bytes_no_utf8_en_rutas() {
+        use std::os::unix::ffi::OsStrExt;
+        let l = parsear_porcelain(b"worktree /a/\xff\xfe\0HEAD abc\0\0").unwrap();
+        assert_eq!(l[0].ruta.as_os_str().as_bytes(), b"/a/\xff\xfe");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn porcelain_rechaza_rutas_no_utf8() {
+        assert!(parsear_porcelain(b"worktree /a/\xff\0HEAD abc\0\0").is_err());
     }
 }

@@ -9,14 +9,41 @@ use tempfile::TempDir;
 
 // ---------- utilidades ----------
 
+/// Variables que redirigen el repo o fijan la identidad y que un entorno externo podría traer.
+const VARIABLES_GIT: [&str; 11] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+];
+
+/// Quita de `cmd` las variables de `VARIABLES_GIT` heredadas.
+fn sin_variables_git(cmd: &mut Command) -> &mut Command {
+    for v in VARIABLES_GIT {
+        cmd.env_remove(v);
+    }
+    cmd
+}
+
+/// Comando `git` con el entorno de los fixtures limpio.
+fn comando_git() -> Command {
+    let mut cmd = Command::new("git");
+    sin_variables_git(&mut cmd);
+    cmd
+}
+
 /// Corre git en `dir`, exige éxito y devuelve stdout sin espacios al final.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let salida = Command::new("git")
+    let salida = comando_git()
         .args(args)
         .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_WORK_TREE")
         .output()
         .expect("git en PATH");
     assert!(
@@ -177,14 +204,20 @@ fn diff_incluye_sin_seguimiento_respeta_gitignore_y_no_toca_el_indice() {
     let estado_antes = git(&raiz, &["status", "--porcelain"]);
 
     let archivos = repo.diff("main").unwrap();
-    let mut rutas: Vec<&str> = archivos.iter().map(|a| a.ruta.as_str()).collect();
+    let mut rutas: Vec<&str> = archivos.iter().map(|a| a.ruta.to_str().unwrap()).collect();
     rutas.sort();
     assert_eq!(rutas, ["a.txt", "nuevo.txt"]);
 
-    let a = archivos.iter().find(|a| a.ruta == "a.txt").unwrap();
+    let a = archivos
+        .iter()
+        .find(|a| a.ruta == Path::new("a.txt"))
+        .unwrap();
     assert_eq!(a.estado, EstadoArchivo::Modificado);
     assert_eq!((a.anadidas, a.borradas), (1, 1));
-    let n = archivos.iter().find(|a| a.ruta == "nuevo.txt").unwrap();
+    let n = archivos
+        .iter()
+        .find(|a| a.ruta == Path::new("nuevo.txt"))
+        .unwrap();
     assert_eq!(n.estado, EstadoArchivo::Anadido);
     assert_eq!((n.anadidas, n.borradas), (1, 0));
 
@@ -433,7 +466,7 @@ fn config_git_heredada_por_entorno_no_tiene_efecto() {
     const MARCA: &str = "AETHER_PRUEBA_HIJO";
     if std::env::var_os(MARCA).is_none() {
         // Re-ejecuta este mismo test con la config inyectada vía GIT_CONFIG_*.
-        let salida = Command::new(std::env::current_exe().unwrap())
+        let salida = sin_variables_git(&mut Command::new(std::env::current_exe().unwrap()))
             .args([
                 "--exact",
                 "config_git_heredada_por_entorno_no_tiene_efecto",
@@ -457,7 +490,7 @@ fn config_git_heredada_por_entorno_no_tiene_efecto() {
     let repo = Repo::abrir(&raiz).unwrap();
     fs::write(raiz.join("b.txt"), "x").unwrap();
     repo.commit_todo("con entorno heredado").unwrap();
-    let autor = Command::new("git")
+    let autor = comando_git()
         .args(["log", "-1", "--format=%an"])
         .current_dir(&raiz)
         .env_remove("GIT_CONFIG_COUNT")
@@ -477,7 +510,7 @@ fn config_git_global_del_usuario_se_conserva() {
             "[user]\n\tname = Global\n\temail = g@example.com\n",
         )
         .unwrap();
-        let salida = Command::new(std::env::current_exe().unwrap())
+        let salida = sin_variables_git(&mut Command::new(std::env::current_exe().unwrap()))
             .args([
                 "--exact",
                 "config_git_global_del_usuario_se_conserva",
@@ -515,7 +548,7 @@ fn diff_ignora_mnemonic_prefix_de_la_config() {
     let repo = Repo::abrir(&raiz).unwrap();
     let d = repo.diff("HEAD").unwrap();
     assert_eq!(d.len(), 1);
-    assert_eq!(d[0].ruta, "a.txt");
+    assert_eq!(d[0].ruta, Path::new("a.txt"));
     assert_eq!(d[0].estado, EstadoArchivo::Modificado);
 }
 
@@ -526,7 +559,10 @@ fn diff_decodifica_rutas_con_caracteres_especiales() {
     fs::write(raiz.join("ñandú\ty.txt"), "x").unwrap();
     let repo = Repo::abrir(&raiz).unwrap();
     let d = repo.diff("HEAD").unwrap();
-    assert!(d.iter().any(|a| a.ruta == "ñandú\ty.txt"), "{d:?}");
+    assert!(
+        d.iter().any(|a| a.ruta == Path::new("ñandú\ty.txt")),
+        "{d:?}"
+    );
 }
 
 #[test]
@@ -584,7 +620,7 @@ fn variables_git_no_permitidas_heredadas_no_tienen_efecto() {
         let vacio = TempDir::new().unwrap();
         // Con GIT_EXEC_PATH vacío git no encontraría sus subcomandos; con
         // GIT_LITERAL_PATHSPECS el pathspec `*.txt` dejaría de expandirse.
-        let salida = Command::new(std::env::current_exe().unwrap())
+        let salida = sin_variables_git(&mut Command::new(std::env::current_exe().unwrap()))
             .args([
                 "--exact",
                 "variables_git_no_permitidas_heredadas_no_tienen_efecto",
@@ -611,4 +647,262 @@ fn variables_git_no_permitidas_heredadas_no_tienen_efecto() {
         git(&raiz, &["log", "-1", "--format=%s"]),
         "con variables heredadas"
     );
+}
+
+// ---------- rutas sin pérdida ----------
+
+#[cfg(unix)]
+#[test]
+fn abrir_y_listar_conservan_bytes_no_utf8_en_rutas() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let tmp = TempDir::new().unwrap();
+    let raiz = tmp.path().join(OsStr::from_bytes(b"repo-\xff"));
+    fs::create_dir(&raiz).unwrap();
+    git(&raiz, &["init", "-q", "--initial-branch=main"]);
+    let repo = Repo::abrir(&raiz).unwrap();
+    let esperada = fs::canonicalize(&raiz).unwrap();
+    assert_eq!(
+        fs::canonicalize(repo.raiz())
+            .unwrap()
+            .into_os_string()
+            .into_vec(),
+        esperada.into_os_string().into_vec()
+    );
+    assert!(repo.raiz().as_os_str().as_bytes().ends_with(b"repo-\xff"));
+    let lista = repo.listar_worktrees().unwrap();
+    assert!(lista[0].ruta.as_os_str().as_bytes().ends_with(b"repo-\xff"));
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_distingue_rutas_que_difieren_en_bytes_no_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let (_tmp, raiz) = repo_temporal();
+    fs::write(raiz.join(OsStr::from_bytes(b"x\xfe")), "1").unwrap();
+    fs::write(raiz.join(OsStr::from_bytes(b"x\xff")), "2").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    let mut rutas: Vec<&[u8]> = d.iter().map(|a| a.ruta.as_os_str().as_bytes()).collect();
+    rutas.sort();
+    assert_eq!(rutas, [&b"x\xfe"[..], &b"x\xff"[..]]);
+}
+
+#[test]
+fn diff_conserva_rutas_con_espacios_y_no_ascii() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::write(raiz.join("con espacio.txt"), "x").unwrap();
+    fs::write(raiz.join("ñandú.txt"), "x").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    let mut rutas: Vec<&str> = d.iter().map(|a| a.ruta.to_str().unwrap()).collect();
+    rutas.sort();
+    assert_eq!(rutas, ["con espacio.txt", "ñandú.txt"]);
+}
+
+// ---------- marcador de salto de línea final ----------
+
+#[test]
+fn diff_distingue_agregar_y_quitar_el_salto_final() {
+    use aether_git::LineaDiff;
+    let (_tmp, raiz) = repo_temporal();
+    fs::write(raiz.join("f.txt"), "hola\n").unwrap();
+    git(&raiz, &["add", "f.txt"]);
+    git(&raiz, &["commit", "-q", "-m", "con salto"]);
+    let repo = Repo::abrir(&raiz).unwrap();
+
+    fs::write(raiz.join("f.txt"), "hola").unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(
+        d[0].hunks[0].lineas,
+        vec![
+            LineaDiff::Borrada("hola".into()),
+            LineaDiff::Anadida("hola".into()),
+            LineaDiff::SinSaltoFinal,
+        ]
+    );
+
+    fs::write(raiz.join("f.txt"), "hola").unwrap();
+    git(&raiz, &["add", "f.txt"]);
+    git(&raiz, &["commit", "-q", "-m", "sin salto"]);
+    fs::write(raiz.join("f.txt"), "hola\n").unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(
+        d[0].hunks[0].lineas,
+        vec![
+            LineaDiff::Borrada("hola".into()),
+            LineaDiff::SinSaltoFinal,
+            LineaDiff::Anadida("hola".into()),
+        ]
+    );
+}
+
+// ---------- instantánea del diff ----------
+
+#[test]
+fn diff_incluye_ignorados_forzados_a_seguimiento_con_el_contenido_del_arbol() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::create_dir(raiz.join("build")).unwrap();
+    fs::write(raiz.join("build").join("forzado.txt"), "v1").unwrap();
+    fs::write(raiz.join("build").join("otro.log"), "ignorado").unwrap();
+    git(&raiz, &["add", "-f", "build/forzado.txt"]);
+    // Lo staged es v1; el árbol de trabajo tiene v2.
+    fs::write(raiz.join("build").join("forzado.txt"), "v2").unwrap();
+    let estado_antes = git(&raiz, &["status", "--porcelain"]);
+    let repo = Repo::abrir(&raiz).unwrap();
+
+    let d = repo.diff("HEAD").unwrap();
+    let rutas: Vec<&str> = d.iter().map(|a| a.ruta.to_str().unwrap()).collect();
+    assert_eq!(rutas, ["build/forzado.txt"], "{d:?}");
+    assert_eq!(d[0].estado, EstadoArchivo::Anadido);
+    assert!(
+        d[0].hunks[0]
+            .lineas
+            .contains(&aether_git::LineaDiff::Anadida("v2".into()))
+    );
+    assert_eq!(git(&raiz, &["status", "--porcelain"]), estado_antes);
+}
+
+#[test]
+fn diff_muestra_como_borrado_un_forzado_que_ya_no_existe() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::create_dir(raiz.join("build")).unwrap();
+    fs::write(raiz.join("build").join("f.txt"), "x").unwrap();
+    git(&raiz, &["add", "-f", "build/f.txt"]);
+    git(&raiz, &["commit", "-q", "-m", "con forzado"]);
+    fs::remove_file(raiz.join("build").join("f.txt")).unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].estado, EstadoArchivo::Borrado);
+}
+
+/// Archivos bajo `.git/objects` (ordenados) para comprobar que no aparecen objetos nuevos.
+fn objetos_sueltos(dir_git: &Path) -> Vec<PathBuf> {
+    fn recorrer(d: &Path, salida: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                recorrer(&p, salida);
+            } else {
+                salida.push(p);
+            }
+        }
+    }
+    let mut v = Vec::new();
+    recorrer(&dir_git.join("objects"), &mut v);
+    v.sort();
+    v
+}
+
+#[test]
+fn diff_no_deja_objetos_en_el_repo_del_usuario() {
+    let (tmp, raiz) = repo_temporal();
+    let ruta = tmp.path().join("wt-obj");
+    let repo = Repo::abrir(&raiz).unwrap();
+    repo.crear_worktree("hilo/obj", "main", &ruta).unwrap();
+    let wt = Repo::abrir(&ruta).unwrap();
+
+    fs::write(raiz.join("a.txt"), "contenido nuevo del principal").unwrap();
+    fs::write(raiz.join("sin-seguir.txt"), "otro contenido").unwrap();
+    fs::write(ruta.join("a.txt"), "contenido nuevo del worktree").unwrap();
+    let antes = objetos_sueltos(&raiz.join(".git"));
+
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(d.len(), 2);
+    let d = wt.diff("HEAD").unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(objetos_sueltos(&raiz.join(".git")), antes);
+}
+
+#[test]
+fn diff_con_repo_anidado_sin_commits_no_falla() {
+    let (_tmp, raiz) = repo_temporal();
+    fs::create_dir_all(raiz.join("scratch")).unwrap();
+    git(&raiz.join("scratch"), &["init", "-q"]);
+    fs::write(raiz.join("scratch").join("f"), "x").unwrap();
+    fs::create_dir_all(raiz.join("hondo").join("interno")).unwrap();
+    git(&raiz.join("hondo").join("interno"), &["init", "-q"]);
+    fs::write(raiz.join("nuevo.txt"), "n").unwrap();
+    let repo = Repo::abrir(&raiz).unwrap();
+
+    let d = repo.diff("HEAD").unwrap();
+    let rutas: Vec<&str> = d.iter().map(|a| a.ruta.to_str().unwrap()).collect();
+    assert_eq!(rutas, ["nuevo.txt"], "{d:?}");
+}
+
+#[test]
+fn diff_no_oculta_otros_errores_de_staging() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    // Un índice del repo ilegible hace fallar el staging; el error debe llegar al llamador.
+    fs::write(raiz.join(".git").join("index"), "basura").unwrap();
+    assert!(repo.diff("HEAD").is_err());
+}
+
+#[test]
+fn diff_con_sparse_checkout_ve_lo_editado_fuera_del_cono_y_no_borra_lo_ausente() {
+    let (_tmp, raiz) = repo_temporal();
+    for d in ["dentro", "fuera"] {
+        fs::create_dir(raiz.join(d)).unwrap();
+        fs::write(raiz.join(d).join("f.txt"), "uno").unwrap();
+        fs::write(raiz.join(d).join("g.txt"), "uno").unwrap();
+    }
+    git(&raiz, &["add", "-A"]);
+    git(&raiz, &["commit", "-q", "-m", "dos dirs"]);
+    git(&raiz, &["sparse-checkout", "set", "dentro"]);
+    assert!(!raiz.join("fuera").exists());
+    let repo = Repo::abrir(&raiz).unwrap();
+
+    // Ausentes por el cono: no son borrados.
+    assert!(repo.diff("HEAD").unwrap().is_empty());
+
+    // Un archivo materializado y editado fuera del cono sí aparece; el ausente, no.
+    fs::create_dir(raiz.join("fuera")).unwrap();
+    fs::write(raiz.join("fuera").join("f.txt"), "editado").unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    let rutas: Vec<&str> = d.iter().map(|a| a.ruta.to_str().unwrap()).collect();
+    assert_eq!(rutas, ["fuera/f.txt"], "{d:?}");
+    assert_eq!(d[0].estado, EstadoArchivo::Modificado);
+
+    // Un borrado real dentro del cono sigue siendo borrado.
+    fs::remove_file(raiz.join("dentro").join("f.txt")).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(d.len(), 2, "{d:?}");
+    assert!(
+        d.iter()
+            .any(|a| a.ruta == Path::new("dentro/f.txt") && a.estado == EstadoArchivo::Borrado)
+    );
+}
+
+#[test]
+fn diff_ignora_diff_submodule_log_de_la_config() {
+    let (_tmp, raiz) = repo_temporal();
+    git(&raiz, &["config", "diff.submodule", "log"]);
+    let sub = raiz.join("sub");
+    fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "-q", "--initial-branch=main"]);
+    fs::write(sub.join("x"), "x").unwrap();
+    git(&sub, &["add", "x"]);
+    git(
+        &sub,
+        &[
+            "-c",
+            "user.name=S",
+            "-c",
+            "user.email=s@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "sub",
+        ],
+    );
+    let repo = Repo::abrir(&raiz).unwrap();
+    let d = repo.diff("HEAD").unwrap();
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].ruta, Path::new("sub"));
+    assert_eq!(d[0].estado, EstadoArchivo::Anadido);
 }

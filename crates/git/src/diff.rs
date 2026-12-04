@@ -1,4 +1,8 @@
-use crate::comando::{IndiceTemporal, args, git_con_indice};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use crate::comando::{IndiceTemporal, args, bytes_a_ruta, git_bytes};
 use crate::error::GitError;
 use crate::validar::validar_base;
 use crate::worktree::Repo;
@@ -16,6 +20,9 @@ pub enum LineaDiff {
     Contexto(String),
     Anadida(String),
     Borrada(String),
+    /// Marcador `\ No newline at end of file`: la línea anterior del hunk no termina en salto
+    /// de línea. No cuenta como añadida, borrada ni contexto.
+    SinSaltoFinal,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,8 +37,9 @@ pub struct Hunk {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArchivoDiff {
-    pub ruta: String,
-    pub ruta_anterior: Option<String>,
+    /// Ruta sin pérdida: en Unix conserva bytes que no son UTF-8.
+    pub ruta: PathBuf,
+    pub ruta_anterior: Option<PathBuf>,
     pub estado: EstadoArchivo,
     pub binario: bool,
     pub hunks: Vec<Hunk>,
@@ -39,9 +47,9 @@ pub struct ArchivoDiff {
     pub borradas: usize,
 }
 
-/// Decodifica un token entre comillas de git (escapes C y octales `\NNN` en bytes UTF-8).
-/// Devuelve el texto y lo que queda tras la comilla de cierre; `None` si no es válido.
-fn desentrecomillar(texto: &str) -> Option<(String, &str)> {
+/// Decodifica un token entre comillas de git (escapes C y octales `\NNN`) a sus bytes.
+/// Devuelve los bytes y lo que queda tras la comilla de cierre; `None` si no es válido.
+fn desentrecomillar(texto: &str) -> Option<(Vec<u8>, &str)> {
     let bytes = texto.as_bytes();
     if bytes.first() != Some(&b'"') {
         return None;
@@ -51,10 +59,7 @@ fn desentrecomillar(texto: &str) -> Option<(String, &str)> {
     while i < bytes.len() {
         match bytes[i] {
             b'"' => {
-                return Some((
-                    String::from_utf8_lossy(&salida).into_owned(),
-                    &texto[i + 1..],
-                ));
+                return Some((salida, &texto[i + 1..]));
             }
             b'\\' => {
                 i += 1;
@@ -93,24 +98,37 @@ fn desentrecomillar(texto: &str) -> Option<(String, &str)> {
 }
 
 /// Ruta de un `rename from/to`: entre comillas o literal.
-fn ruta_literal(r: &str) -> String {
+fn ruta_literal(r: &str) -> Vec<u8> {
     match desentrecomillar(r) {
         Some((ruta, "")) => ruta,
-        _ => r.to_string(),
+        _ => r.as_bytes().to_vec(),
     }
 }
 
 /// Quita el prefijo `b/` de la ruta de destino.
-fn sin_prefijo_b(ruta: String) -> String {
-    match ruta.strip_prefix("b/") {
-        Some(r) => r.to_string(),
+fn sin_prefijo_b(ruta: Vec<u8>) -> Vec<u8> {
+    match ruta.strip_prefix(b"b/") {
+        Some(r) => r.to_vec(),
         None => ruta,
+    }
+}
+
+/// Bytes de ruta a `PathBuf` sin pérdida (en Windows git emite UTF-8).
+fn a_ruta(bytes: Vec<u8>) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
 /// Ruta de la cabecera `diff --git a/X b/Y` (ambigua con espacios salvo que X == Y);
 /// admite rutas entre comillas.
-fn ruta_de_cabecera(resto: &str) -> String {
+fn ruta_de_cabecera(resto: &str) -> Vec<u8> {
     if resto.starts_with('"') {
         if let Some((_, tras)) = desentrecomillar(resto) {
             let tras = tras.strip_prefix(' ').unwrap_or(tras);
@@ -130,12 +148,12 @@ fn ruta_de_cabecera(resto: &str) -> String {
             && b.starts_with("b/")
             && a[2..] == b[2..]
         {
-            return b[2..].to_string();
+            return b.as_bytes()[2..].to_vec();
         }
     }
     match resto.find(" b/") {
-        Some(i) => resto[i + 3..].to_string(),
-        None => resto.to_string(),
+        Some(i) => resto.as_bytes()[i + 3..].to_vec(),
+        None => resto.as_bytes().to_vec(),
     }
 }
 
@@ -174,7 +192,7 @@ pub fn parsear_diff(texto: &str) -> Vec<ArchivoDiff> {
     for linea in lineas {
         if let Some(resto) = linea.strip_prefix("diff --git ") {
             archivos.push(ArchivoDiff {
-                ruta: ruta_de_cabecera(resto),
+                ruta: a_ruta(ruta_de_cabecera(resto)),
                 ruta_anterior: None,
                 estado: EstadoArchivo::Modificado,
                 binario: false,
@@ -199,6 +217,8 @@ pub fn parsear_diff(texto: &str) -> Vec<ArchivoDiff> {
                 a.borradas += 1;
             } else if let Some(t) = linea.strip_prefix(' ') {
                 h.lineas.push(LineaDiff::Contexto(t.to_string()));
+            } else if linea.starts_with('\\') {
+                h.lineas.push(LineaDiff::SinSaltoFinal);
             } else if linea.is_empty() {
                 h.lineas.push(LineaDiff::Contexto(String::new()));
             }
@@ -208,9 +228,9 @@ pub fn parsear_diff(texto: &str) -> Vec<ArchivoDiff> {
             a.estado = EstadoArchivo::Borrado;
         } else if let Some(r) = linea.strip_prefix("rename from ") {
             a.estado = EstadoArchivo::Renombrado;
-            a.ruta_anterior = Some(ruta_literal(r));
+            a.ruta_anterior = Some(a_ruta(ruta_literal(r)));
         } else if let Some(r) = linea.strip_prefix("rename to ") {
-            a.ruta = ruta_literal(r);
+            a.ruta = a_ruta(ruta_literal(r));
         } else if linea.starts_with("Binary files ") || linea.starts_with("GIT binary patch") {
             a.binario = true;
         }
@@ -218,19 +238,137 @@ pub fn parsear_diff(texto: &str) -> Vec<ArchivoDiff> {
     archivos
 }
 
+/// Divide una salida terminada en NUL en sus campos no vacíos.
+fn campos_nul(salida: &[u8]) -> Vec<&[u8]> {
+    salida
+        .split(|b| *b == 0)
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+/// Antepone la config que desactiva el sparse-checkout a los argumentos de un comando.
+fn sin_sparse<const N: usize>(resto: [OsString; N]) -> Vec<OsString> {
+    let mut a = Vec::from(args![
+        "-c",
+        "core.sparseCheckout=false",
+        "-c",
+        "index.sparse=false"
+    ]);
+    a.extend(resto);
+    a
+}
+
+/// Rutas por invocación de `update-index`, para no exceder el límite de la línea de comandos.
+const RUTAS_POR_LOTE: usize = 128;
+
 impl Repo {
+    /// Directorio de objetos del repo (compartido entre worktrees).
+    fn directorio_objetos(&self) -> Result<PathBuf, GitError> {
+        let salida = git_bytes(&self.raiz, &args!["rev-parse", "--git-common-dir"])?;
+        let comun = salida.strip_suffix(b"\n").unwrap_or(&salida);
+        let comun = comun.strip_suffix(b"\r").unwrap_or(comun);
+        // Una ruta relativa se interpreta desde la raíz; una absoluta la reemplaza.
+        Ok(self.raiz.join(bytes_a_ruta(comun)?).join("objects"))
+    }
+
+    /// Deja en el índice temporal (parte de HEAD) el árbol de trabajo actual: sin seguimiento
+    /// incluido, ignorados fuera salvo los que el usuario forzó a seguimiento, sin repos
+    /// anidados sin commits y respetando los archivos ausentes por sparse-checkout.
+    fn preparar_instantanea(&self, indice: &IndiceTemporal) -> Result<(), GitError> {
+        // Sin sparse-checkout en todo el staging: el cono ni marca como skip-worktree lo que
+        // deja fuera ni descarta lo materializado y editado ahí. Los ausentes se marcan abajo.
+        indice.git(&self.raiz, &sin_sparse(args!["read-tree", "HEAD"]))?;
+        let en_head = indice.git_bytes(&self.raiz, &args!["ls-files", "-z"])?;
+        let en_head: HashSet<&[u8]> = campos_nul(&en_head).into_iter().collect();
+
+        // Índice real del usuario (solo lectura): forzados a seguimiento y sparse-checkout.
+        let del_usuario = git_bytes(&self.raiz, &args!["ls-files", "-z", "-t"])?;
+        let mut nuevos_en_indice: Vec<&[u8]> = Vec::new();
+        let mut ausentes_sparse: Vec<&[u8]> = Vec::new();
+        let mut vistos: HashSet<&[u8]> = HashSet::new();
+        for campo in campos_nul(&del_usuario) {
+            let (Some(etiqueta), Some(ruta)) = (campo.first(), campo.get(2..)) else {
+                continue;
+            };
+            if !vistos.insert(ruta) {
+                continue;
+            }
+            if !en_head.contains(ruta) {
+                nuevos_en_indice.push(ruta);
+            } else if *etiqueta == b'S' && !self.existe_en_arbol(ruta)? {
+                // Fuera del cono y sin materializar: no es un borrado.
+                ausentes_sparse.push(ruta);
+            }
+        }
+        for lote in ausentes_sparse.chunks(RUTAS_POR_LOTE) {
+            let mut a = Vec::from(args!["update-index", "--skip-worktree", "--"]);
+            for r in lote {
+                a.push(bytes_a_ruta(r)?.into_os_string());
+            }
+            indice.git(&self.raiz, &a)?;
+        }
+
+        // Los ignorados que el usuario forzó a seguimiento (sin commit aún) no los toma
+        // `add -A`: se leen del árbol de trabajo con rutas explícitas.
+        for lote in nuevos_en_indice.chunks(RUTAS_POR_LOTE) {
+            let mut a = sin_sparse(args!["update-index", "--add", "--remove", "--"]);
+            for r in lote {
+                a.push(bytes_a_ruta(r)?.into_os_string());
+            }
+            indice.git(&self.raiz, &a)?;
+        }
+
+        let mut a = sin_sparse(args!["add", "-A", "--", "."]);
+        for r in self.repos_anidados_sin_commits()? {
+            let mut p = OsString::from(":(exclude,literal)");
+            p.push(r.into_os_string());
+            a.push(p);
+        }
+        indice.git(&self.raiz, &a)?;
+        Ok(())
+    }
+
+    fn existe_en_arbol(&self, ruta: &[u8]) -> Result<bool, GitError> {
+        Ok(std::fs::symlink_metadata(self.raiz.join(bytes_a_ruta(ruta)?)).is_ok())
+    }
+
+    /// Repos anidados sin seguimiento y sin ningún commit: `add -A` falla con ellos.
+    fn repos_anidados_sin_commits(&self) -> Result<Vec<PathBuf>, GitError> {
+        let otros = git_bytes(
+            &self.raiz,
+            &args!["ls-files", "-z", "--others", "--exclude-standard"],
+        )?;
+        let mut lista = Vec::new();
+        for campo in campos_nul(&otros) {
+            let Some(sin_barra) = campo.strip_suffix(b"/") else {
+                continue;
+            };
+            let ruta = bytes_a_ruta(sin_barra)?;
+            let con_commits = git_bytes(
+                &self.raiz.join(&ruta),
+                &args!["rev-parse", "--verify", "--quiet", "HEAD"],
+            )
+            .is_ok();
+            if !con_commits {
+                lista.push(ruta);
+            }
+        }
+        Ok(lista)
+    }
+
     /// Árbol de trabajo actual contra `base` (incluye sin seguimiento, respeta `.gitignore`),
-    /// con un índice temporal: el índice del usuario no se toca.
+    /// con un índice y un directorio de objetos temporales: ni el índice ni los objetos del
+    /// usuario se tocan.
     pub fn diff(&self, base: &str) -> Result<Vec<ArchivoDiff>, GitError> {
         validar_base(base)?;
-        let indice = IndiceTemporal::nuevo()?;
-        let i = indice.ruta();
-        git_con_indice(&self.raiz, i, &args!["read-tree", "HEAD"])?;
-        git_con_indice(&self.raiz, i, &args!["add", "-A"])?;
-        let salida = git_con_indice(
+        let mut indice = IndiceTemporal::nuevo()?;
+        indice.aislar_objetos(&self.directorio_objetos()?)?;
+        self.preparar_instantanea(&indice)?;
+        let salida = indice.git(
             &self.raiz,
-            i,
             &args![
+                "-c",
+                "core.quotePath=true",
                 "-c",
                 "diff.mnemonicPrefix=false",
                 "-c",
@@ -238,6 +376,7 @@ impl Repo {
                 "diff",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
+                "--submodule=short",
                 "--cached",
                 "--no-color",
                 "--no-ext-diff",

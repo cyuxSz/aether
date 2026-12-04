@@ -1,5 +1,7 @@
 //! Tests sin git: validación de nombres, parser de diff y argumentos de `gh pr create`.
 
+use std::path::Path;
+
 use aether_git::{
     ArchivoDiff, EstadoArchivo, GitError, LineaDiff, OpcionesPr, argumentos_pr, parsear_diff,
     validar_hilo, validar_rama,
@@ -110,7 +112,7 @@ Binary files a/datos.bin and b/datos.bin differ
 fn archivo<'a>(archivos: &'a [ArchivoDiff], ruta: &str) -> &'a ArchivoDiff {
     archivos
         .iter()
-        .find(|a| a.ruta == ruta)
+        .find(|a| a.ruta == Path::new(ruta))
         .unwrap_or_else(|| panic!("no está {ruta:?} en {archivos:#?}"))
 }
 
@@ -122,7 +124,7 @@ fn parsear_diff_vacio_da_lista_vacia() {
 #[test]
 fn parsear_diff_cuenta_archivos_en_orden() {
     let archivos = parsear_diff(DIFF_FIJO);
-    let rutas: Vec<&str> = archivos.iter().map(|a| a.ruta.as_str()).collect();
+    let rutas: Vec<&str> = archivos.iter().map(|a| a.ruta.to_str().unwrap()).collect();
     assert_eq!(
         rutas,
         [
@@ -170,7 +172,7 @@ fn parsear_diff_modificado_con_hunks_y_conteos() {
         ]
     );
 
-    // "@@ -10 +11 @@": sin conteo significa 1; "\ No newline" no es una línea.
+    // "@@ -10 +11 @@": sin conteo significa 1; "\ No newline" es un marcador, no una línea.
     let h2 = &a.hunks[1];
     assert_eq!(
         (
@@ -187,6 +189,7 @@ fn parsear_diff_modificado_con_hunks_y_conteos() {
         vec![
             LineaDiff::Borrada("fin".into()),
             LineaDiff::Anadida("fin2".into()),
+            LineaDiff::SinSaltoFinal,
         ]
     );
 }
@@ -220,14 +223,17 @@ fn parsear_diff_renombrados() {
 
     let r = archivo(&archivos, "docs/b.md");
     assert_eq!(r.estado, EstadoArchivo::Renombrado);
-    assert_eq!(r.ruta_anterior.as_deref(), Some("docs/a.md"));
+    assert_eq!(r.ruta_anterior.as_deref(), Some(Path::new("docs/a.md")));
     assert_eq!((r.anadidas, r.borradas), (1, 1));
     assert_eq!(r.hunks.len(), 1);
 
     // Renombrado puro (100 %), con espacios en la ruta y sin hunks.
     let p = archivo(&archivos, "dir/con espacio.txt");
     assert_eq!(p.estado, EstadoArchivo::Renombrado);
-    assert_eq!(p.ruta_anterior.as_deref(), Some("dir/viejo nombre.txt"));
+    assert_eq!(
+        p.ruta_anterior.as_deref(),
+        Some(Path::new("dir/viejo nombre.txt"))
+    );
     assert!(p.hunks.is_empty());
     assert_eq!((p.anadidas, p.borradas), (0, 0));
 }
@@ -351,11 +357,14 @@ fn parsear_diff_decodifica_rutas_entre_comillas() {
     .replace('#', "\\");
     let a = parsear_diff(&texto);
     assert_eq!(a.len(), 4);
-    assert_eq!(a[0].ruta, "con\ttab.txt");
-    assert_eq!(a[1].ruta, "ñ.txt");
-    assert_eq!(a[2].ruta, "nuevo\\n.txt");
-    assert_eq!(a[2].ruta_anterior.as_deref(), Some("viejo \"q\".txt"));
-    assert_eq!(a[3].ruta, "sin comillas.txt");
+    assert_eq!(a[0].ruta, Path::new("con\ttab.txt"));
+    assert_eq!(a[1].ruta, Path::new("ñ.txt"));
+    assert_eq!(a[2].ruta, Path::new("nuevo\\n.txt"));
+    assert_eq!(
+        a[2].ruta_anterior.as_deref(),
+        Some(Path::new("viejo \"q\".txt"))
+    );
+    assert_eq!(a[3].ruta, Path::new("sin comillas.txt"));
 }
 
 #[test]
@@ -366,4 +375,65 @@ fn validar_hilo_rechaza_punto_final_y_lock_en_mayusculas() {
             "{malo:?}"
         );
     }
+}
+
+#[test]
+fn parsear_diff_conserva_el_marcador_sin_salto_final_en_su_posicion() {
+    let texto = "\
+diff --git a/f b/f
+--- a/f
++++ b/f
+@@ -1 +1 @@
+-hola
++hola
+\\ No newline at end of file
+";
+    let a = parsear_diff(texto);
+    assert_eq!(
+        a[0].hunks[0].lineas,
+        vec![
+            LineaDiff::Borrada("hola".into()),
+            LineaDiff::Anadida("hola".into()),
+            LineaDiff::SinSaltoFinal,
+        ]
+    );
+    assert_eq!((a[0].anadidas, a[0].borradas), (1, 1));
+
+    let al_reves = "\
+diff --git a/f b/f
+--- a/f
++++ b/f
+@@ -1 +1 @@
+-hola
+\\ No newline at end of file
++hola
+";
+    let b = parsear_diff(al_reves);
+    assert_eq!(
+        b[0].hunks[0].lineas,
+        vec![
+            LineaDiff::Borrada("hola".into()),
+            LineaDiff::SinSaltoFinal,
+            LineaDiff::Anadida("hola".into()),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn parsear_diff_distingue_rutas_con_bytes_no_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let texto = [
+        r#"diff --git "a/x#376" "b/x#376""#,
+        "new file mode 100644",
+        r#"diff --git "a/x#377" "b/x#377""#,
+        "new file mode 100644",
+        "",
+    ]
+    .join("\n")
+    .replace('#', "\\");
+    let a = parsear_diff(&texto);
+    assert_eq!(a[0].ruta.as_os_str().as_bytes(), b"x\xfe");
+    assert_eq!(a[1].ruta.as_os_str().as_bytes(), b"x\xff");
+    assert_ne!(a[0].ruta, a[1].ruta);
 }

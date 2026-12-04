@@ -1,4 +1,4 @@
-use crate::comando::{args, ejecutar, git};
+use crate::comando::{EntornoPropio, args, ejecutar, git};
 use crate::error::GitError;
 use crate::validar::validar_rama;
 use crate::worktree::Repo;
@@ -88,6 +88,8 @@ impl Repo {
             .into_iter()
             .map(std::ffi::OsString::from)
             .collect();
-        Ok(ejecutar("gh", &self.raiz, &a, None)?.trim().to_string())
+        Ok(ejecutar("gh", &self.raiz, &a, &EntornoPropio::default())?
+            .trim()
+            .to_string())
     }
 }

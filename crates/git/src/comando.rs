@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,21 +43,32 @@ pub(crate) fn entorno_git(
         .collect()
 }
 
+/// Variables `GIT_*` que fija el propio crate después de limpiar el entorno heredado: el
+/// índice temporal y, si se aíslan los objetos, el directorio de objetos temporal con el del
+/// repo como alterno. Nunca se toman del entorno heredado.
+#[derive(Default)]
+pub(crate) struct EntornoPropio<'a> {
+    pub(crate) indice: Option<&'a Path>,
+    pub(crate) objetos: Option<&'a Path>,
+    pub(crate) alternos: Option<&'a OsStr>,
+}
+
 /// Ejecuta `programa` en `dir` con una lista blanca de variables `GIT_*` heredadas: solo
 /// se conservan las de `GIT_PERMITIDAS`; el resto se quita del entorno.
 /// La config global y de sistema del usuario se respeta a propósito (es su entorno): por eso
 /// se conservan `GIT_CONFIG_GLOBAL/SYSTEM/NOSYSTEM` y la identidad `GIT_AUTHOR_*` /
 /// `GIT_COMMITTER_*` (sin las fechas).
-/// Fija `GIT_TERMINAL_PROMPT=0` y, si se da, `GIT_INDEX_FILE` al índice temporal (después de
-/// quitar las heredadas). Fija también `LC_ALL=C` y `LANGUAGE` vacío: los mensajes de git que
+/// Fija `GIT_TERMINAL_PROMPT=0` y las variables de `EntornoPropio` (después de quitar las
+/// heredadas). Fija también `LC_ALL=C` y `LANGUAGE` vacío: los mensajes de git que
 /// el código interpreta (p. ej. "cannot lock ref") no dependen del idioma del usuario.
-/// Devuelve stdout; si falla, `GitError::Comando` con stderr (o stdout si stderr está vacío).
-pub(crate) fn ejecutar(
+/// Devuelve stdout en bytes; si falla, `GitError::Comando` con stderr (o stdout si stderr
+/// está vacío).
+pub(crate) fn ejecutar_bytes(
     programa: &str,
     dir: &Path,
     argumentos: &[OsString],
-    indice: Option<&Path>,
-) -> Result<String, GitError> {
+    propio: &EntornoPropio,
+) -> Result<Vec<u8>, GitError> {
     let mut cmd = Command::new(programa);
     if programa == "git" {
         cmd.args(["-c", "core.quotePath=false"]);
@@ -67,17 +78,22 @@ pub(crate) fn ejecutar(
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .env("LANGUAGE", "");
-    if let Some(i) = indice {
+    if let Some(i) = propio.indice {
         cmd.env("GIT_INDEX_FILE", i);
     }
+    if let Some(o) = propio.objetos {
+        cmd.env("GIT_OBJECT_DIRECTORY", o);
+    }
+    if let Some(a) = propio.alternos {
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", a);
+    }
     let salida = cmd.output()?;
-    let stdout = String::from_utf8_lossy(&salida.stdout).into_owned();
     if salida.status.success() {
-        return Ok(stdout);
+        return Ok(salida.stdout);
     }
     let mut stderr = String::from_utf8_lossy(&salida.stderr).trim().to_string();
     if stderr.is_empty() {
-        stderr = stdout.trim().to_string();
+        stderr = String::from_utf8_lossy(&salida.stdout).trim().to_string();
     }
     let resumen: Vec<String> = argumentos
         .iter()
@@ -91,8 +107,24 @@ pub(crate) fn ejecutar(
     })
 }
 
+/// Como `ejecutar_bytes` pero con stdout decodificado de forma lossy (texto sin rutas).
+pub(crate) fn ejecutar(
+    programa: &str,
+    dir: &Path,
+    argumentos: &[OsString],
+    propio: &EntornoPropio,
+) -> Result<String, GitError> {
+    let bytes = ejecutar_bytes(programa, dir, argumentos, propio)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub(crate) fn git(dir: &Path, argumentos: &[OsString]) -> Result<String, GitError> {
-    ejecutar("git", dir, argumentos, None)
+    ejecutar("git", dir, argumentos, &EntornoPropio::default())
+}
+
+/// Stdout de git en bytes, sin pérdida (para salidas con rutas).
+pub(crate) fn git_bytes(dir: &Path, argumentos: &[OsString]) -> Result<Vec<u8>, GitError> {
+    ejecutar_bytes("git", dir, argumentos, &EntornoPropio::default())
 }
 
 pub(crate) fn git_con_indice(
@@ -100,13 +132,35 @@ pub(crate) fn git_con_indice(
     indice: &Path,
     argumentos: &[OsString],
 ) -> Result<String, GitError> {
-    ejecutar("git", dir, argumentos, Some(indice))
+    let propio = EntornoPropio {
+        indice: Some(indice),
+        ..EntornoPropio::default()
+    };
+    ejecutar("git", dir, argumentos, &propio)
+}
+
+/// Bytes de una ruta emitida por git a `PathBuf` sin pérdida. En Unix son los bytes tal cual;
+/// en otras plataformas git emite UTF-8 y una secuencia inválida es un error.
+pub(crate) fn bytes_a_ruta(bytes: &[u8]) -> Result<PathBuf, GitError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(PathBuf::from)
+            .map_err(|_| GitError::Salida("ruta que no es UTF-8 válido".into()))
+    }
 }
 
 /// Índice temporal en un directorio privado propio; se borra siempre al soltarse.
 pub(crate) struct IndiceTemporal {
     dir: PathBuf,
     archivo: PathBuf,
+    objetos: PathBuf,
+    alternos: Option<OsString>,
 }
 
 /// Crea el directorio (no recursivo); en Unix con permisos 0700.
@@ -137,7 +191,13 @@ impl IndiceTemporal {
             match crear_dir_privado(&dir) {
                 Ok(()) => {
                     let archivo = dir.join("indice");
-                    return Ok(Self { dir, archivo });
+                    let objetos = dir.join("objetos");
+                    return Ok(Self {
+                        dir,
+                        archivo,
+                        objetos,
+                        alternos: None,
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
@@ -150,6 +210,37 @@ impl IndiceTemporal {
 
     pub(crate) fn ruta(&self) -> &Path {
         &self.archivo
+    }
+
+    /// Redirige los objetos nuevos a un directorio propio (se borra con el índice) y deja el
+    /// directorio de objetos del repo como alterno de solo lectura.
+    pub(crate) fn aislar_objetos(&mut self, objetos_repo: &Path) -> Result<(), GitError> {
+        crear_dir_privado(&self.objetos)?;
+        let alternos = std::env::join_paths([objetos_repo])
+            .map_err(|e| GitError::Salida(format!("directorio de objetos no usable: {e}")))?;
+        self.alternos = Some(alternos);
+        Ok(())
+    }
+
+    /// Ejecuta git con este índice y, si se aislaron, con los objetos temporales.
+    pub(crate) fn git(&self, dir: &Path, argumentos: &[OsString]) -> Result<String, GitError> {
+        ejecutar("git", dir, argumentos, &self.propio())
+    }
+
+    pub(crate) fn git_bytes(
+        &self,
+        dir: &Path,
+        argumentos: &[OsString],
+    ) -> Result<Vec<u8>, GitError> {
+        ejecutar_bytes("git", dir, argumentos, &self.propio())
+    }
+
+    fn propio(&self) -> EntornoPropio<'_> {
+        EntornoPropio {
+            indice: Some(&self.archivo),
+            objetos: self.alternos.as_ref().map(|_| self.objetos.as_path()),
+            alternos: self.alternos.as_deref(),
+        }
     }
 }
 
@@ -179,6 +270,9 @@ mod pruebas_entorno {
             "GIT_CONFIG_VALUE_0",
             "GIT_DIR",
             "git_dir",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         ];
         let conservadas = [
             "GIT_CONFIG_GLOBAL",
