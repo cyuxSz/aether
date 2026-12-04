@@ -478,9 +478,16 @@ impl SesionAcp {
                     maximo: MAX_COLA_SEGUIMIENTO,
                 });
             }
+            let siguiente = self.cola_seguimiento.front().cloned();
+            if let Some(siguiente) = siguiente {
+                // Cualquier error se propaga sin tocar la cola ni encolar el mensaje nuevo.
+                self.enviar_prompt(&siguiente).await?;
+            }
+            self.cola_seguimiento.pop_front();
+            self.error_pendiente = None;
+            self.turno_activo = true;
+            self.turno_interrumpido = false;
             self.cola_seguimiento.push_back(contenido);
-            self.despachar_seguimiento().await?;
-            // El mensaje nuevo es el último de la cola tras el despacho.
             return Ok(EstadoEnvio::Encolado {
                 posicion: self.cola_seguimiento.len(),
             });
@@ -600,6 +607,9 @@ impl SesionAcp {
             return Ok(EventoAcp::SolicitudPermiso(sol));
         }
         if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
+            // El agente no debe quedar esperando una respuesta que no llegará.
+            let respuesta = codificar_respuesta_permiso(&sol.id, &DecisionPermiso::Cancelar)?;
+            self.proceso.escribir_json(&respuesta).await?;
             return Err(ErrorAcp::DemasiadasAprobaciones {
                 maximo: MAX_APROBACIONES_PENDIENTES,
             });

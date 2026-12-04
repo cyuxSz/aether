@@ -488,6 +488,16 @@ pub(super) fn id_desde_valor(valor: &Value) -> Result<IdRpc, ErrorAcp> {
     }
 }
 
+/// Texto de presentación del agente: sin caracteres de control y acotado.
+fn etiqueta(obj: &Map<String, Value>, clave: &str) -> Option<String> {
+    obj.get(clave).and_then(Value::as_str).map(texto_visible)
+}
+
+/// Identificador válido del agente; `None` si no cumple las reglas.
+fn id_agente(valor: &str) -> Option<String> {
+    identificador_agente("id", valor).ok()
+}
+
 fn texto_opcional(obj: &Map<String, Value>, clave: &str) -> Option<String> {
     obj.get(clave).and_then(Value::as_str).map(str::to_owned)
 }
@@ -573,8 +583,8 @@ fn respuesta(obj: &Map<String, Value>, id: IdRpc) -> Result<MensajeRpc, ErrorAcp
             let mensaje = error
                 .get("message")
                 .and_then(Value::as_str)
-                .ok_or_else(|| protocolo("error sin message de texto"))?
-                .to_owned();
+                .map(texto_visible)
+                .ok_or_else(|| protocolo("error sin message de texto"))?;
             Ok(MensajeRpc::RespuestaError {
                 id,
                 error: ErrorRpc {
@@ -695,8 +705,8 @@ fn actualizacion(params: &Value) -> Result<Option<ActualizacionSesion>, ErrorAcp
                         .filter_map(|c| {
                             let c = c.as_object()?;
                             Some(ComandoDisponible {
-                                nombre: c.get("name")?.as_str()?.to_owned(),
-                                descripcion: texto_opcional(c, "description"),
+                                nombre: texto_visible(c.get("name")?.as_str()?),
+                                descripcion: etiqueta(c, "description"),
                             })
                         })
                         .collect()
@@ -781,8 +791,8 @@ pub fn decodificar_respuesta_inicializacion(
         .and_then(Value::as_object)
         .and_then(|a| {
             Some(InfoAgente {
-                nombre: a.get("name")?.as_str()?.to_owned(),
-                version: texto_opcional(a, "version"),
+                nombre: texto_visible(a.get("name")?.as_str()?),
+                version: etiqueta(a, "version"),
             })
         });
 
@@ -818,9 +828,9 @@ pub fn decodificar_respuesta_inicializacion(
                 .filter_map(|m| {
                     let m = m.as_object()?;
                     Some(MetodoAuth {
-                        id: m.get("id")?.as_str()?.to_owned(),
-                        nombre: texto_opcional(m, "name").unwrap_or_default(),
-                        descripcion: texto_opcional(m, "description"),
+                        id: id_agente(m.get("id")?.as_str()?)?,
+                        nombre: etiqueta(m, "name").unwrap_or_default(),
+                        descripcion: etiqueta(m, "description"),
                     })
                 })
                 .collect()
@@ -839,7 +849,7 @@ pub fn decodificar_respuesta_inicializacion(
 fn modos(valor: &Value) -> Option<ModosSesion> {
     let m = valor.as_object()?;
     Some(ModosSesion {
-        modo_actual: m.get("currentModeId")?.as_str()?.to_owned(),
+        modo_actual: id_agente(m.get("currentModeId")?.as_str()?)?,
         disponibles: m
             .get("availableModes")
             .and_then(Value::as_array)
@@ -848,9 +858,9 @@ fn modos(valor: &Value) -> Option<ModosSesion> {
                     .filter_map(|e| {
                         let e = e.as_object()?;
                         Some(ModoSesion {
-                            id: e.get("id")?.as_str()?.to_owned(),
-                            nombre: texto_opcional(e, "name").unwrap_or_default(),
-                            descripcion: texto_opcional(e, "description"),
+                            id: id_agente(e.get("id")?.as_str()?)?,
+                            nombre: etiqueta(e, "name").unwrap_or_default(),
+                            descripcion: etiqueta(e, "description"),
                         })
                     })
                     .collect()
@@ -862,7 +872,7 @@ fn modos(valor: &Value) -> Option<ModosSesion> {
 fn modelos(valor: &Value) -> Option<ModelosSesion> {
     let m = valor.as_object()?;
     Some(ModelosSesion {
-        modelo_actual: m.get("currentModelId")?.as_str()?.to_owned(),
+        modelo_actual: id_agente(m.get("currentModelId")?.as_str()?)?,
         disponibles: m
             .get("availableModels")
             .and_then(Value::as_array)
@@ -871,9 +881,9 @@ fn modelos(valor: &Value) -> Option<ModelosSesion> {
                     .filter_map(|e| {
                         let e = e.as_object()?;
                         Some(ModeloSesion {
-                            id: e.get("modelId")?.as_str()?.to_owned(),
-                            nombre: texto_opcional(e, "name").unwrap_or_default(),
-                            descripcion: texto_opcional(e, "description"),
+                            id: id_agente(e.get("modelId")?.as_str()?)?,
+                            nombre: etiqueta(e, "name").unwrap_or_default(),
+                            descripcion: etiqueta(e, "description"),
                         })
                     })
                     .collect()
@@ -885,12 +895,12 @@ fn modelos(valor: &Value) -> Option<ModelosSesion> {
 fn opcion_config(valor: &Value) -> Option<OpcionConfig> {
     let o = valor.as_object()?;
     Some(OpcionConfig {
-        id: o.get("id")?.as_str()?.to_owned(),
-        nombre: texto_opcional(o, "name").unwrap_or_default(),
-        descripcion: texto_opcional(o, "description"),
-        categoria: texto_opcional(o, "category"),
-        tipo: texto_opcional(o, "type"),
-        valor_actual: texto_opcional(o, "currentValue"),
+        id: id_agente(o.get("id")?.as_str()?)?,
+        nombre: etiqueta(o, "name").unwrap_or_default(),
+        descripcion: etiqueta(o, "description"),
+        categoria: etiqueta(o, "category"),
+        tipo: etiqueta(o, "type"),
+        valor_actual: etiqueta(o, "currentValue"),
         opciones: o
             .get("options")
             .and_then(Value::as_array)
@@ -906,17 +916,20 @@ fn valores_config(lista: &[Value]) -> Vec<ValorOpcionConfig> {
     for e in lista {
         let Some(e) = e.as_object() else { continue };
         if let Some(valor) = e.get("value").and_then(Value::as_str) {
+            let Some(valor) = id_agente(valor) else {
+                continue;
+            };
             salida.push(ValorOpcionConfig {
-                valor: valor.to_owned(),
-                nombre: texto_opcional(e, "name").unwrap_or_default(),
-                descripcion: texto_opcional(e, "description"),
+                valor,
+                nombre: etiqueta(e, "name").unwrap_or_default(),
+                descripcion: etiqueta(e, "description"),
             });
         } else if let Some(grupo) = e.get("options").and_then(Value::as_array) {
             salida.extend(grupo.iter().filter_map(Value::as_object).filter_map(|g| {
                 Some(ValorOpcionConfig {
-                    valor: g.get("value")?.as_str()?.to_owned(),
-                    nombre: texto_opcional(g, "name").unwrap_or_default(),
-                    descripcion: texto_opcional(g, "description"),
+                    valor: id_agente(g.get("value")?.as_str()?)?,
+                    nombre: etiqueta(g, "name").unwrap_or_default(),
+                    descripcion: etiqueta(g, "description"),
                 })
             }));
         }

@@ -1940,13 +1940,11 @@ async fn seguimiento_retenido_precede_a_un_mensaje_nuevo() {
         Err(ErrorAcp::Io(_))
     ));
 
-    // El mensaje nuevo no se adelanta al seguimiento retenido: queda detrás.
+    // Con el proceso caído el despacho del retenido falla: el error se propaga
+    // y ni la cola ni el estado cambian.
     let est = con_limite(sesion.enviar_mensaje("tercero", ModoEnvio::Seguir)).await;
-    assert!(
-        matches!(est, Ok(EstadoEnvio::Encolado { posicion: 2 })),
-        "{est:?}"
-    );
-    assert_eq!(sesion.pendientes_seguimiento(), 2);
+    assert!(matches!(est, Err(ErrorAcp::Io(_))), "{est:?}");
+    assert_eq!(sesion.pendientes_seguimiento(), 1);
     assert!(!sesion.turno_activo());
     let _ = con_limite(sesion.cancelar()).await;
 }
@@ -1992,5 +1990,97 @@ fn bytes_llamada_mide_el_toolcall_serializado() {
     match decodificar_valor(linea).expect("decodificar") {
         MensajeRpc::SolicitudPermiso(sol) => assert!(sol.bytes_llamada > 1024 * 1024),
         otro => panic!("se esperaba SolicitudPermiso, llegó {otro:?}"),
+    }
+}
+
+#[tokio::test]
+async fn solicitud_valida_sobre_el_limite_se_cancela_antes_de_fallar() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_prueba(
+        AgenteAcp::OpenCode,
+        "tormenta_excedida",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    for _ in 0..MAX_APROBACIONES_PENDIENTES {
+        let ev = con_limite(sesion.siguiente_evento()).await.expect("evento");
+        assert!(matches!(ev, Some(EventoAcp::SolicitudPermiso(_))));
+    }
+    let res = con_limite(sesion.siguiente_evento()).await;
+    assert!(matches!(res, Err(ErrorAcp::DemasiadasAprobaciones { .. })));
+    let term = con_limite(sesion.cerrar()).await.expect("cerrar");
+    assert!(term.exito(), "el agente no recibió cancelled: {term:?}");
+}
+
+#[test]
+fn textos_del_agente_se_sanean_al_decodificar() {
+    let sucio = "x\u{202E}y\u{0007}z";
+    let limpio = "x\u{FFFD}y\u{FFFD}z";
+    let info = decodificar_respuesta_nueva_sesion(&json!({
+        "sessionId": "ses_1",
+        "modes": {"currentModeId": "m", "availableModes": [
+            {"id": "m", "name": sucio, "description": sucio},
+            {"id": "m\u{202E}", "name": "invalido"}
+        ]},
+        "models": {"currentModelId": "a", "availableModels": [
+            {"modelId": "a", "name": sucio, "description": sucio}
+        ]},
+        "configOptions": [{
+            "id": "o", "name": sucio, "description": sucio, "type": "select",
+            "currentValue": "v",
+            "options": [
+                {"value": "v", "name": sucio, "description": sucio},
+                {"value": "v\u{202E}", "name": "invalido"},
+                {"group": "g", "name": sucio, "options": [
+                    {"value": "w", "name": sucio, "description": sucio}
+                ]}
+            ]
+        }]
+    }))
+    .expect("session/new");
+    let modos = info.modos.expect("modos");
+    assert_eq!(modos.disponibles.len(), 1);
+    assert_eq!(modos.disponibles[0].nombre, limpio);
+    assert_eq!(modos.disponibles[0].descripcion.as_deref(), Some(limpio));
+    let modelo = &info.modelos.expect("modelos").disponibles[0];
+    assert_eq!(modelo.nombre, limpio);
+    assert_eq!(modelo.descripcion.as_deref(), Some(limpio));
+    let opcion = &info.opciones_config[0];
+    assert_eq!(opcion.nombre, limpio);
+    assert_eq!(opcion.opciones.len(), 2);
+    for v in &opcion.opciones {
+        assert_eq!(v.nombre, limpio);
+        assert_eq!(v.descripcion.as_deref().unwrap_or(limpio), limpio);
+    }
+
+    let init = decodificar_respuesta_inicializacion(&json!({
+        "protocolVersion": 1,
+        "authMethods": [
+            {"id": "a", "name": sucio, "description": sucio},
+            {"id": "a\u{0007}", "name": "invalido"}
+        ],
+        "agentInfo": {"name": sucio, "version": sucio}
+    }))
+    .expect("initialize");
+    assert_eq!(init.metodos_auth.len(), 1);
+    assert_eq!(init.metodos_auth[0].nombre, limpio);
+    assert_eq!(init.agente.expect("agente").nombre, limpio);
+}
+
+#[test]
+fn mensaje_de_error_rpc_se_sanea() {
+    let msg = decodificar_valor(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {"code": -32000, "message": "mal\u{202E}\u{001B}[31m"}
+    }))
+    .expect("decodificar");
+    match msg {
+        MensajeRpc::RespuestaError { error, .. } => {
+            assert_eq!(error.mensaje, "mal\u{FFFD}\u{FFFD}[31m");
+        }
+        otro => panic!("se esperaba RespuestaError, llegó {otro:?}"),
     }
 }
