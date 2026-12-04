@@ -1744,7 +1744,8 @@ fn decodificar_sanea_etiquetas_del_agente() {
                 "status": largo
             },
             "options": [
-                {"optionId": "once", "name": format!("Allow\u{202E}{esc}"), "kind": "allow_once"}
+                {"optionId": "once", "name": format!("Allow\u{202E}{esc}"), "kind": "allow_once"},
+                {"optionId": "raro", "name": "Raro", "kind": "allow\u{202E}_once"}
             ]
         }
     });
@@ -1756,6 +1757,10 @@ fn decodificar_sanea_etiquetas_del_agente() {
             let estado = s.llamada.estado.expect("estado");
             assert!(estado.len() <= 1024 && !estado.is_empty());
             assert_eq!(s.opciones[0].nombre, "Allow\u{FFFD}\u{FFFD}");
+            assert_eq!(
+                s.opciones[1].tipo,
+                TipoOpcionPermiso::Otro("allow\u{FFFD}_once".to_owned())
+            );
         }
         otro => panic!("esperaba SolicitudPermiso, llegó {otro:?}"),
     }

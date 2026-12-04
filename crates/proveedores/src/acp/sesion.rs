@@ -479,9 +479,11 @@ impl SesionAcp {
                 });
             }
             self.cola_seguimiento.push_back(contenido);
-            let posicion = self.cola_seguimiento.len();
             self.despachar_seguimiento().await?;
-            return Ok(EstadoEnvio::Encolado { posicion });
+            // El mensaje nuevo es el último de la cola tras el despacho.
+            return Ok(EstadoEnvio::Encolado {
+                posicion: self.cola_seguimiento.len(),
+            });
         }
         self.enviar_prompt(&contenido).await?;
         self.turno_activo = true;
