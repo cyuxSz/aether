@@ -16,7 +16,10 @@ use crate::dominio::{
     Turno,
 };
 use crate::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
-use crate::orquestador::{Comando, ErrorDecision, Estado, Evento, aplicar, decidir};
+pub use crate::orquestador::TamanoEstado;
+use crate::orquestador::{
+    Comando, ErrorDecision, Estado, Evento, HistoricoDecision, aplicar, decidir_con_historico,
+};
 
 const VERSION_ESQUEMA: i64 = 1;
 
@@ -208,6 +211,11 @@ impl Almacen {
         &self.estado
     }
 
+    /// Contadores de entidades retenidas en el estado en memoria.
+    pub fn tamano_estado(&self) -> TamanoEstado {
+        self.estado.tamano()
+    }
+
     /// Recarga el estado si otra conexion escribio desde la ultima lectura.
     /// Devuelve `true` si hubo recarga. No notifica a los suscriptores: los
     /// eventos ajenos se leen con `eventos_desde`.
@@ -231,7 +239,7 @@ impl Almacen {
         eventos: Vec<Evento>,
         ahora: Instante,
     ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
-        self.escribir(|_| Ok(eventos), ahora)
+        self.escribir(|_, _| Ok(eventos), ahora)
     }
 
     /// `decidir` + `commit`, ambos dentro de la misma transaccion de escritura.
@@ -240,14 +248,20 @@ impl Almacen {
         comando: Comando,
         ahora: Instante,
     ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
-        self.escribir(|estado| Ok(decidir(estado, &comando, ahora)?), ahora)
+        self.escribir(
+            |tx, estado| {
+                let historico = historico_de(tx, estado, &comando)?;
+                Ok(decidir_con_historico(estado, &historico, &comando, ahora)?)
+            },
+            ahora,
+        )
     }
 
     /// Toma el lock de escritura, refresca el estado si otra conexion escribio,
     /// obtiene los eventos y los persiste con sus proyecciones.
     fn escribir(
         &mut self,
-        eventos: impl FnOnce(&Estado) -> Result<Vec<Evento>, ErrorAlmacen>,
+        eventos: impl FnOnce(&Transaction<'_>, &Estado) -> Result<Vec<Evento>, ErrorAlmacen>,
         ahora: Instante,
     ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
         let tx = self
@@ -260,7 +274,7 @@ impl Almacen {
         } else {
             None
         };
-        let eventos = eventos(recargado.as_ref().unwrap_or(&self.estado))?;
+        let eventos = eventos(&tx, recargado.as_ref().unwrap_or(&self.estado))?;
         let mut confirmados = Vec::with_capacity(eventos.len());
         for evento in eventos {
             let json = serde_json::to_string(&evento)?;
@@ -404,6 +418,30 @@ impl Almacen {
         fila.map(turno_desde_fila).transpose()
     }
 
+    /// Todos los turnos de un hilo en orden de creacion, leidos desde SQLite.
+    pub fn turnos_de_hilo(&self, hilo: HiloId) -> Result<Vec<Turno>, ErrorAlmacen> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, hilo, estado, inicio, fin FROM turnos
+             WHERE hilo = ?1 ORDER BY rowid",
+        )?;
+        let filas = stmt
+            .query_map(params![hilo.to_string()], fila_turno)?
+            .collect::<Result<Vec<_>, _>>()?;
+        filas.into_iter().map(turno_desde_fila).collect()
+    }
+
+    /// Todas las aprobaciones de un turno en orden de creacion, leidas desde SQLite.
+    pub fn aprobaciones_de_turno(&self, turno: TurnoId) -> Result<Vec<Aprobacion>, ErrorAlmacen> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, turno, descripcion, estado FROM aprobaciones
+             WHERE turno = ?1 ORDER BY rowid",
+        )?;
+        let filas = stmt
+            .query_map(params![turno.to_string()], fila_aprobacion)?
+            .collect::<Result<Vec<_>, _>>()?;
+        filas.into_iter().map(aprobacion_desde_fila).collect()
+    }
+
     pub fn version_esquema(&self) -> Result<i64, ErrorAlmacen> {
         Ok(self
             .conn
@@ -455,6 +493,7 @@ fn parsear<T: FromStr>(texto: &str) -> Result<T, ErrorAlmacen> {
 
 type FilaHilo = (String, String, String, String, String);
 type FilaTurno = (String, String, String, i64, Option<i64>);
+type FilaAprobacion = (String, String, String, String);
 
 fn fila_hilo(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaHilo> {
     Ok((f.get(0)?, f.get(1)?, f.get(2)?, f.get(3)?, f.get(4)?))
@@ -462,6 +501,10 @@ fn fila_hilo(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaHilo> {
 
 fn fila_turno(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaTurno> {
     Ok((f.get(0)?, f.get(1)?, f.get(2)?, f.get(3)?, f.get(4)?))
+}
+
+fn fila_aprobacion(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaAprobacion> {
+    Ok((f.get(0)?, f.get(1)?, f.get(2)?, f.get(3)?))
 }
 
 fn hilo_desde_fila(
@@ -485,6 +528,18 @@ fn turno_desde_fila((id, hilo, estado, inicio, fin): FilaTurno) -> Result<Turno,
             .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("estado de turno {estado}")))?,
         inicio: Instante(inicio),
         fin: fin.map(Instante),
+    })
+}
+
+fn aprobacion_desde_fila(
+    (id, turno, descripcion, estado): FilaAprobacion,
+) -> Result<Aprobacion, ErrorAlmacen> {
+    Ok(Aprobacion {
+        id: parsear::<AprobacionId>(&id)?,
+        turno: parsear::<TurnoId>(&turno)?,
+        descripcion,
+        estado: EstadoAprobacion::desde_texto(&estado)
+            .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("estado de aprobacion {estado}")))?,
     })
 }
 
@@ -530,7 +585,10 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .map(hilo_desde_fila)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut stmt = conn.prepare("SELECT id, hilo, estado, inicio, fin FROM turnos")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, hilo, estado, inicio, fin FROM turnos
+         WHERE estado NOT IN ('completado', 'fallido', 'cancelado')",
+    )?;
     let turnos = stmt
         .query_map([], fila_turno)?
         .collect::<Result<Vec<_>, _>>()?
@@ -538,31 +596,69 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .map(turno_desde_fila)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut stmt = conn.prepare("SELECT id, turno, descripcion, estado FROM aprobaciones")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, turno, descripcion, estado FROM aprobaciones WHERE estado = 'pendiente'",
+    )?;
     let aprobaciones = stmt
-        .query_map([], |f| {
-            Ok((
-                f.get::<_, String>(0)?,
-                f.get::<_, String>(1)?,
-                f.get::<_, String>(2)?,
-                f.get::<_, String>(3)?,
-            ))
-        })?
+        .query_map([], fila_aprobacion)?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
-        .map(|(id, turno, descripcion, estado)| {
-            Ok(Aprobacion {
-                id: parsear::<AprobacionId>(&id)?,
-                turno: parsear::<TurnoId>(&turno)?,
-                descripcion,
-                estado: EstadoAprobacion::desde_texto(&estado).ok_or_else(|| {
-                    ErrorAlmacen::DatoInvalido(format!("estado de aprobacion {estado}"))
-                })?,
-            })
-        })
-        .collect::<Result<Vec<_>, ErrorAlmacen>>()?;
+        .map(aprobacion_desde_fila)
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Estado::cargar(proyectos, hilos, turnos, aprobaciones))
+}
+
+/// Estado persistido de los turnos y aprobaciones que refiere `comando` y que
+/// no estan en `estado` (cerrados o inexistentes). Solo consulta por llave
+/// primaria y solo para los ids ausentes de memoria.
+fn historico_de(
+    conn: &Connection,
+    estado: &Estado,
+    comando: &Comando,
+) -> Result<HistoricoDecision, ErrorAlmacen> {
+    let (turno, aprobacion) = match comando {
+        Comando::IniciarTurno { id, .. } => (Some(*id), None),
+        Comando::AgregarSalidaAsistente { turno, .. }
+        | Comando::TerminarTurno { turno, .. }
+        | Comando::CancelarTurno { turno } => (Some(*turno), None),
+        Comando::PedirAprobacion { id, turno, .. } => (Some(*turno), Some(*id)),
+        Comando::ResolverAprobacion { id, .. } => (None, Some(*id)),
+        Comando::CrearProyecto { .. }
+        | Comando::CrearHilo { .. }
+        | Comando::EnviarMensajeUsuario { .. } => (None, None),
+    };
+    let turno = match turno.filter(|t| estado.turno(*t).is_none()) {
+        Some(t) => conn
+            .query_row(
+                "SELECT estado FROM turnos WHERE id = ?1",
+                params![t.to_string()],
+                |f| f.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|e| {
+                EstadoTurno::desde_texto(&e)
+                    .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("estado de turno {e}")))
+            })
+            .transpose()?,
+        None => None,
+    };
+    let aprobacion = match aprobacion.filter(|a| estado.aprobacion(*a).is_none()) {
+        Some(a) => conn
+            .query_row(
+                "SELECT estado FROM aprobaciones WHERE id = ?1",
+                params![a.to_string()],
+                |f| f.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|e| {
+                EstadoAprobacion::desde_texto(&e)
+                    .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("estado de aprobacion {e}")))
+            })
+            .transpose()?,
+        None => None,
+    };
+    Ok(HistoricoDecision { turno, aprobacion })
 }
 
 /// Crea el archivo con modo 0600 si no existe y, si existe, lo ajusta a 0600.
