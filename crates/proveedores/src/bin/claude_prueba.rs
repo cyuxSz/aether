@@ -8,11 +8,16 @@
 //! - `eco_args`: lee `initialize`, emite los argumentos recibidos y sale con 0.
 //! - `eco_env`: lee `initialize`, emite los valores de `AETHER_PRUEBA_VARS` y sale con 0.
 //! - `terco`: valida flags, lee `initialize` y `user`, emite `system/init` y duerme.
+//!   Si `AETHER_PRUEBA_LATIDO` apunta a una ruta, antes lanza un nieto (`latido`).
+//! - `latido`: agrega un byte a `AETHER_PRUEBA_LATIDO` cada 50 ms, para siempre.
 //! - `crudo_y_desconocido`: emite una línea no JSON, eventos desconocidos y un `result`.
 //! - `result_y_salir`: lee `initialize` y `user`, emite un `result` y sale de inmediato.
 //! - `aprobacion_enorme`: emite un `can_use_tool` con entrada de más de 1 MiB, espera
 //!   el `control_response` y emite un `result` cuyo texto es el `behavior` recibido.
 //! - `tormenta_aprobaciones`: emite `AETHER_PRUEBA_CANTIDAD` solicitudes `can_use_tool`.
+//!   Si `AETHER_PRUEBA_ESPERA_DENY` es un `request_id`, lee una respuesta, comprueba que
+//!   deniega ese identificador y emite un `result` con texto `<behavior>:<request_id>`.
+//! - `result_enorme`: lee `initialize` y `user`, emite una línea de 17 MiB y espera EOF.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -84,8 +89,32 @@ fn main() {
                     "tools": ["Read"]
                 }),
             );
+            if std::env::var_os("AETHER_PRUEBA_LATIDO").is_some() {
+                let exe = std::env::current_exe().expect("ruta del ejecutable");
+                // El nieto debe sobrevivir al padre sin que este lo espere.
+                #[allow(clippy::zombie_processes)]
+                let _nieto = std::process::Command::new(exe)
+                    .env("AETHER_PRUEBA_MODO", "latido")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .expect("lanzar nieto");
+            }
             loop {
                 sleep(Duration::from_secs(3600));
+            }
+        }
+        "latido" => {
+            let ruta = std::env::var_os("AETHER_PRUEBA_LATIDO").expect("AETHER_PRUEBA_LATIDO");
+            loop {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&ruta)
+                {
+                    let _ = f.write_all(b".");
+                }
+                sleep(Duration::from_millis(50));
             }
         }
         "crudo_y_desconocido" => {
@@ -146,10 +175,24 @@ fn main() {
                 }),
             );
             let respuesta = leer_linea_json(&mut lector);
-            let comportamiento = respuesta
-                .pointer("/response/response/behavior")
-                .and_then(Value::as_str)
-                .unwrap_or("ninguno");
+            let es_la_respuesta = respuesta.get("type").and_then(Value::as_str)
+                == Some("control_response")
+                && respuesta
+                    .pointer("/response/subtype")
+                    .and_then(Value::as_str)
+                    == Some("success")
+                && respuesta
+                    .pointer("/response/request_id")
+                    .and_then(Value::as_str)
+                    == Some("req-enorme");
+            let comportamiento = if es_la_respuesta {
+                respuesta
+                    .pointer("/response/response/behavior")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ninguno")
+            } else {
+                "otra_respuesta"
+            };
             escribir_json(
                 &mut salida,
                 &json!({
@@ -184,6 +227,44 @@ fn main() {
                     }),
                 );
             }
+            if let Ok(esperado) = std::env::var("AETHER_PRUEBA_ESPERA_DENY") {
+                let respuesta = leer_linea_json(&mut lector);
+                let rid = respuesta
+                    .pointer("/response/request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let comportamiento = respuesta
+                    .pointer("/response/response/behavior")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ninguno");
+                let texto = if rid == esperado {
+                    format!("{comportamiento}:{rid}")
+                } else {
+                    format!("inesperado:{rid}")
+                };
+                escribir_json(
+                    &mut salida,
+                    &json!({
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": false,
+                        "result": texto,
+                        "session_id": "00000000-0000-4000-8000-000000000001"
+                    }),
+                );
+            }
+            esperar_eof(&mut lector);
+        }
+        "result_enorme" => {
+            validar_flags(&args);
+            let _ = leer_initialize(&mut lector);
+            let _ = leer_usuario(&mut lector);
+            let relleno = "x".repeat(17 * 1024 * 1024);
+            let _ = writeln!(
+                salida,
+                "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{relleno}\"}}"
+            );
+            let _ = salida.flush();
             esperar_eof(&mut lector);
         }
         "reproducir" => {
@@ -348,7 +429,7 @@ fn reproducir_fixture(lector: &mut impl BufRead, salida: &mut impl Write) {
         );
     }
 
-    esperar_eof(lector);
+    exigir_eof(lector);
     if codigo_salida != 0 {
         std::process::exit(codigo_salida);
     }
@@ -455,6 +536,22 @@ fn esperar_eof(lector: &mut impl BufRead) {
         match lector.read_line(&mut linea) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+    }
+}
+
+/// Como `esperar_eof`, pero cualquier mensaje de más en stdin es un error.
+fn exigir_eof(lector: &mut impl BufRead) {
+    let mut linea = String::new();
+    loop {
+        linea.clear();
+        match lector.read_line(&mut linea) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if linea.trim().is_empty() => {}
+            Ok(_) => {
+                eprintln!("mensaje inesperado en stdin tras el último esperado: {linea}");
+                std::process::exit(3);
+            }
         }
     }
 }
