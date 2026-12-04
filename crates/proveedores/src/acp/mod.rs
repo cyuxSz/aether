@@ -26,8 +26,8 @@ pub use protocolo::{
 };
 pub use sesion::{
     AgenteAcp, ConfigAcp, MAX_APROBACIONES_PENDIENTES, MAX_BYTES_ENTRADA_APROBACION,
-    MAX_COLA_SEGUIMIENTO, MAX_EVENTOS_HANDSHAKE, MAX_PETICIONES_PENDIENTES, SesionAcp,
-    construir_spec,
+    MAX_BYTES_HANDSHAKE, MAX_COLA_SEGUIMIENTO, MAX_EVENTOS_HANDSHAKE, MAX_PETICIONES_PENDIENTES,
+    SesionAcp, construir_spec,
 };
 
 /// Errores del adaptador ACP.

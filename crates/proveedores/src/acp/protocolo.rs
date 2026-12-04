@@ -80,6 +80,9 @@ pub enum MensajeRpc {
 }
 
 /// Evento emitido por una sesión ACP activa.
+///
+/// Seguridad: todo texto contenido en los eventos proviene del subproceso y no
+/// es confiable; debe escaparse antes de mostrarse al usuario.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EventoAcp {
     /// Actualización incremental de la sesión (`session/update`).
@@ -406,6 +409,27 @@ fn es_caracter_prohibido(c: char) -> bool {
         )
 }
 
+/// Longitud máxima en bytes de las etiquetas que se muestran al usuario.
+const MAX_BYTES_ETIQUETA: usize = 1024;
+
+/// Sanea una etiqueta del agente: sustituye caracteres de control o invisibles
+/// por U+FFFD y la acota a `MAX_BYTES_ETIQUETA` bytes en límite de carácter.
+fn texto_visible(valor: &str) -> String {
+    let mut salida = String::with_capacity(valor.len().min(MAX_BYTES_ETIQUETA));
+    for c in valor.chars() {
+        let c = if es_caracter_prohibido(c) {
+            '\u{FFFD}'
+        } else {
+            c
+        };
+        if salida.len() + c.len_utf8() > MAX_BYTES_ETIQUETA {
+            break;
+        }
+        salida.push(c);
+    }
+    salida
+}
+
 fn problema_identificador(valor: &str) -> Option<&'static str> {
     if valor.trim().is_empty() {
         Some("vacío")
@@ -580,9 +604,9 @@ fn herramienta(obj: &Map<String, Value>) -> Result<ActualizacionHerramienta, Err
     Ok(ActualizacionHerramienta {
         tool_call_id,
         nombre,
-        titulo: texto_opcional(obj, "title"),
-        tipo: texto_opcional(obj, "kind"),
-        estado: texto_opcional(obj, "status"),
+        titulo: texto_opcional(obj, "title").map(|t| texto_visible(&t)),
+        tipo: texto_opcional(obj, "kind").map(|t| texto_visible(&t)),
+        estado: texto_opcional(obj, "status").map(|t| texto_visible(&t)),
         ubicaciones: ubicaciones(obj),
         entrada_cruda: no_nulo(obj, "rawInput"),
         salida_cruda: no_nulo(obj, "rawOutput"),
@@ -716,7 +740,7 @@ fn solicitud_permiso(id: IdRpc, params: &Value) -> Result<SolicitudPermiso, Erro
         }
         opciones.push(OpcionPermiso {
             option_id,
-            nombre: texto_opcional(item, "name").unwrap_or_default(),
+            nombre: texto_visible(&texto_opcional(item, "name").unwrap_or_default()),
             tipo: tipo_opcion(&texto_opcional(item, "kind").unwrap_or_default()),
         });
     }

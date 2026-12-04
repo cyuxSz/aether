@@ -19,6 +19,10 @@
 //!   el resultado recibido.
 //! - `error_handshake`: responde con error JSON-RPC en `initialize` o `session/new` y duerme.
 //! - `error_turno`: responde a `session/prompt` con un error JSON-RPC.
+//! - `resultado_invalido`: responde a `session/prompt` con un `result` sin `stopReason`.
+//! - `permiso_invalido`: emite permisos fuera de turno y de otra sesión y exige `cancelled`.
+//! - `version_distinta`: responde a `initialize` con una versión de protocolo distinta.
+//! - `handshake_enorme`: emite más de 4 MiB de notificaciones durante el handshake.
 //! - `result_y_salir`: responde a `session/prompt` con `end_turn` y sale de inmediato.
 
 use std::collections::HashMap;
@@ -447,6 +451,66 @@ fn main() {
             );
             esperar_eof(&mut lector);
         }
+        "resultado_invalido" => {
+            let _ = completar_handshake(&mut lector, &mut salida, SESSION_ID_BASE);
+            let (id_prompt, _) = leer_prompt(&mut lector, SESSION_ID_BASE);
+            escribir_json(
+                &mut salida,
+                &json!({"jsonrpc": "2.0", "id": id_prompt, "result": {}}),
+            );
+            esperar_eof(&mut lector);
+        }
+        "permiso_invalido" => {
+            let _ = completar_handshake(&mut lector, &mut salida, SESSION_ID_BASE);
+            // Fuera de turno.
+            emitir_permiso(&mut salida, "p-sin-turno", SESSION_ID_BASE);
+            exigir_cancelado(&mut lector, "p-sin-turno");
+            let (id_prompt, _) = leer_prompt(&mut lector, SESSION_ID_BASE);
+            // Dentro del turno pero de otra sesión.
+            emitir_permiso(&mut salida, "p-otra-sesion", "ses_otra");
+            exigir_cancelado(&mut lector, "p-otra-sesion");
+            escribir_json(
+                &mut salida,
+                &json!({"jsonrpc": "2.0", "id": id_prompt, "result": {"stopReason": "end_turn"}}),
+            );
+            esperar_eof(&mut lector);
+        }
+        "version_distinta" => {
+            let id_init = leer_initialize(&mut lector);
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id_init,
+                    "result": {"protocolVersion": 2, "agentCapabilities": {}}
+                }),
+            );
+            esperar_eof(&mut lector);
+        }
+        "handshake_enorme" => {
+            let id_init = leer_initialize(&mut lector);
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id_init,
+                    "result": {"protocolVersion": 1, "agentCapabilities": {}}
+                }),
+            );
+            let _ = leer_session_new(&mut lector);
+            let relleno = "x".repeat(1024 * 1024);
+            for _ in 0..5 {
+                escribir_json(
+                    &mut salida,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "agente/relleno",
+                        "params": {"datos": relleno}
+                    }),
+                );
+            }
+            esperar_eof(&mut lector);
+        }
         "result_y_salir" => {
             let _ = completar_handshake(&mut lector, &mut salida, SESSION_ID_BASE);
             let (id_prompt, _) = leer_prompt(&mut lector, SESSION_ID_BASE);
@@ -466,6 +530,38 @@ fn main() {
             eprintln!("modo de prueba desconocido: {otro}");
             std::process::exit(2);
         }
+    }
+}
+
+fn emitir_permiso(salida: &mut impl Write, id: &str, session_id: &str) {
+    escribir_json(
+        salida,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {"toolCallId": "call_x", "name": "write", "kind": "edit"},
+                "options": [
+                    {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                ]
+            }
+        }),
+    );
+}
+
+fn exigir_cancelado(lector: &mut impl BufRead, id: &str) {
+    let resp = leer_linea_json(lector);
+    if resp.get("id") != Some(&json!(id))
+        || resp
+            .pointer("/result/outcome/outcome")
+            .and_then(Value::as_str)
+            != Some("cancelled")
+    {
+        eprintln!("se esperaba cancelled para {id}, llegó: {resp}");
+        std::process::exit(3);
     }
 }
 

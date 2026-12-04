@@ -13,7 +13,7 @@ use crate::{EstadoEnvio, ModoEnvio};
 use super::ErrorAcp;
 use super::protocolo::{
     DecisionPermiso, EventoAcp, IdRpc, InfoInicializacion, InfoSesionNueva, LlamadaHerramienta,
-    MAX_BYTES_PROMPT, MensajeRpc, RazonParada, ResultadoTurno, SolicitudPermiso,
+    MAX_BYTES_PROMPT, MensajeRpc, RazonParada, ResultadoTurno, SolicitudPermiso, VERSION_PROTOCOLO,
     codificar_cancelacion, codificar_error_metodo_no_encontrado, codificar_inicializacion,
     codificar_nueva_sesion, codificar_prompt, codificar_respuesta_permiso,
     decodificar_respuesta_inicializacion, decodificar_respuesta_nueva_sesion,
@@ -31,6 +31,9 @@ pub const MAX_BYTES_ENTRADA_APROBACION: usize = 1024 * 1024;
 
 /// Límite de eventos almacenados en búfer durante el handshake inicial.
 pub const MAX_EVENTOS_HANDSHAKE: usize = 128;
+
+/// Límite de bytes acumulados en el búfer del handshake inicial.
+pub const MAX_BYTES_HANDSHAKE: usize = 4 * 1024 * 1024;
 
 /// Límite de peticiones JSON-RPC propias en vuelo simultáneamente.
 pub const MAX_PETICIONES_PENDIENTES: usize = 64;
@@ -194,14 +197,29 @@ fn registrar_peticion(
     Ok(())
 }
 
-fn encolar_handshake(buffer: &mut VecDeque<EventoAcp>, evento: EventoAcp) -> Result<(), ErrorAcp> {
-    if buffer.len() >= MAX_EVENTOS_HANDSHAKE {
-        return Err(ErrorAcp::Protocolo(
-            "demasiados eventos durante el handshake".to_owned(),
-        ));
+/// Búfer acotado (en eventos y en bytes) de lo recibido durante el handshake.
+#[derive(Default)]
+struct BufferHandshake {
+    eventos: VecDeque<EventoAcp>,
+    bytes: usize,
+}
+
+impl BufferHandshake {
+    fn encolar(&mut self, evento: EventoAcp, bytes: usize) -> Result<(), ErrorAcp> {
+        if self.eventos.len() >= MAX_EVENTOS_HANDSHAKE {
+            return Err(ErrorAcp::Protocolo(
+                "demasiados eventos durante el handshake".to_owned(),
+            ));
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > MAX_BYTES_HANDSHAKE {
+            return Err(ErrorAcp::Protocolo(
+                "demasiados bytes recibidos durante el handshake".to_owned(),
+            ));
+        }
+        self.eventos.push_back(evento);
+        Ok(())
     }
-    buffer.push_back(evento);
-    Ok(())
 }
 
 /// Espera la respuesta a la petición `id` del handshake, guardando en el
@@ -209,7 +227,7 @@ fn encolar_handshake(buffer: &mut VecDeque<EventoAcp>, evento: EventoAcp) -> Res
 async fn esperar_respuesta(
     proceso: &mut Proceso,
     peticiones: &mut HashMap<IdRpc, TipoPeticion>,
-    buffer: &mut VecDeque<EventoAcp>,
+    buffer: &mut BufferHandshake,
     metodo: &str,
 ) -> Result<Value, ErrorAcp> {
     loop {
@@ -220,7 +238,8 @@ async fn esperar_respuesta(
                 )));
             }
             Some(Linea::Cruda(s)) => {
-                encolar_handshake(buffer, EventoAcp::LineaCruda(s))?;
+                let bytes = s.len();
+                buffer.encolar(EventoAcp::LineaCruda(s), bytes)?;
                 continue;
             }
             Some(Linea::Truncada { bytes }) => {
@@ -230,6 +249,7 @@ async fn esperar_respuesta(
             }
             Some(Linea::Json(v)) => v,
         };
+        let bytes = serde_json::to_vec(&valor)?.len();
         match decodificar_valor(valor)? {
             MensajeRpc::RespuestaOk { id, resultado } => {
                 if peticiones.remove(&id).is_none() {
@@ -259,15 +279,12 @@ async fn esperar_respuesta(
             }
             MensajeRpc::PeticionNoSoportada { id, metodo, params } => {
                 rechazar_peticion(proceso, &id).await?;
-                encolar_handshake(
-                    buffer,
-                    EventoAcp::PeticionNoSoportada { id, metodo, params },
-                )?;
+                buffer.encolar(EventoAcp::PeticionNoSoportada { id, metodo, params }, bytes)?;
             }
             MensajeRpc::ActualizacionSesion(a) => {
-                encolar_handshake(buffer, EventoAcp::Actualizacion(a))?;
+                buffer.encolar(EventoAcp::Actualizacion(a), bytes)?;
             }
-            MensajeRpc::Desconocido(v) => encolar_handshake(buffer, EventoAcp::Desconocido(v))?,
+            MensajeRpc::Desconocido(v) => buffer.encolar(EventoAcp::Desconocido(v), bytes)?,
         }
     }
 }
@@ -282,12 +299,12 @@ async fn rechazar_peticion(proceso: &mut Proceso, id: &IdRpc) -> Result<(), Erro
 struct Handshake {
     inicializacion: InfoInicializacion,
     info_sesion: InfoSesionNueva,
-    eventos: VecDeque<EventoAcp>,
+    eventos: BufferHandshake,
 }
 
 async fn handshake(proceso: &mut Proceso, cwd: &str) -> Result<Handshake, ErrorAcp> {
     let mut peticiones = HashMap::new();
-    let mut eventos = VecDeque::new();
+    let mut eventos = BufferHandshake::default();
 
     let id_init = IdRpc::Numero(1);
     let init = codificar_inicializacion(&id_init)?;
@@ -295,6 +312,11 @@ async fn handshake(proceso: &mut Proceso, cwd: &str) -> Result<Handshake, ErrorA
     proceso.escribir_json(&init).await?;
     let resultado = esperar_respuesta(proceso, &mut peticiones, &mut eventos, "initialize").await?;
     let inicializacion = decodificar_respuesta_inicializacion(&resultado)?;
+    if inicializacion.protocol_version != VERSION_PROTOCOLO {
+        return Err(ErrorAcp::Protocolo(
+            "versión de protocolo ACP no soportada".to_owned(),
+        ));
+    }
 
     let id_nueva = IdRpc::Numero(2);
     let nueva = codificar_nueva_sesion(&id_nueva, cwd)?;
@@ -378,7 +400,7 @@ impl SesionAcp {
                 terminada: false,
                 cola_seguimiento: VecDeque::new(),
                 aprobaciones: Vec::new(),
-                eventos_handshake: h.eventos,
+                eventos_handshake: h.eventos.eventos,
                 error_pendiente: None,
             }),
             Err(e) => {
@@ -487,7 +509,7 @@ impl SesionAcp {
                         Ok(EventoAcp::Resultado(res))
                     }
                     Err(e) => {
-                        self.abandonar_turno();
+                        self.abandonar_turno_fallido();
                         Err(e)
                     }
                 }
@@ -501,7 +523,7 @@ impl SesionAcp {
                         ));
                     }
                 }
-                self.abandonar_turno();
+                self.abandonar_turno_fallido();
                 Ok(EventoAcp::ErrorTurno(error))
             }
             MensajeRpc::SolicitudPermiso(sol) => self.registrar_permiso(sol).await,
@@ -525,9 +547,14 @@ impl SesionAcp {
                 maximo: MAX_APROBACIONES_PENDIENTES,
             });
         }
-        // Una carga enorme o un turno ya interrumpido no se retienen: se
-        // cancela de inmediato y el evento se emite sin quedar pendiente.
-        if self.turno_interrumpido || bytes_llamada(&sol.llamada)? > MAX_BYTES_ENTRADA_APROBACION {
+        // Una solicitud fuera de turno, de otra sesión, con carga enorme o con
+        // el turno ya interrumpido no se retiene: se cancela de inmediato y el
+        // evento se emite sin quedar pendiente.
+        if !self.turno_activo
+            || self.turno_interrumpido
+            || sol.session_id != self.session_id
+            || bytes_llamada(&sol.llamada)? > MAX_BYTES_ENTRADA_APROBACION
+        {
             let respuesta = codificar_respuesta_permiso(&sol.id, &DecisionPermiso::Cancelar)?;
             self.proceso.escribir_json(&respuesta).await?;
             return Ok(EventoAcp::SolicitudPermiso(sol));
@@ -569,6 +596,12 @@ impl SesionAcp {
         self.aprobaciones.clear();
         self.turno_activo = false;
         self.turno_interrumpido = false;
+    }
+
+    /// Cierra un turno fallido: los seguimientos encolados quedan obsoletos.
+    fn abandonar_turno_fallido(&mut self) {
+        self.abandonar_turno();
+        self.cola_seguimiento.clear();
     }
 
     /// Responde a una solicitud de aprobación (`session/request_permission`) pendiente.
@@ -657,6 +690,9 @@ impl SesionAcp {
     }
 
     /// Últimos bytes registrados en stderr del subproceso.
+    ///
+    /// Seguridad: es contenido no confiable del agente; debe escaparse antes
+    /// de mostrarse al usuario.
     pub fn stderr_reciente(&self) -> String {
         self.proceso.stderr_reciente()
     }

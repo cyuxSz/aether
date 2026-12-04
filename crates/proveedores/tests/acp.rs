@@ -1617,3 +1617,118 @@ async fn e2e_followup_encolado_despacho_limite_y_fallo_escritura() {
         Ok(None)
     ));
 }
+
+// Endurecimiento: turnos fallidos, permisos fuera de contexto, handshake y etiquetas.
+
+#[tokio::test]
+async fn e2e_turno_fallido_vacia_la_cola_de_seguimiento() {
+    for modo in ["error_turno", "resultado_invalido"] {
+        let mut sesion = con_limite(SesionAcp::iniciar(config_prueba(AgenteAcp::OpenCode, modo)))
+            .await
+            .expect("iniciar");
+        con_limite(sesion.enviar_mensaje("primero", ModoEnvio::Seguir))
+            .await
+            .expect("enviar");
+        con_limite(sesion.enviar_mensaje("obsoleto", ModoEnvio::Seguir))
+            .await
+            .expect("encolar");
+        assert_eq!(sesion.pendientes_seguimiento(), 1);
+
+        let res = con_limite(sesion.siguiente_evento()).await;
+        match modo {
+            "error_turno" => assert!(matches!(res, Ok(Some(EventoAcp::ErrorTurno(_))))),
+            _ => assert!(matches!(res, Err(ErrorAcp::Protocolo(_)))),
+        }
+        assert!(!sesion.turno_activo());
+        assert_eq!(sesion.pendientes_seguimiento(), 0, "modo {modo}");
+
+        // Un turno posterior no arrastra el mensaje viejo.
+        let est = con_limite(sesion.enviar_mensaje("nuevo", ModoEnvio::Seguir))
+            .await
+            .expect("nuevo turno");
+        assert_eq!(est, EstadoEnvio::Enviado);
+        assert_eq!(sesion.pendientes_seguimiento(), 0);
+        let _ = con_limite(sesion.cancelar()).await;
+    }
+}
+
+#[tokio::test]
+async fn e2e_permisos_fuera_de_turno_o_de_otra_sesion_se_cancelan() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_prueba(
+        AgenteAcp::Antigravity,
+        "permiso_invalido",
+    )))
+    .await
+    .expect("iniciar");
+
+    let ev = con_limite(sesion.siguiente_evento())
+        .await
+        .expect("evento")
+        .expect("permiso fuera de turno");
+    assert!(matches!(ev, EventoAcp::SolicitudPermiso(_)));
+    assert_eq!(sesion.aprobaciones_pendientes(), 0);
+
+    con_limite(sesion.enviar_mensaje("hola", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    let ev = con_limite(sesion.siguiente_evento())
+        .await
+        .expect("evento")
+        .expect("permiso de otra sesión");
+    assert!(matches!(ev, EventoAcp::SolicitudPermiso(_)));
+    assert_eq!(sesion.aprobaciones_pendientes(), 0);
+
+    let fin = con_limite(sesion.siguiente_evento())
+        .await
+        .expect("evento")
+        .expect("resultado");
+    assert!(matches!(fin, EventoAcp::Resultado(_)));
+    assert!(con_limite(sesion.cerrar()).await.expect("cerrar").exito());
+}
+
+#[tokio::test]
+async fn e2e_handshake_version_distinta_y_bytes_excesivos_fallan_cerrado() {
+    let mut cfg = config_prueba(AgenteAcp::OpenCode, "version_distinta");
+    cfg.plazo_amable = Some(Duration::from_millis(200));
+    let res = con_limite(SesionAcp::iniciar(cfg)).await;
+    assert!(matches!(res, Err(ErrorAcp::Protocolo(_))));
+
+    let mut cfg = config_prueba(AgenteAcp::OpenCode, "handshake_enorme");
+    cfg.plazo_amable = Some(Duration::from_millis(200));
+    let res = con_limite(SesionAcp::iniciar(cfg)).await;
+    assert!(matches!(res, Err(ErrorAcp::Protocolo(_))));
+}
+
+#[test]
+fn decodificar_sanea_etiquetas_del_agente() {
+    let esc = char::from(27u8);
+    let largo = "é".repeat(5000);
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "ses_1",
+            "toolCall": {
+                "toolCallId": "call_1",
+                "title": format!("a\u{202E}b{esc}[2Jc"),
+                "kind": format!("ed{esc}it"),
+                "status": largo
+            },
+            "options": [
+                {"optionId": "once", "name": format!("Allow\u{202E}{esc}"), "kind": "allow_once"}
+            ]
+        }
+    });
+    match decodificar_valor(msg).expect("permiso") {
+        MensajeRpc::SolicitudPermiso(s) => {
+            let titulo = s.llamada.titulo.expect("titulo");
+            assert_eq!(titulo, "a\u{FFFD}b\u{FFFD}[2Jc");
+            assert_eq!(s.llamada.tipo.as_deref(), Some("ed\u{FFFD}it"));
+            let estado = s.llamada.estado.expect("estado");
+            assert!(estado.len() <= 1024 && !estado.is_empty());
+            assert_eq!(s.opciones[0].nombre, "Allow\u{FFFD}\u{FFFD}");
+        }
+        otro => panic!("esperaba SolicitudPermiso, llegó {otro:?}"),
+    }
+}
