@@ -630,6 +630,25 @@ mod pruebas {
     }
 
     #[test]
+    fn ancestro_rastreado_e_ignorado_que_es_archivo_se_rechaza() {
+        let (_t, repo, cp) = instantanea_con_d_f();
+        std::fs::write(repo.raiz.join("d"), "rastreado").unwrap();
+        g(&repo.raiz, &["add", "--", "d"]);
+        std::fs::write(
+            repo.raiz.join(".git/info/exclude"),
+            "d
+",
+        )
+        .unwrap();
+        let e = repo.restaurar_checkpoint(&cp).unwrap_err();
+        assert!(matches!(e, GitError::ArgumentoInvalido(_)), "{e:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.raiz.join("d")).unwrap(),
+            "rastreado"
+        );
+    }
+
+    #[test]
     fn ancestro_archivo_no_ignorado_se_restaura() {
         let (_t, repo, cp) = instantanea_con_d_f();
         std::fs::write(repo.raiz.join("d"), "nuevo").unwrap();
