@@ -2050,9 +2050,10 @@ fn textos_del_agente_se_sanean_al_decodificar() {
     let opcion = &info.opciones_config[0];
     assert_eq!(opcion.nombre, limpio);
     assert_eq!(opcion.opciones.len(), 2);
+    assert_eq!(opcion.valor_actual.as_deref(), Some("v"));
     for v in &opcion.opciones {
         assert_eq!(v.nombre, limpio);
-        assert_eq!(v.descripcion.as_deref().unwrap_or(limpio), limpio);
+        assert_eq!(v.descripcion.as_deref(), Some(limpio));
     }
 
     let init = decodificar_respuesta_inicializacion(&json!({

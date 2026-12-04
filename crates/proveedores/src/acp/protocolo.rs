@@ -900,7 +900,11 @@ fn opcion_config(valor: &Value) -> Option<OpcionConfig> {
         descripcion: etiqueta(o, "description"),
         categoria: etiqueta(o, "category"),
         tipo: etiqueta(o, "type"),
-        valor_actual: etiqueta(o, "currentValue"),
+        // Es un identificador: si no es válido se descarta en vez de alterarlo.
+        valor_actual: o
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .and_then(id_agente),
         opciones: o
             .get("options")
             .and_then(Value::as_array)
