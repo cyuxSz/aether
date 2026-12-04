@@ -27,6 +27,8 @@
 //! - `respuesta_ambigua`: responde a `session/prompt` con `result` y `error` a la vez.
 //! - `tormenta_y_otra_sesion`: emite el máximo de permisos pendientes y luego uno de
 //!   otra sesión que debe recibir `cancelled`.
+//! - `tormenta_excedida`: emite el máximo de permisos pendientes y uno más de la misma
+//!   sesión, que debe recibir `cancelled`.
 //! - `result_y_salir`: responde a `session/prompt` con `end_turn` y sale de inmediato.
 
 use std::collections::HashMap;
@@ -549,6 +551,16 @@ fn main() {
             }
             emitir_permiso(&mut salida, "p-otra-sesion", "ses_otra");
             exigir_cancelado(&mut lector, "p-otra-sesion");
+            esperar_eof(&mut lector);
+        }
+        "tormenta_excedida" => {
+            let _ = completar_handshake(&mut lector, &mut salida, SESSION_ID_BASE);
+            let _ = leer_prompt(&mut lector, SESSION_ID_BASE);
+            for i in 0..64 {
+                emitir_permiso(&mut salida, &format!("p-{i}"), SESSION_ID_BASE);
+            }
+            emitir_permiso(&mut salida, "p-exceso", SESSION_ID_BASE);
+            exigir_cancelado(&mut lector, "p-exceso");
             esperar_eof(&mut lector);
         }
         "silencio_handshake" => {
