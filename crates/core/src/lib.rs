@@ -1,1 +1,6 @@
-//! Pendiente: se implementa en su lote (ver docs/plan.md).
+//! Núcleo del harness: dominio, orquestador por eventos y almacén SQLite.
+
+pub mod almacen;
+pub mod dominio;
+pub mod ids;
+pub mod orquestador;

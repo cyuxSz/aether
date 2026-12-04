@@ -1,1 +1,11 @@
-//! Pendiente: se implementa en su lote (ver docs/plan.md).
+//! Runner de procesos para CLIs de agentes: stdio en pipe, NDJSON por stdout,
+//! stderr acotado y cancelación con kill del árbol de procesos
+//! (Job Object en Windows, grupo de procesos en Unix).
+
+mod anillo;
+mod arbol;
+mod proceso;
+mod spec;
+
+pub use proceso::{Linea, Proceso, Terminacion, lanzar};
+pub use spec::{CAPACIDAD_STDERR_DEFECTO, Spec};
