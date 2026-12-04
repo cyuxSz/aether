@@ -406,23 +406,33 @@ fn es_caracter_prohibido(c: char) -> bool {
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{206F}'
                 | '\u{FEFF}'
+                | '\u{180E}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
 /// Longitud máxima en bytes de las etiquetas que se muestran al usuario.
 const MAX_BYTES_ETIQUETA: usize = 1024;
 
+/// Longitud máxima en bytes de una ruta mostrada al usuario.
+const MAX_BYTES_RUTA: usize = 4096;
+
 /// Sanea una etiqueta del agente: sustituye caracteres de control o invisibles
 /// por U+FFFD y la acota a `MAX_BYTES_ETIQUETA` bytes en límite de carácter.
 fn texto_visible(valor: &str) -> String {
-    let mut salida = String::with_capacity(valor.len().min(MAX_BYTES_ETIQUETA));
+    texto_visible_acotado(valor, MAX_BYTES_ETIQUETA)
+}
+
+fn texto_visible_acotado(valor: &str, maximo: usize) -> String {
+    let mut salida = String::with_capacity(valor.len().min(maximo));
     for c in valor.chars() {
         let c = if es_caracter_prohibido(c) {
             '\u{FFFD}'
         } else {
             c
         };
-        if salida.len() + c.len_utf8() > MAX_BYTES_ETIQUETA {
+        if salida.len() + c.len_utf8() > maximo {
             break;
         }
         salida.push(c);
@@ -586,7 +596,7 @@ fn ubicaciones(obj: &Map<String, Value>) -> Vec<UbicacionHerramienta> {
                 .filter_map(|u| {
                     let u = u.as_object()?;
                     Some(UbicacionHerramienta {
-                        ruta: u.get("path")?.as_str()?.to_owned(),
+                        ruta: texto_visible_acotado(u.get("path")?.as_str()?, MAX_BYTES_RUTA),
                         linea: u.get("line").and_then(Value::as_u64),
                     })
                 })
@@ -692,7 +702,7 @@ fn actualizacion(params: &Value) -> Result<Option<ActualizacionSesion>, ErrorAcp
                 .unwrap_or_default(),
         ),
         "session_info_update" => DetalleActualizacion::InfoSesion(InfoSesion {
-            titulo: texto_opcional(update, "title"),
+            titulo: texto_opcional(update, "title").map(|t| texto_visible(&t)),
             actualizado_en: texto_opcional(update, "updatedAt"),
         }),
         _ => return Ok(None),

@@ -1238,8 +1238,26 @@ fn identificadores_con_control_o_demasiado_largos_se_rechazan() {
 
     // Caracteres de formato bidi o invisibles.
     for c in [
-        '\u{00AD}', '\u{061C}', '\u{200B}', '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}',
-        '\u{202E}', '\u{2060}', '\u{2064}', '\u{2066}', '\u{2069}', '\u{206F}', '\u{FEFF}',
+        '\u{00AD}',
+        '\u{061C}',
+        '\u{200B}',
+        '\u{200F}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{202A}',
+        '\u{202E}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{206F}',
+        '\u{FEFF}',
+        '\u{180E}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{E0000}',
+        '\u{E0041}',
+        '\u{E007F}',
     ] {
         for caso in [
             solicitud(format!("req{c}1"), "Write".to_string()),

@@ -1732,3 +1732,65 @@ fn decodificar_sanea_etiquetas_del_agente() {
         otro => panic!("esperaba SolicitudPermiso, llegó {otro:?}"),
     }
 }
+
+#[test]
+fn decodificar_sanea_rutas_y_titulo_de_sesion_y_rechaza_caracteres_de_etiqueta() {
+    let esc = char::from(27u8);
+    let larga = "a".repeat(10_000);
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "ses_1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_1",
+                "title": "t\u{E0041}x",
+                "locations": [
+                    {"path": format!("C:/p{esc}[2J\u{202E}x")},
+                    {"path": larga}
+                ]
+            }
+        }
+    });
+    match decodificar_valor(msg).expect("tool_call") {
+        MensajeRpc::ActualizacionSesion(a) => match a.detalle {
+            DetalleActualizacion::LlamadaHerramienta(l) => {
+                assert_eq!(l.titulo.as_deref(), Some("t\u{FFFD}x"));
+                assert_eq!(l.ubicaciones[0].ruta, "C:/p\u{FFFD}[2J\u{FFFD}x");
+                assert_eq!(l.ubicaciones[1].ruta.len(), 4096);
+            }
+            otro => panic!("esperaba LlamadaHerramienta, llegó {otro:?}"),
+        },
+        otro => panic!("esperaba ActualizacionSesion, llegó {otro:?}"),
+    }
+
+    let info = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "ses_1",
+            "update": {"sessionUpdate": "session_info_update", "title": format!("a{esc}b\u{202E}")}
+        }
+    });
+    match decodificar_valor(info).expect("info") {
+        MensajeRpc::ActualizacionSesion(a) => match a.detalle {
+            DetalleActualizacion::InfoSesion(i) => {
+                assert_eq!(i.titulo.as_deref(), Some("a\u{FFFD}b\u{FFFD}"));
+            }
+            otro => panic!("esperaba InfoSesion, llegó {otro:?}"),
+        },
+        otro => panic!("esperaba ActualizacionSesion, llegó {otro:?}"),
+    }
+
+    let id_malo = json!({
+        "jsonrpc": "2.0",
+        "id": "r\u{E0041}1",
+        "method": "fs/read_text_file",
+        "params": {}
+    });
+    assert!(matches!(
+        decodificar_valor(id_malo),
+        Err(ErrorAcp::Protocolo(_))
+    ));
+}
