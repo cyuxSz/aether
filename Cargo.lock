@@ -22,6 +22,19 @@ name = "aether-git"
 version = "0.1.0"
 
 [[package]]
+name = "aether-motor"
+version = "0.1.0"
+dependencies = [
+ "aether-core",
+ "aether-procesos",
+ "aether-proveedores",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "aether-procesos"
 version = "0.1.0"
 dependencies = [

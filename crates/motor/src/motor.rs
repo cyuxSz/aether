@@ -1,0 +1,520 @@
+//! Coordinación entre `SesionAgente` y `Almacen` para un hilo.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use aether_core::almacen::Almacen;
+use aether_core::dominio::{EstadoAprobacion, EstadoTurno, Instante};
+use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
+use aether_core::orquestador::{Comando, ErrorDecision};
+use aether_procesos::Terminacion;
+use aether_proveedores::ModoEnvio;
+use aether_proveedores::agente::{
+    ConfigAgente, DecisionAgente, EventoAgente, IdAprobacion, OpcionesAprobacion, RazonFinTurno,
+    SesionAgente,
+};
+
+use crate::error::ErrorMotor;
+
+/// Evento emitido por `MotorHilo` tras sincronizar la sesión del agente con el almacén.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventoMotor {
+    /// Evento del agente reenviado para consumo en vivo.
+    Agente(EventoAgente),
+    /// Solicitud de aprobación ya registrada en el almacén con su identificador de dominio.
+    AprobacionSolicitada {
+        aprobacion: AprobacionId,
+        turno: TurnoId,
+        herramienta: String,
+        descripcion: String,
+        opciones: OpcionesAprobacion,
+    },
+    /// Cierre del turno ya reflejado en el almacén.
+    TurnoFinalizado {
+        turno: TurnoId,
+        estado: EstadoTurno,
+        razon: RazonFinTurno,
+        mensaje_error: Option<String>,
+    },
+    /// El subproceso terminó sin `FinTurno` y el turno activo se cerró como fallido.
+    TurnoAbortadoPorCaida { turno: TurnoId },
+}
+
+/// Solicitud de aprobación recibida mientras otra sigue pendiente en el almacén.
+struct SolicitudEnEspera {
+    id: IdAprobacion,
+    herramienta: String,
+    descripcion: String,
+    opciones: OpcionesAprobacion,
+}
+
+/// Forma en que se cierra un turno en el almacén.
+#[derive(Clone, Copy)]
+enum Cierre {
+    Exito,
+    Fallo,
+    Cancelado,
+}
+
+/// Motor que conecta una `SesionAgente` con el `Almacen` compartido para un hilo.
+pub struct MotorHilo {
+    almacen: Arc<Mutex<Almacen>>,
+    hilo: HiloId,
+    sesion: SesionAgente,
+    turno: Option<TurnoId>,
+    /// Texto parcial del asistente aún no persistido.
+    bufer_texto: String,
+    a_agente: HashMap<AprobacionId, IdAprobacion>,
+    a_dominio: HashMap<IdAprobacion, AprobacionId>,
+    aprobaciones_en_espera: VecDeque<SolicitudEnEspera>,
+    /// Eventos ya procesados que se entregan antes de leer de la sesión.
+    salida: VecDeque<EventoMotor>,
+}
+
+/// Ejecuta `f` con el almacén bloqueado; el guard no sale de esta función síncrona.
+fn con_almacen<T>(
+    almacen: &Mutex<Almacen>,
+    f: impl FnOnce(&mut Almacen) -> Result<T, ErrorMotor>,
+) -> Result<T, ErrorMotor> {
+    let mut guard = almacen
+        .lock()
+        .map_err(|_| ErrorMotor::EstadoInvalido("el almacén quedó envenenado".to_owned()))?;
+    f(&mut guard)
+}
+
+/// Persiste el texto acumulado si tiene contenido y el turno sigue corriendo.
+fn volcar_texto(almacen: &mut Almacen, turno: TurnoId, texto: String) -> Result<(), ErrorMotor> {
+    if texto.trim().is_empty() {
+        return Ok(());
+    }
+    let corriendo = almacen.estado().turno(turno).map(|t| t.estado) == Some(EstadoTurno::Corriendo);
+    if corriendo {
+        almacen.ejecutar(
+            Comando::AgregarSalidaAsistente {
+                id: MensajeId::nuevo(),
+                turno,
+                contenido: texto,
+            },
+            Instante::ahora(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Comprueba que el hilo exista y no tenga un turno activo.
+fn validar_hilo(almacen: &Mutex<Almacen>, hilo: HiloId) -> Result<(), ErrorMotor> {
+    con_almacen(almacen, |a| {
+        if a.estado().hilo(hilo).is_none() {
+            return Err(ErrorDecision::HiloNoExiste(hilo).into());
+        }
+        if a.estado().turno_activo(hilo).is_some() {
+            return Err(ErrorMotor::EstadoInvalido(format!(
+                "el hilo {hilo} ya tiene un turno activo"
+            )));
+        }
+        Ok(())
+    })
+}
+
+impl MotorHilo {
+    fn nuevo(almacen: Arc<Mutex<Almacen>>, hilo: HiloId, sesion: SesionAgente) -> Self {
+        Self {
+            almacen,
+            hilo,
+            sesion,
+            turno: None,
+            bufer_texto: String::new(),
+            a_agente: HashMap::new(),
+            a_dominio: HashMap::new(),
+            aprobaciones_en_espera: VecDeque::new(),
+            salida: VecDeque::new(),
+        }
+    }
+
+    /// Crea un hilo nuevo en el almacén e inicia su sesión de agente.
+    pub async fn crear_e_iniciar(
+        almacen: Arc<Mutex<Almacen>>,
+        proyecto: ProyectoId,
+        titulo: impl Into<String>,
+        proveedor: impl Into<String>,
+        config: ConfigAgente,
+    ) -> Result<Self, ErrorMotor> {
+        let titulo = titulo.into();
+        let proveedor = proveedor.into();
+        con_almacen(&almacen, |a| {
+            if a.estado().proyecto(proyecto).is_none() {
+                return Err(ErrorDecision::ProyectoNoExiste(proyecto).into());
+            }
+            if titulo.trim().is_empty() {
+                return Err(ErrorDecision::NombreVacio { campo: "titulo" }.into());
+            }
+            if proveedor.trim().is_empty() {
+                return Err(ErrorDecision::NombreVacio { campo: "proveedor" }.into());
+            }
+            Ok(())
+        })?;
+
+        let mut sesion = SesionAgente::iniciar(config).await?;
+        let hilo = HiloId::nuevo();
+        let creado = con_almacen(&almacen, |a| {
+            a.ejecutar(
+                Comando::CrearHilo {
+                    id: hilo,
+                    proyecto,
+                    titulo,
+                    proveedor,
+                },
+                Instante::ahora(),
+            )?;
+            Ok(())
+        });
+        if let Err(e) = creado {
+            let _ = sesion.cancelar().await;
+            return Err(e);
+        }
+        Ok(Self::nuevo(almacen, hilo, sesion))
+    }
+
+    /// Inicia una sesión de agente vinculada a un hilo ya existente en el almacén.
+    pub async fn iniciar(
+        almacen: Arc<Mutex<Almacen>>,
+        hilo: HiloId,
+        config: ConfigAgente,
+    ) -> Result<Self, ErrorMotor> {
+        validar_hilo(&almacen, hilo)?;
+        let mut sesion = SesionAgente::iniciar(config).await?;
+        // El hilo pudo cambiar mientras arrancaba el subproceso.
+        if let Err(e) = validar_hilo(&almacen, hilo) {
+            let _ = sesion.cancelar().await;
+            return Err(e);
+        }
+        Ok(Self::nuevo(almacen, hilo, sesion))
+    }
+
+    /// Vincula una `SesionAgente` ya iniciada a un hilo existente en el almacén.
+    pub fn desde_sesion(
+        almacen: Arc<Mutex<Almacen>>,
+        hilo: HiloId,
+        sesion: SesionAgente,
+    ) -> Result<Self, ErrorMotor> {
+        validar_hilo(&almacen, hilo)?;
+        Ok(Self::nuevo(almacen, hilo, sesion))
+    }
+
+    /// Registra el mensaje del usuario, inicia el turno en el almacén y lo envía a la sesión.
+    pub async fn enviar_mensaje(
+        &mut self,
+        contenido: impl Into<String>,
+    ) -> Result<TurnoId, ErrorMotor> {
+        let contenido = contenido.into();
+        let hilo = self.hilo;
+        let turno = TurnoId::nuevo();
+        let sesion_ocupada = self.sesion.turno_activo();
+        let turno_local = self.turno.is_some();
+        con_almacen(&self.almacen, |a| {
+            if turno_local || a.estado().turno_activo(hilo).is_some() {
+                return Err(ErrorDecision::TurnoActivoEnHilo(hilo).into());
+            }
+            if sesion_ocupada {
+                return Err(ErrorMotor::EstadoInvalido(
+                    "la sesión aún no terminó el turno anterior".to_owned(),
+                ));
+            }
+            let ahora = Instante::ahora();
+            a.ejecutar(
+                Comando::EnviarMensajeUsuario {
+                    id: MensajeId::nuevo(),
+                    hilo,
+                    contenido: contenido.clone(),
+                },
+                ahora,
+            )?;
+            a.ejecutar(Comando::IniciarTurno { id: turno, hilo }, ahora)?;
+            Ok(())
+        })?;
+        self.turno = Some(turno);
+
+        if let Err(e) = self
+            .sesion
+            .enviar_mensaje(contenido, ModoEnvio::Seguir)
+            .await
+        {
+            let _ = self.cerrar_turno(Cierre::Fallo);
+            return Err(ErrorMotor::Agente(e));
+        }
+        Ok(turno)
+    }
+
+    /// Lee el siguiente evento de la sesión, lo aplica en el almacén y lo entrega al llamador.
+    pub async fn siguiente_evento(&mut self) -> Result<Option<EventoMotor>, ErrorMotor> {
+        if let Some(ev) = self.salida.pop_front() {
+            return Ok(Some(ev));
+        }
+        match self.sesion.siguiente_evento().await {
+            Ok(Some(ev)) => self.procesar(ev).map(Some),
+            Ok(None) => match self.turno {
+                Some(turno) => {
+                    self.cerrar_turno(Cierre::Fallo)?;
+                    Ok(Some(EventoMotor::TurnoAbortadoPorCaida { turno }))
+                }
+                None => Ok(None),
+            },
+            Err(e) => {
+                if self.turno.is_some() {
+                    self.cerrar_turno(Cierre::Fallo)?;
+                }
+                Err(ErrorMotor::Agente(e))
+            }
+        }
+    }
+
+    /// Aplica un evento del agente al almacén y devuelve el evento a entregar.
+    fn procesar(&mut self, evento: EventoAgente) -> Result<EventoMotor, ErrorMotor> {
+        let Some(turno) = self.turno else {
+            return Ok(EventoMotor::Agente(evento));
+        };
+        match evento {
+            EventoAgente::TextoParcial { ref texto } => {
+                self.bufer_texto.push_str(texto);
+            }
+            EventoAgente::MensajeCompleto { ref texto } => {
+                let pendiente = std::mem::take(&mut self.bufer_texto);
+                con_almacen(&self.almacen, |a| {
+                    volcar_texto(a, turno, pendiente)?;
+                    volcar_texto(a, turno, texto.clone())
+                })?;
+            }
+            EventoAgente::SolicitudAprobacion {
+                id,
+                herramienta,
+                descripcion,
+                opciones,
+            } => {
+                let solicitud = SolicitudEnEspera {
+                    id,
+                    herramienta,
+                    descripcion,
+                    opciones,
+                };
+                if !self.a_agente.is_empty() {
+                    let reenviado = EventoAgente::SolicitudAprobacion {
+                        id: solicitud.id.clone(),
+                        herramienta: solicitud.herramienta.clone(),
+                        descripcion: solicitud.descripcion.clone(),
+                        opciones: solicitud.opciones,
+                    };
+                    self.aprobaciones_en_espera.push_back(solicitud);
+                    return Ok(EventoMotor::Agente(reenviado));
+                }
+                return self.registrar_aprobacion(turno, solicitud);
+            }
+            EventoAgente::FinTurno {
+                ref razon,
+                ref mensaje_error,
+            } => {
+                let cierre = match razon {
+                    RazonFinTurno::Completado => Cierre::Exito,
+                    RazonFinTurno::Cancelado => Cierre::Cancelado,
+                    _ => Cierre::Fallo,
+                };
+                let estado = self.cerrar_turno(cierre)?;
+                return Ok(EventoMotor::TurnoFinalizado {
+                    turno,
+                    estado,
+                    razon: razon.clone(),
+                    mensaje_error: mensaje_error.clone(),
+                });
+            }
+            _ => {}
+        }
+        Ok(EventoMotor::Agente(evento))
+    }
+
+    /// Registra `PedirAprobacion` y guarda el mapeo entre ambos identificadores.
+    fn registrar_aprobacion(
+        &mut self,
+        turno: TurnoId,
+        solicitud: SolicitudEnEspera,
+    ) -> Result<EventoMotor, ErrorMotor> {
+        let descripcion = if !solicitud.descripcion.trim().is_empty() {
+            solicitud.descripcion.clone()
+        } else if !solicitud.herramienta.trim().is_empty() {
+            solicitud.herramienta.clone()
+        } else {
+            "solicitud de aprobación".to_owned()
+        };
+        let aprobacion = AprobacionId::nuevo();
+        let pendiente = std::mem::take(&mut self.bufer_texto);
+        con_almacen(&self.almacen, |a| {
+            volcar_texto(a, turno, pendiente)?;
+            a.ejecutar(
+                Comando::PedirAprobacion {
+                    id: aprobacion,
+                    turno,
+                    descripcion: descripcion.clone(),
+                },
+                Instante::ahora(),
+            )?;
+            Ok(())
+        })?;
+        self.a_agente.insert(aprobacion, solicitud.id.clone());
+        self.a_dominio.insert(solicitud.id, aprobacion);
+        Ok(EventoMotor::AprobacionSolicitada {
+            aprobacion,
+            turno,
+            herramienta: solicitud.herramienta,
+            descripcion,
+            opciones: solicitud.opciones,
+        })
+    }
+
+    /// Responde a una solicitud de aprobación pendiente y la resuelve en el almacén.
+    pub async fn resolver_aprobacion(
+        &mut self,
+        aprobacion: AprobacionId,
+        decision: DecisionAgente,
+    ) -> Result<(), ErrorMotor> {
+        let Some(id_agente) = self.a_agente.get(&aprobacion).cloned() else {
+            return con_almacen(&self.almacen, |a| {
+                match a.estado().aprobacion(aprobacion).map(|x| x.estado) {
+                    None => Err(ErrorDecision::AprobacionNoExiste(aprobacion).into()),
+                    Some(EstadoAprobacion::Pendiente) => Err(ErrorMotor::EstadoInvalido(format!(
+                        "la aprobación {aprobacion} no está gestionada por este motor"
+                    ))),
+                    Some(_) => Err(ErrorDecision::AprobacionYaResuelta(aprobacion).into()),
+                }
+            });
+        };
+        let aprobada = !matches!(decision, DecisionAgente::Denegar { .. });
+        // Si la sesión rechaza la opción, la solicitud queda intacta para reintentar.
+        self.sesion
+            .responder_aprobacion(&id_agente, decision)
+            .await?;
+
+        self.a_agente.remove(&aprobacion);
+        self.a_dominio.remove(&id_agente);
+        con_almacen(&self.almacen, |a| {
+            a.ejecutar(
+                Comando::ResolverAprobacion {
+                    id: aprobacion,
+                    aprobada,
+                },
+                Instante::ahora(),
+            )?;
+            Ok(())
+        })?;
+
+        if let (Some(turno), Some(siguiente)) =
+            (self.turno, self.aprobaciones_en_espera.pop_front())
+        {
+            let ev = self.registrar_aprobacion(turno, siguiente)?;
+            self.salida.push_back(ev);
+        }
+        Ok(())
+    }
+
+    /// Interrumpe el turno activo en la sesión y cancela el turno en el almacén.
+    pub async fn interrumpir_turno(&mut self) -> Result<(), ErrorMotor> {
+        if self.turno.is_none() {
+            return Err(ErrorMotor::EstadoInvalido(
+                "no hay un turno activo que interrumpir".to_owned(),
+            ));
+        }
+        self.sesion.interrumpir_turno().await?;
+        self.cerrar_turno(Cierre::Cancelado)?;
+        Ok(())
+    }
+
+    /// Cancela forzosamente la sesión y cualquier turno activo en el almacén.
+    pub async fn cancelar(&mut self) -> Result<Terminacion, ErrorMotor> {
+        let terminacion = self.sesion.cancelar().await;
+        let cierre = self.cerrar_si_activo();
+        let terminacion = terminacion?;
+        cierre?;
+        Ok(terminacion)
+    }
+
+    /// Cierra ordenadamente la sesión asegurando que no queden turnos colgados.
+    pub async fn cerrar(&mut self) -> Result<Terminacion, ErrorMotor> {
+        let terminacion = self.sesion.cerrar().await;
+        let cierre = self.cerrar_si_activo();
+        let terminacion = terminacion?;
+        cierre?;
+        Ok(terminacion)
+    }
+
+    fn cerrar_si_activo(&mut self) -> Result<(), ErrorMotor> {
+        if self.turno.is_some() {
+            self.cerrar_turno(Cierre::Cancelado)?;
+        }
+        Ok(())
+    }
+
+    /// Cierra el turno activo en el almacén y limpia el estado local, aunque el almacén falle.
+    fn cerrar_turno(&mut self, cierre: Cierre) -> Result<EstadoTurno, ErrorMotor> {
+        let Some(turno) = self.turno.take() else {
+            return Err(ErrorMotor::EstadoInvalido(
+                "no hay un turno activo".to_owned(),
+            ));
+        };
+        let texto = std::mem::take(&mut self.bufer_texto);
+        let aprobaciones: Vec<AprobacionId> = self.a_agente.keys().copied().collect();
+        self.a_agente.clear();
+        self.a_dominio.clear();
+        self.aprobaciones_en_espera.clear();
+        self.salida
+            .retain(|ev| !matches!(ev, EventoMotor::AprobacionSolicitada { .. }));
+
+        con_almacen(&self.almacen, |a| {
+            let ahora = Instante::ahora();
+            // El turno solo admite texto o cierre exitoso estando en `Corriendo`.
+            for id in aprobaciones {
+                let pendiente = a.estado().aprobacion(id).map(|x| x.estado)
+                    == Some(EstadoAprobacion::Pendiente);
+                if pendiente {
+                    a.ejecutar(
+                        Comando::ResolverAprobacion {
+                            id,
+                            aprobada: false,
+                        },
+                        ahora,
+                    )?;
+                }
+            }
+            volcar_texto(a, turno, texto)?;
+            let comando = match cierre {
+                Cierre::Exito => Comando::TerminarTurno { turno, exito: true },
+                Cierre::Fallo => Comando::TerminarTurno {
+                    turno,
+                    exito: false,
+                },
+                Cierre::Cancelado => Comando::CancelarTurno { turno },
+            };
+            a.ejecutar(comando, ahora)?;
+            a.estado()
+                .turno(turno)
+                .map(|t| t.estado)
+                .ok_or_else(|| ErrorMotor::EstadoInvalido(format!("el turno {turno} no existe")))
+        })
+    }
+
+    /// Identificador del hilo gestionado por este motor.
+    pub fn hilo_id(&self) -> HiloId {
+        self.hilo
+    }
+
+    /// Identificador del turno activo gestionado por el motor, si existe.
+    pub fn turno_activo(&self) -> Option<TurnoId> {
+        self.turno
+    }
+
+    /// Identificador de sesión reportado por el proveedor, si ya está disponible.
+    pub fn session_id(&self) -> Option<&str> {
+        self.sesion.session_id()
+    }
+
+    /// Cantidad de aprobaciones pendientes conocidas por el motor.
+    pub fn aprobaciones_pendientes(&self) -> usize {
+        self.a_agente.len() + self.aprobaciones_en_espera.len()
+    }
+}
