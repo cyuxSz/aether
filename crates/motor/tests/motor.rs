@@ -1434,3 +1434,33 @@ async fn almacen_accesible_concurrentemente_durante_espera_de_sesion() {
 
     let _ = con_limite(motor.cancelar()).await.expect("cancelar terco");
 }
+
+// Un fallo del almacén al cerrar no debe perder el turno activo del motor.
+#[tokio::test]
+async fn fallo_del_almacen_al_cerrar_conserva_el_turno_activo() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let mut motor = con_limite(MotorHilo::crear_e_iniciar(
+        Arc::clone(&almacen),
+        proyecto,
+        "Fallo de cierre",
+        "claude",
+        config_claude_terco(Duration::from_millis(150)),
+    ))
+    .await
+    .expect("crear e iniciar");
+    let turno = con_limite(motor.enviar_mensaje("trabaja"))
+        .await
+        .expect("enviar");
+
+    // Envenena el mutex para que el cierre en el almacén falle.
+    let envenenador = Arc::clone(&almacen);
+    let _ = std::thread::spawn(move || {
+        let _guard = envenenador.lock().expect("lock");
+        panic!("envenenar el almacén");
+    })
+    .join();
+
+    let res = con_limite(motor.cancelar()).await;
+    assert!(matches!(res, Err(ErrorMotor::EstadoInvalido(_))));
+    assert_eq!(motor.turno_activo(), Some(turno));
+}

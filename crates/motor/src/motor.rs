@@ -57,6 +57,10 @@ enum Cierre {
 }
 
 /// Motor que conecta una `SesionAgente` con el `Almacen` compartido para un hilo.
+///
+/// Debe existir como máximo un `MotorHilo` activo por hilo. El motor valida el
+/// estado del hilo al vincularse, pero no impide que otro motor se cree sobre el
+/// mismo hilo; esa exclusividad debe garantizarla quien los crea.
 pub struct MotorHilo {
     almacen: Arc<Mutex<Almacen>>,
     hilo: HiloId,
@@ -83,8 +87,16 @@ fn con_almacen<T>(
 }
 
 /// Persiste el texto acumulado si tiene contenido y el turno sigue corriendo.
-fn volcar_texto(almacen: &mut Almacen, turno: TurnoId, texto: String) -> Result<(), ErrorMotor> {
+///
+/// El texto solo se consume cuando queda confirmado (o es solo espacios); si el
+/// turno no está en `Corriendo` se conserva para volcarlo más adelante.
+fn volcar_texto(
+    almacen: &mut Almacen,
+    turno: TurnoId,
+    texto: &mut String,
+) -> Result<(), ErrorMotor> {
     if texto.trim().is_empty() {
+        texto.clear();
         return Ok(());
     }
     let corriendo = almacen.estado().turno(turno).map(|t| t.estado) == Some(EstadoTurno::Corriendo);
@@ -93,10 +105,11 @@ fn volcar_texto(almacen: &mut Almacen, turno: TurnoId, texto: String) -> Result<
             Comando::AgregarSalidaAsistente {
                 id: MensajeId::nuevo(),
                 turno,
-                contenido: texto,
+                contenido: texto.clone(),
             },
             Instante::ahora(),
         )?;
+        texto.clear();
     }
     Ok(())
 }
@@ -239,7 +252,8 @@ impl MotorHilo {
             .enviar_mensaje(contenido, ModoEnvio::Seguir)
             .await
         {
-            let _ = self.cerrar_turno(Cierre::Fallo);
+            // Si el cierre falla, el turno sigue activo y se informa ese error.
+            self.cerrar_turno(Cierre::Fallo)?;
             return Err(ErrorMotor::Agente(e));
         }
         Ok(turno)
@@ -278,11 +292,16 @@ impl MotorHilo {
                 self.bufer_texto.push_str(texto);
             }
             EventoAgente::MensajeCompleto { ref texto } => {
-                let pendiente = std::mem::take(&mut self.bufer_texto);
+                let mut nuevo = texto.clone();
                 con_almacen(&self.almacen, |a| {
-                    volcar_texto(a, turno, pendiente)?;
-                    volcar_texto(a, turno, texto.clone())
+                    volcar_texto(a, turno, &mut self.bufer_texto)?;
+                    if self.bufer_texto.is_empty() {
+                        volcar_texto(a, turno, &mut nuevo)?;
+                    }
+                    Ok(())
                 })?;
+                // Lo que no pudo persistirse (turno sin correr) espera su momento.
+                self.bufer_texto.push_str(&nuevo);
             }
             EventoAgente::SolicitudAprobacion {
                 id,
@@ -344,9 +363,8 @@ impl MotorHilo {
             "solicitud de aprobación".to_owned()
         };
         let aprobacion = AprobacionId::nuevo();
-        let pendiente = std::mem::take(&mut self.bufer_texto);
         con_almacen(&self.almacen, |a| {
-            volcar_texto(a, turno, pendiente)?;
+            volcar_texto(a, turno, &mut self.bufer_texto)?;
             a.ejecutar(
                 Comando::PedirAprobacion {
                     id: aprobacion,
@@ -385,14 +403,15 @@ impl MotorHilo {
                 }
             });
         };
-        let aprobada = !matches!(decision, DecisionAgente::Denegar { .. });
+        let aprobada = match &decision {
+            DecisionAgente::Permitir | DecisionAgente::PermitirSiempre => true,
+            DecisionAgente::Denegar { .. } => false,
+        };
         // Si la sesión rechaza la opción, la solicitud queda intacta para reintentar.
         self.sesion
             .responder_aprobacion(&id_agente, decision)
             .await?;
 
-        self.a_agente.remove(&aprobacion);
-        self.a_dominio.remove(&id_agente);
         con_almacen(&self.almacen, |a| {
             a.ejecutar(
                 Comando::ResolverAprobacion {
@@ -403,6 +422,8 @@ impl MotorHilo {
             )?;
             Ok(())
         })?;
+        self.a_agente.remove(&aprobacion);
+        self.a_dominio.remove(&id_agente);
 
         if let (Some(turno), Some(siguiente)) =
             (self.turno, self.aprobaciones_en_espera.pop_front())
@@ -450,24 +471,21 @@ impl MotorHilo {
         Ok(())
     }
 
-    /// Cierra el turno activo en el almacén y limpia el estado local, aunque el almacén falle.
+    /// Cierra el turno activo en el almacén.
+    ///
+    /// El estado local solo se limpia cuando el cierre queda confirmado; si el
+    /// almacén falla, el turno sigue activo y la operación puede reintentarse.
     fn cerrar_turno(&mut self, cierre: Cierre) -> Result<EstadoTurno, ErrorMotor> {
-        let Some(turno) = self.turno.take() else {
+        let Some(turno) = self.turno else {
             return Err(ErrorMotor::EstadoInvalido(
                 "no hay un turno activo".to_owned(),
             ));
         };
-        let texto = std::mem::take(&mut self.bufer_texto);
         let aprobaciones: Vec<AprobacionId> = self.a_agente.keys().copied().collect();
-        self.a_agente.clear();
-        self.a_dominio.clear();
-        self.aprobaciones_en_espera.clear();
-        self.salida
-            .retain(|ev| !matches!(ev, EventoMotor::AprobacionSolicitada { .. }));
 
-        con_almacen(&self.almacen, |a| {
+        let estado = con_almacen(&self.almacen, |a| {
             let ahora = Instante::ahora();
-            // El turno solo admite texto o cierre exitoso estando en `Corriendo`.
+            // Con aprobaciones pendientes el turno no admite texto ni cierre exitoso.
             for id in aprobaciones {
                 let pendiente = a.estado().aprobacion(id).map(|x| x.estado)
                     == Some(EstadoAprobacion::Pendiente);
@@ -481,7 +499,7 @@ impl MotorHilo {
                     )?;
                 }
             }
-            volcar_texto(a, turno, texto)?;
+            volcar_texto(a, turno, &mut self.bufer_texto)?;
             let comando = match cierre {
                 Cierre::Exito => Comando::TerminarTurno { turno, exito: true },
                 Cierre::Fallo => Comando::TerminarTurno {
@@ -495,7 +513,16 @@ impl MotorHilo {
                 .turno(turno)
                 .map(|t| t.estado)
                 .ok_or_else(|| ErrorMotor::EstadoInvalido(format!("el turno {turno} no existe")))
-        })
+        })?;
+
+        self.turno = None;
+        self.bufer_texto.clear();
+        self.a_agente.clear();
+        self.a_dominio.clear();
+        self.aprobaciones_en_espera.clear();
+        self.salida
+            .retain(|ev| !matches!(ev, EventoMotor::AprobacionSolicitada { .. }));
+        Ok(estado)
     }
 
     /// Identificador del hilo gestionado por este motor.
