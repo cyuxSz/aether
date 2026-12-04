@@ -18,4 +18,10 @@ pub enum GitError {
     /// Salida de git que no se pudo interpretar.
     #[error("salida de git no interpretable: {0}")]
     Salida(String),
+    /// La restauración falló a medias; el estado previo está en el checkpoint de seguridad.
+    #[error("restauración fallida ({causa}); el estado previo está en {referencia}")]
+    RestauracionFallida {
+        referencia: String,
+        causa: Box<GitError>,
+    },
 }

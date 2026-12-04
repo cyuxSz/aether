@@ -153,15 +153,16 @@ impl Repo {
     /// ignorados que no estaban. No toca HEAD, ramas ni el índice del usuario.
     ///
     /// Atención: es destructivo. Borra los archivos no ignorados creados después de la
-    /// instantánea (los no rastreados y no ignorados se pierden sin posibilidad de
-    /// recuperarlos). Es obligatorio guardar antes un checkpoint del estado actual, y además
-    /// el llamador debe obtener la confirmación del usuario: son dos requisitos distintos y
-    /// ninguno sustituye al otro.
+    /// instantánea y sobrescribe los modificados. Antes de tocar nada guarda un checkpoint
+    /// de seguridad del estado actual (en el mismo hilo) y lo devuelve: restaurarlo deshace
+    /// esta restauración. El llamador sigue obligado a obtener la confirmación del usuario y a
+    /// garantizar que ningún agente escribe en el árbol mientras dura la restauración.
     ///
     /// Si una ruta de archivo de la instantánea es hoy un directorio con contenido que la
     /// restauración no borraría (ignorados, repos anidados), falla con `ArgumentoInvalido` sin
-    /// haber borrado nada.
-    pub fn restaurar_checkpoint(&self, cp: &Checkpoint) -> Result<(), GitError> {
+    /// haber borrado nada ni crear el checkpoint de seguridad. Si falla ya con el árbol en
+    /// marcha, devuelve `RestauracionFallida` con la referencia del checkpoint de seguridad.
+    pub fn restaurar_checkpoint(&self, cp: &Checkpoint) -> Result<Checkpoint, GitError> {
         if cp.commit.is_empty() || !cp.commit.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(GitError::ArgumentoInvalido(format!(
                 "commit de checkpoint {:?} no válido",
@@ -200,11 +201,22 @@ impl Repo {
             }
         }
         self.rechazar_colisiones(&indice, &sobran)?;
-        for rel in sobran {
-            self.borrar_relativo(Path::new(rel))?;
+        // Ya se sabe que se restaura: guarda el estado actual antes de tocar nada.
+        let seguridad = self.guardar_checkpoint(&cp.hilo)?;
+        let aplicar = || -> Result<(), GitError> {
+            for rel in &sobran {
+                self.borrar_relativo(Path::new(rel))?;
+            }
+            git_con_indice(&self.raiz, i, &args!["checkout-index", "-a", "-f"])?;
+            Ok(())
+        };
+        match aplicar() {
+            Ok(()) => Ok(seguridad),
+            Err(causa) => Err(GitError::RestauracionFallida {
+                referencia: seguridad.referencia,
+                causa: Box::new(causa),
+            }),
         }
-        git_con_indice(&self.raiz, i, &args!["checkout-index", "-a", "-f"])?;
-        Ok(())
     }
 
     /// Falla si el checkout forzado destruiría datos ajenos a la restauración:
@@ -561,7 +573,7 @@ mod pruebas {
         crear_enlace_dir(&repo.raiz.join("d"), &fuera);
         let r = repo.restaurar_checkpoint(&cp);
         assert!(
-            matches!(r, Err(GitError::ArgumentoInvalido(_)) | Ok(())),
+            matches!(r, Err(GitError::ArgumentoInvalido(_)) | Ok(_)),
             "{r:?}"
         );
         assert_eq!(std::fs::read_to_string(fuera.join("x")).unwrap(), "v");

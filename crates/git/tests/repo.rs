@@ -349,6 +349,42 @@ fn restaurar_checkpoint_devuelve_el_arbol_de_trabajo() {
 }
 
 #[test]
+fn restaurar_devuelve_checkpoint_de_seguridad_que_deshace_la_restauracion() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let cp = repo.guardar_checkpoint("h").unwrap();
+
+    fs::write(raiz.join("a.txt"), "cambiado").unwrap();
+    fs::write(raiz.join("nuevo.txt"), "no rastreado").unwrap();
+
+    let seguridad = repo.restaurar_checkpoint(&cp).unwrap();
+    assert!(!raiz.join("nuevo.txt").exists());
+    assert_ne!(leer(&raiz.join("a.txt")), "cambiado");
+    assert_eq!(repo.listar_checkpoints("h").unwrap().len(), 2);
+    assert!(seguridad.numero > cp.numero);
+
+    // El contenido del checkpoint de seguridad es el estado previo.
+    let contenido = git(&raiz, &["show", &format!("{}:nuevo.txt", seguridad.commit)]);
+    assert_eq!(contenido, "no rastreado");
+
+    repo.restaurar_checkpoint(&seguridad).unwrap();
+    assert_eq!(leer(&raiz.join("a.txt")), "cambiado");
+    assert_eq!(leer(&raiz.join("nuevo.txt")), "no rastreado");
+}
+
+#[test]
+fn restaurar_rechazada_no_crea_checkpoint_de_seguridad() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    let cp = repo.guardar_checkpoint("h").unwrap();
+    fs::create_dir(raiz.join("vendor")).unwrap();
+    git(&raiz.join("vendor"), &["init", "-q"]);
+    fs::write(raiz.join("vendor/x"), "x").unwrap();
+    assert!(repo.restaurar_checkpoint(&cp).is_err());
+    assert_eq!(repo.listar_checkpoints("h").unwrap().len(), 1);
+}
+
+#[test]
 fn checkpoint_en_worktree_de_hilo() {
     let (tmp, raiz) = repo_temporal();
     let repo = Repo::abrir(&raiz).unwrap();
