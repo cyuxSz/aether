@@ -364,3 +364,28 @@ async fn residuales_mueren_al_cosechar_al_hijo() {
     );
     drop(p);
 }
+
+#[tokio::test]
+async fn linea_mas_larga_que_el_tope_se_descarta_y_la_lectura_continua() {
+    let mut p = lanzar(spec(&["larga", "100000"]).max_bytes_linea(1024)).expect("lanzar");
+    assert_eq!(siguiente_json(&mut p).await, json!({"a": 1}));
+    match con_limite(p.siguiente_linea()).await {
+        Some(Linea::Truncada { bytes }) => assert!(bytes >= 100_000, "bytes = {bytes}"),
+        otra => panic!("se esperaba línea truncada, llegó {otra:?}"),
+    }
+    assert_eq!(siguiente_json(&mut p).await, json!({"b": 2}));
+    assert!(con_limite(p.siguiente_linea()).await.is_none());
+    con_limite(p.esperar()).await.expect("esperar");
+}
+
+#[tokio::test]
+async fn linea_dentro_del_tope_no_se_trunca() {
+    let mut p = lanzar(spec(&["larga", "500"]).max_bytes_linea(1024)).expect("lanzar");
+    assert_eq!(siguiente_json(&mut p).await, json!({"a": 1}));
+    match con_limite(p.siguiente_linea()).await {
+        Some(Linea::Cruda(s)) => assert_eq!(s.len(), 500),
+        otra => panic!("se esperaba línea cruda, llegó {otra:?}"),
+    }
+    assert_eq!(siguiente_json(&mut p).await, json!({"b": 2}));
+    con_limite(p.esperar()).await.expect("esperar");
+}

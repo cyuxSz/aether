@@ -324,6 +324,26 @@ fn texto(v: &Value, clave: &str) -> Option<String> {
     v.get(clave).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Longitud máxima en bytes de los identificadores que vienen del subproceso.
+const MAX_LONGITUD_IDENTIFICADOR: usize = 256;
+
+/// Rechaza (fail-closed) identificadores del subproceso con caracteres de
+/// control o demasiado largos, para que no inyecten secuencias en logs o
+/// terminal al interpolarse en mensajes de error.
+fn identificador_seguro(campo: &str, valor: String) -> Result<String, ErrorClaude> {
+    if valor.len() > MAX_LONGITUD_IDENTIFICADOR {
+        return Err(ErrorClaude::Protocolo(format!(
+            "{campo} demasiado largo (máximo {MAX_LONGITUD_IDENTIFICADOR} bytes)"
+        )));
+    }
+    if valor.chars().any(char::is_control) {
+        return Err(ErrorClaude::Protocolo(format!(
+            "{campo} contiene caracteres de control"
+        )));
+    }
+    Ok(valor)
+}
+
 fn texto_no_vacio(v: &Value, clave: &str) -> Option<String> {
     texto(v, clave).filter(|s| !s.trim().is_empty())
 }
@@ -567,8 +587,10 @@ fn decodificar_solicitud_control(v: &Value) -> Result<Option<EventoClaude>, Erro
     }
     let request_id = texto_no_vacio(v, "request_id")
         .ok_or_else(|| ErrorClaude::Protocolo("can_use_tool sin request_id válido".to_string()))?;
+    let request_id = identificador_seguro("request_id", request_id)?;
     let tool_name = texto_no_vacio(req, "tool_name")
         .ok_or_else(|| ErrorClaude::Protocolo("can_use_tool sin tool_name válido".to_string()))?;
+    let tool_name = identificador_seguro("tool_name", tool_name)?;
     let entrada = req
         .get("input")
         .filter(|e| e.is_object())
@@ -600,6 +622,7 @@ fn decodificar_respuesta_control(v: &Value) -> Result<RespuestaControl, ErrorCla
     let request_id = texto_no_vacio(resp, "request_id").ok_or_else(|| {
         ErrorClaude::Protocolo("control_response sin request_id válido".to_string())
     })?;
+    let request_id = identificador_seguro("request_id", request_id)?;
     let subtype = texto_no_vacio(resp, "subtype")
         .ok_or_else(|| ErrorClaude::Protocolo("control_response sin subtype válido".to_string()))?;
     Ok(RespuestaControl {

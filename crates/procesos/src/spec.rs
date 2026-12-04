@@ -9,6 +9,9 @@ use tokio::process::Command;
 
 pub const CAPACIDAD_STDERR_DEFECTO: usize = 64 * 1024;
 
+/// Tope por defecto, en bytes, de una línea de stdout (16 MiB).
+pub const MAX_BYTES_LINEA_DEFECTO: usize = 16 * 1024 * 1024;
+
 /// Variables del host que sí llegan al hijo por defecto (lista blanca).
 #[cfg(windows)]
 const ENTORNO_BASE: &[&str] = &[
@@ -81,6 +84,7 @@ pub struct Spec {
     cambios: Vec<CambioEnv>,
     pub(crate) plazo_amable: Duration,
     pub(crate) capacidad_stderr: usize,
+    pub(crate) max_bytes_linea: usize,
 }
 
 impl Spec {
@@ -93,6 +97,7 @@ impl Spec {
             cambios: Vec::new(),
             plazo_amable: Duration::from_secs(5),
             capacidad_stderr: CAPACIDAD_STDERR_DEFECTO,
+            max_bytes_linea: MAX_BYTES_LINEA_DEFECTO,
         }
     }
 
@@ -149,6 +154,13 @@ impl Spec {
 
     pub fn capacidad_stderr(mut self, bytes: usize) -> Self {
         self.capacidad_stderr = bytes;
+        self
+    }
+
+    /// Tope de bytes por línea de stdout. Una línea más larga se descarta sin
+    /// acumularla y se reporta como `Linea::Truncada`.
+    pub fn max_bytes_linea(mut self, bytes: usize) -> Self {
+        self.max_bytes_linea = bytes;
         self
     }
 

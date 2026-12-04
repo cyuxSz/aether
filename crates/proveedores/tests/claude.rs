@@ -1194,3 +1194,129 @@ async fn e2e_followup_encolado_se_despacha_tras_result_y_respeta_limite() {
     let term = con_limite(sesion.cerrar()).await.expect("cerrar");
     assert!(term.exito());
 }
+
+// Identificadores del subproceso: fail-closed ante control o longitud excesiva.
+
+#[test]
+fn identificadores_con_control_o_demasiado_largos_se_rechazan() {
+    let control = char::from(27u8);
+    let solicitud = |request_id: String, tool_name: String| {
+        json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": tool_name,
+                "input": {"file_path": "x"}
+            }
+        })
+    };
+    let respuesta = |request_id: String| {
+        json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id}
+        })
+    };
+
+    let casos = [
+        solicitud(format!("req{control}[2J"), "Write".to_string()),
+        solicitud("req-1".to_string(), format!("Wri{control}te")),
+        solicitud("req\n2".to_string(), "Write".to_string()),
+        solicitud("r".repeat(257), "Write".to_string()),
+        solicitud("req-1".to_string(), "t".repeat(257)),
+        respuesta(format!("req{control}[2J")),
+        respuesta("r".repeat(257)),
+    ];
+    for caso in casos {
+        match decodificar_valor(caso) {
+            Err(ErrorClaude::Protocolo(msg)) => {
+                assert!(!msg.contains(control), "el error no debe reflejar el valor");
+            }
+            otro => panic!("se esperaba error de protocolo, llegó {otro:?}"),
+        }
+    }
+
+    // En el límite exacto sigue aceptándose.
+    let ok = solicitud("r".repeat(256), "t".repeat(256));
+    assert!(matches!(
+        decodificar_valor(ok),
+        Ok(EventoClaude::SolicitudAprobacion(_))
+    ));
+}
+
+// Seguimiento encolado: no se pierde si falla la escritura tras el `result`.
+
+#[tokio::test]
+async fn e2e_fallo_al_despachar_seguimiento_conserva_cola_y_devuelve_resultado() {
+    let mut sesion = con_limite(SesionClaude::iniciar(config_prueba("result_y_salir")))
+        .await
+        .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("primero", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    assert_eq!(
+        con_limite(sesion.enviar_mensaje("segundo", ModoEnvio::Seguir))
+            .await
+            .expect("encolar"),
+        EstadoEnvio::Encolado { posicion: 1 }
+    );
+    // Deja que el binario emita el `result` y salga, cerrando su stdin.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let ev = con_limite(sesion.siguiente_evento())
+        .await
+        .expect("el resultado debe llegar al llamador");
+    assert!(matches!(ev, Some(EventoClaude::Resultado(_))));
+    assert_eq!(sesion.pendientes_seguimiento(), 1);
+    assert!(!sesion.turno_activo());
+
+    // El error de escritura se reporta en la siguiente interacción.
+    assert!(matches!(
+        con_limite(sesion.siguiente_evento()).await,
+        Err(ErrorClaude::Io(_))
+    ));
+    assert_eq!(sesion.pendientes_seguimiento(), 1);
+    let _ = con_limite(sesion.cancelar()).await;
+}
+
+// Entradas de aprobación demasiado grandes se deniegan sin almacenarlas.
+
+#[tokio::test]
+async fn e2e_aprobacion_con_entrada_enorme_se_deniega_sin_guardarla() {
+    let mut sesion = con_limite(SesionClaude::iniciar(config_prueba("aprobacion_enorme")))
+        .await
+        .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+
+    let mut vista = false;
+    let mut resultado = None;
+    while let Some(ev) = con_limite(sesion.siguiente_evento()).await.expect("evento") {
+        match ev {
+            EventoClaude::SolicitudAprobacion(_) => {
+                vista = true;
+                assert_eq!(sesion.aprobaciones_pendientes(), 0);
+            }
+            EventoClaude::Resultado(r) => {
+                resultado = r.resultado;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(vista, "el evento se emite igualmente");
+    assert_eq!(resultado.as_deref(), Some("deny"));
+    assert!(matches!(
+        sesion
+            .responder_aprobacion(
+                "req-enorme",
+                DecisionAprobacion::Permitir {
+                    entrada_actualizada: None
+                }
+            )
+            .await,
+        Err(ErrorClaude::AprobacionDesconocida(_))
+    ));
+    let _ = con_limite(sesion.cancelar()).await;
+}

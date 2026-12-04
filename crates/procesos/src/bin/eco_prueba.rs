@@ -12,6 +12,7 @@
 //! - `latido <ruta>`: agrega un byte a `ruta` cada 50 ms, para siempre.
 //! - `nieto <ruta> <terco|amable>`: lanza `latido <ruta>` como nieto, escribe
 //!   `{"nieto":<pid>}` y luego se comporta como `terco` o `amable`.
+//! - `larga <n>`: escribe `{"a":1}`, una línea de `n` bytes `x` y `{"b":2}`; sale con 0.
 //! - `huerfano <ruta>`: lanza `latido <ruta>` como nieto y sale con 0 de inmediato.
 
 use std::io::{self, BufRead, Read, Write};
@@ -28,6 +29,15 @@ fn main() {
             let mut out = io::stdout().lock();
             let _ = writeln!(out, "{{\"a\":1}}");
             let _ = writeln!(out, "hola no json");
+            let _ = writeln!(out, "{{\"b\":2}}");
+            let _ = out.flush();
+        }
+        "larga" => {
+            let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{{\"a\":1}}");
+            let _ = out.write_all(&vec![b'x'; n]);
+            let _ = writeln!(out);
             let _ = writeln!(out, "{{\"b\":2}}");
             let _ = out.flush();
         }

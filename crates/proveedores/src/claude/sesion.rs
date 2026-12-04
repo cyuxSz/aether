@@ -22,6 +22,9 @@ pub const MAX_COLA_SEGUIMIENTO: usize = 16;
 /// Límite de solicitudes de aprobación pendientes simultáneas.
 pub const MAX_APROBACIONES_PENDIENTES: usize = 64;
 
+/// Tamaño máximo, en bytes serializados, de la entrada de una aprobación.
+pub const MAX_BYTES_ENTRADA_APROBACION: usize = 1024 * 1024;
+
 /// Configuración para iniciar una sesión del CLI de Claude Code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigClaude {
@@ -179,6 +182,10 @@ pub struct SesionClaude {
     terminada: bool,
     cola_seguimiento: VecDeque<String>,
     aprobaciones: HashMap<String, Value>,
+    /// Error de escritura ocurrido al despachar un seguimiento tras un
+    /// `result`. El `result` se entrega igualmente; el error se reporta una
+    /// sola vez en la siguiente llamada a `enviar_mensaje` o `siguiente_evento`.
+    error_pendiente: Option<std::io::Error>,
 }
 
 impl SesionClaude {
@@ -199,6 +206,7 @@ impl SesionClaude {
             terminada: false,
             cola_seguimiento: VecDeque::new(),
             aprobaciones: HashMap::new(),
+            error_pendiente: None,
         })
     }
 
@@ -210,6 +218,7 @@ impl SesionClaude {
     ) -> Result<EstadoEnvio, ErrorClaude> {
         let contenido = contenido.into();
         self.exigir_activa()?;
+        self.reportar_error_pendiente()?;
         if modo == ModoEnvio::Dirigir {
             return Err(ErrorClaude::CapacidadNoSoportada("steering"));
         }
@@ -233,6 +242,7 @@ impl SesionClaude {
 
     /// Lee y decodifica el siguiente evento del subproceso (`None` al llegar EOF).
     pub async fn siguiente_evento(&mut self) -> Result<Option<EventoClaude>, ErrorClaude> {
+        self.reportar_error_pendiente()?;
         let evento = match self.proceso.siguiente_linea().await {
             None => {
                 self.marcar_terminada();
@@ -240,6 +250,12 @@ impl SesionClaude {
             }
             Some(Linea::Cruda(s)) => return Ok(Some(EventoClaude::LineaCruda(s))),
             Some(Linea::Json(v)) => decodificar_valor(v)?,
+            Some(Linea::Truncada { bytes }) => {
+                // La línea se descartó; la sesión sigue y el llamador ve el error.
+                return Err(ErrorClaude::Protocolo(format!(
+                    "línea de stdout descartada por exceder el tope ({bytes} bytes)"
+                )));
+            }
         };
         if !self.terminada {
             self.procesar(&evento).await?;
@@ -265,6 +281,20 @@ impl SesionClaude {
                         maximo: MAX_APROBACIONES_PENDIENTES,
                     });
                 }
+                // Una entrada enorme no se retiene: se deniega de inmediato y el
+                // evento se emite igualmente (sin quedar pendiente de respuesta).
+                let bytes = serde_json::to_vec(&sol.entrada)?.len();
+                if bytes > MAX_BYTES_ENTRADA_APROBACION {
+                    let decision = DecisionAprobacion::Denegar {
+                        mensaje: format!(
+                            "entrada de la herramienta demasiado grande ({bytes} bytes; máximo {MAX_BYTES_ENTRADA_APROBACION})"
+                        ),
+                    };
+                    let respuesta =
+                        codificar_respuesta_aprobacion(&sol.request_id, &decision, None)?;
+                    self.proceso.escribir_json(&respuesta).await?;
+                    return Ok(());
+                }
                 self.aprobaciones
                     .insert(sol.request_id.clone(), sol.entrada.clone());
             }
@@ -279,10 +309,18 @@ impl SesionClaude {
                 if res.es_error || interrumpido {
                     // Los seguimientos de un turno fallido o cortado quedan obsoletos.
                     self.cola_seguimiento.clear();
-                } else if let Some(siguiente) = self.cola_seguimiento.pop_front() {
-                    let mensaje = codificar_mensaje_usuario(&siguiente)?;
-                    self.proceso.escribir_json(&mensaje).await?;
-                    self.turno_activo = true;
+                } else if let Some(siguiente) = self.cola_seguimiento.front() {
+                    // El mensaje solo sale de la cola si la escritura tuvo éxito;
+                    // si falla, se conserva y el error se reporta más adelante
+                    // para no perder el `result` que ya llegó.
+                    let mensaje = codificar_mensaje_usuario(siguiente)?;
+                    match self.proceso.escribir_json(&mensaje).await {
+                        Ok(()) => {
+                            self.cola_seguimiento.pop_front();
+                            self.turno_activo = true;
+                        }
+                        Err(e) => self.error_pendiente = Some(e),
+                    }
                 }
             }
             _ => {}
@@ -365,6 +403,14 @@ impl SesionClaude {
     /// PID del proceso hijo, si está disponible.
     pub fn pid(&self) -> Option<u32> {
         self.proceso.pid()
+    }
+
+    /// Entrega (una sola vez) el error de escritura diferido, si existe.
+    fn reportar_error_pendiente(&mut self) -> Result<(), ErrorClaude> {
+        match self.error_pendiente.take() {
+            Some(e) => Err(ErrorClaude::Io(e)),
+            None => Ok(()),
+        }
     }
 
     fn exigir_activa(&self) -> Result<(), ErrorClaude> {

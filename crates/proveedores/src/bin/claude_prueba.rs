@@ -9,6 +9,9 @@
 //! - `eco_env`: lee `initialize`, emite los valores de `AETHER_PRUEBA_VARS` y sale con 0.
 //! - `terco`: valida flags, lee `initialize` y `user`, emite `system/init` y duerme.
 //! - `crudo_y_desconocido`: emite una línea no JSON, eventos desconocidos y un `result`.
+//! - `result_y_salir`: lee `initialize` y `user`, emite un `result` y sale de inmediato.
+//! - `aprobacion_enorme`: emite un `can_use_tool` con entrada de más de 1 MiB, espera
+//!   el `control_response` y emite un `result` cuyo texto es el `behavior` recibido.
 //! - `tormenta_aprobaciones`: emite `AETHER_PRUEBA_CANTIDAD` solicitudes `can_use_tool`.
 
 use std::collections::HashMap;
@@ -110,6 +113,54 @@ fn main() {
                     "session_id": "00000000-0000-4000-8000-000000000001"
                 }),
             );
+        }
+        "result_y_salir" => {
+            validar_flags(&args);
+            let _ = leer_initialize(&mut lector);
+            let _ = leer_usuario(&mut lector);
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "result": "ok",
+                    "session_id": "00000000-0000-4000-8000-000000000001"
+                }),
+            );
+        }
+        "aprobacion_enorme" => {
+            validar_flags(&args);
+            let _ = leer_initialize(&mut lector);
+            let _ = leer_usuario(&mut lector);
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "control_request",
+                    "request_id": "req-enorme",
+                    "request": {
+                        "subtype": "can_use_tool",
+                        "tool_name": "Write",
+                        "input": {"file_path": "x.txt", "content": "x".repeat(1024 * 1024 + 1)}
+                    }
+                }),
+            );
+            let respuesta = leer_linea_json(&mut lector);
+            let comportamiento = respuesta
+                .pointer("/response/response/behavior")
+                .and_then(Value::as_str)
+                .unwrap_or("ninguno");
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "result": comportamiento,
+                    "session_id": "00000000-0000-4000-8000-000000000001"
+                }),
+            );
+            esperar_eof(&mut lector);
         }
         "tormenta_aprobaciones" => {
             validar_flags(&args);

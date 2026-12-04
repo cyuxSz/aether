@@ -14,7 +14,8 @@ pub use protocolo::{
     codificar_mensaje_usuario, codificar_respuesta_aprobacion, decodificar_str, decodificar_valor,
 };
 pub use sesion::{
-    ConfigClaude, MAX_APROBACIONES_PENDIENTES, MAX_COLA_SEGUIMIENTO, SesionClaude, construir_spec,
+    ConfigClaude, MAX_APROBACIONES_PENDIENTES, MAX_BYTES_ENTRADA_APROBACION, MAX_COLA_SEGUIMIENTO,
+    SesionClaude, construir_spec,
 };
 
 /// Errores del adaptador de Claude Code.

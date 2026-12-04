@@ -20,6 +20,11 @@ use crate::spec::Spec;
 pub enum Linea {
     Json(serde_json::Value),
     Cruda(String),
+    /// Línea que superó `Spec::max_bytes_linea`: se descartó entera sin
+    /// acumularla. `bytes` es su tamaño total, saltos de línea incluidos.
+    Truncada {
+        bytes: u64,
+    },
 }
 
 /// Cómo terminó el proceso.
@@ -74,7 +79,7 @@ pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
     let (tx, lineas) = mpsc::unbounded_channel();
     let mut lectores = Vec::new();
     if let Some(out) = stdout {
-        lectores.push(tokio::spawn(leer_stdout(out, tx)));
+        lectores.push(tokio::spawn(leer_stdout(out, tx, spec.max_bytes_linea)));
     }
     let stderr = Arc::new(Mutex::new(Anillo::new(spec.capacidad_stderr)));
     if let Some(err) = stderr_pipe {
@@ -120,29 +125,78 @@ fn senal(_st: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-async fn leer_stdout(out: tokio::process::ChildStdout, tx: mpsc::UnboundedSender<Linea>) {
+/// Lee stdout por líneas sin acumular nunca más de `max` bytes por línea.
+///
+/// Una línea que excede el tope se descarta hasta su salto de línea y se
+/// reporta como `Linea::Truncada`; la lectura posterior sigue normal.
+async fn leer_stdout(
+    out: tokio::process::ChildStdout,
+    tx: mpsc::UnboundedSender<Linea>,
+    max: usize,
+) {
     let mut lector = BufReader::new(out);
-    let mut buf = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut total: u64 = 0;
+    let mut descartando = false;
     loop {
-        buf.clear();
-        match lector.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        let (consumir, completa) = {
+            let trozo = match lector.fill_buf().await {
+                Ok(t) if !t.is_empty() => t,
+                _ => break,
+            };
+            let (n, completa) = match trozo.iter().position(|b| *b == b'\n') {
+                Some(p) => (p + 1, true),
+                None => (trozo.len(), false),
+            };
+            total += n as u64;
+            if !descartando {
+                if buf.len() + n > max {
+                    descartando = true;
+                    buf = Vec::new();
+                } else {
+                    buf.extend_from_slice(&trozo[..n]);
+                }
+            }
+            (n, completa)
+        };
+        lector.consume(consumir);
+        if completa {
+            if !emitir_linea(&mut buf, total, descartando, &tx) {
+                return;
+            }
+            total = 0;
+            descartando = false;
         }
+    }
+    // EOF sin salto de línea final: la última línea parcial también se emite.
+    if total > 0 {
+        emitir_linea(&mut buf, total, descartando, &tx);
+    }
+}
+
+/// Emite la línea acumulada; devuelve `false` si el receptor ya no existe.
+fn emitir_linea(
+    buf: &mut Vec<u8>,
+    total: u64,
+    descartada: bool,
+    tx: &mpsc::UnboundedSender<Linea>,
+) -> bool {
+    let linea = if descartada {
+        Linea::Truncada { bytes: total }
+    } else {
         while matches!(buf.last(), Some(b'\n' | b'\r')) {
             buf.pop();
         }
         if buf.is_empty() {
-            continue;
+            return true;
         }
-        let linea = match serde_json::from_slice(&buf) {
+        match serde_json::from_slice(buf) {
             Ok(v) => Linea::Json(v),
-            Err(_) => Linea::Cruda(String::from_utf8_lossy(&buf).into_owned()),
-        };
-        if tx.send(linea).is_err() {
-            break;
+            Err(_) => Linea::Cruda(String::from_utf8_lossy(buf).into_owned()),
         }
-    }
+    };
+    buf.clear();
+    tx.send(linea).is_ok()
 }
 
 async fn leer_stderr(mut err: tokio::process::ChildStderr, anillo: Arc<Mutex<Anillo>>) {
