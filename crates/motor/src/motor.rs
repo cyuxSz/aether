@@ -293,15 +293,17 @@ impl MotorHilo {
             }
             EventoAgente::MensajeCompleto { ref texto } => {
                 let mut nuevo = texto.clone();
-                con_almacen(&self.almacen, |a| {
+                let res = con_almacen(&self.almacen, |a| {
                     volcar_texto(a, turno, &mut self.bufer_texto)?;
                     if self.bufer_texto.is_empty() {
                         volcar_texto(a, turno, &mut nuevo)?;
                     }
                     Ok(())
-                })?;
-                // Lo que no pudo persistirse (turno sin correr) espera su momento.
+                });
+                // Lo que no pudo persistirse (turno sin correr o fallo del
+                // almacén) se conserva en el búfer.
                 self.bufer_texto.push_str(&nuevo);
+                res?;
             }
             EventoAgente::SolicitudAprobacion {
                 id,
@@ -474,7 +476,8 @@ impl MotorHilo {
     /// Cierra el turno activo en el almacén.
     ///
     /// El estado local solo se limpia cuando el cierre queda confirmado; si el
-    /// almacén falla, el turno sigue activo y la operación puede reintentarse.
+    /// almacén falla, el turno sigue activo y, si el fallo es transitorio, la
+    /// operación puede reintentarse. Un mutex envenenado no se recupera.
     fn cerrar_turno(&mut self, cierre: Cierre) -> Result<EstadoTurno, ErrorMotor> {
         let Some(turno) = self.turno else {
             return Err(ErrorMotor::EstadoInvalido(
