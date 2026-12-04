@@ -1,8 +1,9 @@
 //! Adaptador ACP (Agent Client Protocol) sobre stdio JSON-RPC 2.0.
 //!
-//! Lanza los binarios oficiales sin modificar (`opencode acp`, `agy acp`);
-//! la autenticación pertenece al propio agente y Aether nunca lee ni reenvía
-//! credenciales.
+//! Lanza por defecto `opencode acp` o `agy acp`; `ConfigAcp.programa` permite
+//! sustituir el ejecutable y `ConfigAcp.env` reenvía al proceso los valores
+//! que entregue explícitamente el llamador. El adaptador no gestiona la
+//! autenticación: pertenece al propio agente.
 
 pub mod protocolo;
 pub mod sesion;
@@ -27,7 +28,7 @@ pub use protocolo::{
 pub use sesion::{
     AgenteAcp, ConfigAcp, MAX_APROBACIONES_PENDIENTES, MAX_BYTES_ENTRADA_APROBACION,
     MAX_BYTES_HANDSHAKE, MAX_COLA_SEGUIMIENTO, MAX_EVENTOS_HANDSHAKE, MAX_PETICIONES_PENDIENTES,
-    SesionAcp, construir_spec,
+    PLAZO_HANDSHAKE_POR_DEFECTO, SesionAcp, construir_spec,
 };
 
 /// Errores del adaptador ACP.
@@ -46,6 +47,8 @@ pub enum ErrorAcp {
         mensaje: String,
         datos: Option<Value>,
     },
+    #[error("el agente no respondió a {metodo} dentro del plazo")]
+    PlazoAgotado { metodo: String },
     #[error("configuración inválida: {0}")]
     ConfiguracionInvalida(String),
     #[error("entrada inválida: {0}")]

@@ -223,22 +223,29 @@ fn codificar_mensajes_jsonrpc() {
         })
     );
 
+    let cwd_absoluto = std::env::temp_dir();
+    let cwd_absoluto = cwd_absoluto.to_str().expect("temp_dir UTF-8");
     assert_eq!(
-        codificar_nueva_sesion(&IdRpc::Numero(2), "C:/proyecto").expect("session/new"),
+        codificar_nueva_sesion(&IdRpc::Numero(2), cwd_absoluto).expect("session/new"),
         json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "session/new",
             "params": {
-                "cwd": "C:/proyecto",
+                "cwd": cwd_absoluto,
                 "mcpServers": []
             }
         })
     );
-    assert!(matches!(
-        codificar_nueva_sesion(&IdRpc::Numero(2), "   "),
-        Err(ErrorAcp::EntradaInvalida(_))
-    ));
+    for invalido in ["   ", "proyecto", "./proyecto"] {
+        assert!(
+            matches!(
+                codificar_nueva_sesion(&IdRpc::Numero(2), invalido),
+                Err(ErrorAcp::EntradaInvalida(_))
+            ),
+            "cwd {invalido:?}"
+        );
+    }
 
     assert_eq!(
         codificar_prompt(&IdRpc::Numero(3), "ses_1", "hola mundo").expect("session/prompt"),
@@ -485,6 +492,27 @@ fn decodificar_falla_cerrado_en_mensajes_malformados_e_identificadores_inseguros
                 "sessionId": "ses_1",
                 "toolCall": {},
                 "options": [{"optionId": "ok", "name": "Ok", "kind": "allow_once"}]
+            }
+        }),
+        // Opciones de permiso sin name o sin kind.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "ses_1",
+                "toolCall": {"toolCallId": "call_1"},
+                "options": [{"optionId": "ok", "kind": "allow_once"}]
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "ses_1",
+                "toolCall": {"toolCallId": "call_1"},
+                "options": [{"optionId": "ok", "name": "Ok"}]
             }
         }),
         // tool_call sin toolCallId.
@@ -1793,4 +1821,171 @@ fn decodificar_sanea_rutas_y_titulo_de_sesion_y_rechaza_caracteres_de_etiqueta()
         decodificar_valor(id_malo),
         Err(ErrorAcp::Protocolo(_))
     ));
+}
+
+#[test]
+fn opciones_config_agrupadas_se_aplanan() {
+    let info = decodificar_respuesta_nueva_sesion(&json!({
+        "sessionId": "ses_1",
+        "configOptions": [{
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "currentValue": "model-1",
+            "options": [
+                {"value": "model-0", "name": "Modelo 0"},
+                {"group": "g", "name": "Grupo", "options": [
+                    {"value": "model-1", "name": "Modelo 1"},
+                    {"value": "model-2", "name": "Modelo 2", "description": "d"}
+                ]}
+            ]
+        }]
+    }))
+    .expect("session/new");
+    let valores: Vec<&str> = info.opciones_config[0]
+        .opciones
+        .iter()
+        .map(|o| o.valor.as_str())
+        .collect();
+    assert_eq!(valores, ["model-0", "model-1", "model-2"]);
+    assert_eq!(
+        info.opciones_config[0].valor_actual.as_deref(),
+        Some("model-1")
+    );
+}
+
+#[tokio::test]
+async fn handshake_sin_respuesta_vence_el_plazo() {
+    let mut cfg = config_prueba(AgenteAcp::OpenCode, "silencio_handshake");
+    cfg.plazo_handshake = Duration::from_millis(300);
+    let inicio = Instant::now();
+    let res = con_limite(SesionAcp::iniciar(cfg)).await;
+    assert!(
+        matches!(&res, Err(ErrorAcp::PlazoAgotado { metodo }) if metodo == "initialize"),
+        "llegó: {:?}",
+        res.err()
+    );
+    assert!(inicio.elapsed() < Duration::from_secs(15));
+}
+
+#[tokio::test]
+async fn respuesta_ilegible_a_un_prompt_cierra_el_turno() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_prueba(
+        AgenteAcp::OpenCode,
+        "respuesta_ambigua",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("primero", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    con_limite(sesion.enviar_mensaje("seguimiento", ModoEnvio::Seguir))
+        .await
+        .expect("encolar");
+    let res = con_limite(sesion.siguiente_evento()).await;
+    assert!(matches!(res, Err(ErrorAcp::Protocolo(_))), "llegó: {res:?}");
+    assert!(!sesion.turno_activo());
+    assert_eq!(sesion.pendientes_seguimiento(), 0);
+    let _ = con_limite(sesion.cancelar()).await;
+}
+
+#[tokio::test]
+async fn solicitud_invalida_se_cancela_aun_con_el_limite_de_pendientes_lleno() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_prueba(
+        AgenteAcp::OpenCode,
+        "tormenta_y_otra_sesion",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    for _ in 0..=MAX_APROBACIONES_PENDIENTES {
+        let ev = con_limite(sesion.siguiente_evento()).await.expect("evento");
+        assert!(matches!(ev, Some(EventoAcp::SolicitudPermiso(_))));
+    }
+    assert_eq!(
+        sesion.aprobaciones_pendientes(),
+        MAX_APROBACIONES_PENDIENTES
+    );
+    let term = con_limite(sesion.cerrar()).await.expect("cerrar");
+    assert!(term.exito(), "el agente no recibió cancelled: {term:?}");
+}
+
+#[tokio::test]
+async fn seguimiento_retenido_precede_a_un_mensaje_nuevo() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_prueba(
+        AgenteAcp::OpenCode,
+        "result_y_salir",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("primero", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    con_limite(sesion.enviar_mensaje("segundo", ModoEnvio::Seguir))
+        .await
+        .expect("encolar");
+    esperar_terminacion(&sesion).await;
+    let ev = con_limite(sesion.siguiente_evento()).await;
+    assert!(matches!(ev, Ok(Some(EventoAcp::Resultado(_)))));
+    assert_eq!(sesion.pendientes_seguimiento(), 1);
+    assert!(matches!(
+        con_limite(sesion.siguiente_evento()).await,
+        Err(ErrorAcp::Io(_))
+    ));
+
+    // El mensaje nuevo no se adelanta al seguimiento retenido: queda detrás.
+    let est = con_limite(sesion.enviar_mensaje("tercero", ModoEnvio::Seguir)).await;
+    assert!(
+        matches!(est, Ok(EstadoEnvio::Encolado { posicion: 2 })),
+        "{est:?}"
+    );
+    assert_eq!(sesion.pendientes_seguimiento(), 2);
+    assert!(!sesion.turno_activo());
+    let _ = con_limite(sesion.cancelar()).await;
+}
+
+#[tokio::test]
+async fn reproduccion_falla_si_el_cliente_envia_mensajes_de_mas() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_reproducir(
+        AgenteAcp::OpenCode,
+        "opencode-simple.log",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("responde solo: listo", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    while let Some(ev) = con_limite(sesion.siguiente_evento()).await.expect("evento") {
+        if matches!(ev, EventoAcp::Resultado(_)) {
+            break;
+        }
+    }
+    con_limite(sesion.enviar_mensaje("de mas", ModoEnvio::Seguir))
+        .await
+        .expect("enviar de mas");
+    let term = con_limite(sesion.cerrar()).await.expect("cerrar");
+    assert!(!term.exito(), "la reproducción debía fallar: {term:?}");
+}
+
+#[test]
+fn bytes_llamada_mide_el_toolcall_serializado() {
+    let ubicaciones: Vec<Value> = (0..50_000)
+        .map(|_| json!({"path": "/x", "line": 100}))
+        .collect();
+    let linea = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "ses_1",
+            "toolCall": {"toolCallId": "call_1", "locations": ubicaciones},
+            "options": [{"optionId": "ok", "name": "Ok", "kind": "allow_once"}]
+        }
+    });
+    match decodificar_valor(linea).expect("decodificar") {
+        MensajeRpc::SolicitudPermiso(sol) => assert!(sol.bytes_llamada > 1024 * 1024),
+        otro => panic!("se esperaba SolicitudPermiso, llegó {otro:?}"),
+    }
 }
