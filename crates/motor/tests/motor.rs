@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use aether_core::almacen::Almacen;
 use aether_core::dominio::{EstadoAprobacion, EstadoHilo, EstadoTurno, Instante, Rol};
-use aether_core::ids::{AprobacionId, HiloId, ProyectoId};
+use aether_core::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
 use aether_core::orquestador::{Comando, ErrorDecision, Evento};
 use aether_motor::{ErrorMotor, EventoMotor, MotorHilo};
 use aether_proveedores::acp::{AgenteAcp, ConfigAcp};
@@ -23,6 +23,30 @@ use aether_proveedores::claude::ConfigClaude;
 use tempfile::NamedTempFile;
 
 static COMPILAR_BINARIOS: Once = Once::new();
+
+/// Estado persistido de un turno, leído de SQLite (los turnos cerrados ya no están en memoria).
+fn estado_turno(almacen: &Almacen, hilo: HiloId, turno: TurnoId) -> Option<EstadoTurno> {
+    almacen
+        .turnos_de_hilo(hilo)
+        .expect("turnos del hilo")
+        .into_iter()
+        .find(|t| t.id == turno)
+        .map(|t| t.estado)
+}
+
+/// Estado persistido de una aprobación, leído de SQLite (las decididas ya no están en memoria).
+fn estado_aprobacion(
+    almacen: &Almacen,
+    turno: TurnoId,
+    aprobacion: AprobacionId,
+) -> Option<EstadoAprobacion> {
+    almacen
+        .aprobaciones_de_turno(turno)
+        .expect("aprobaciones del turno")
+        .into_iter()
+        .find(|a| a.id == aprobacion)
+        .map(|a| a.estado)
+}
 
 fn raiz_workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -316,7 +340,7 @@ async fn e2e_claude_turno_simple_acumula_texto_y_completa() {
                 .is_none()
         );
         assert_eq!(
-            guard.estado().turno(turno).map(|t| t.estado),
+            estado_turno(&guard, hilo, turno),
             Some(EstadoTurno::Completado)
         );
         let mensajes = guard.mensajes_de_hilo(hilo).expect("mensajes de hilo");
@@ -398,7 +422,7 @@ async fn e2e_acp_turno_simple_acumula_texto_y_completa() {
         {
             let guard = almacen.lock().expect("lock");
             assert_eq!(
-                guard.estado().turno(turno).map(|t| t.estado),
+                estado_turno(&guard, hilo, turno),
                 Some(EstadoTurno::Completado)
             );
             assert_eq!(
@@ -461,11 +485,11 @@ async fn e2e_claude_aprobacion_permitir_y_opcion_no_disponible() {
                 {
                     let guard = almacen.lock().expect("lock");
                     assert_eq!(
-                        guard.estado().turno(turno).map(|x| x.estado),
+                        estado_turno(&guard, hilo, turno),
                         Some(EstadoTurno::EsperandoAprobacion)
                     );
                     assert_eq!(
-                        guard.estado().aprobacion(aprobacion).map(|a| a.estado),
+                        estado_aprobacion(&guard, turno, aprobacion),
                         Some(EstadoAprobacion::Pendiente)
                     );
                 }
@@ -484,11 +508,11 @@ async fn e2e_claude_aprobacion_permitir_y_opcion_no_disponible() {
                 {
                     let guard = almacen.lock().expect("lock");
                     assert_eq!(
-                        guard.estado().aprobacion(aprobacion).map(|a| a.estado),
+                        estado_aprobacion(&guard, turno, aprobacion),
                         Some(EstadoAprobacion::Pendiente)
                     );
                     assert_eq!(
-                        guard.estado().turno(turno).map(|x| x.estado),
+                        estado_turno(&guard, hilo, turno),
                         Some(EstadoTurno::EsperandoAprobacion)
                     );
                 }
@@ -501,11 +525,11 @@ async fn e2e_claude_aprobacion_permitir_y_opcion_no_disponible() {
                 {
                     let guard = almacen.lock().expect("lock");
                     assert_eq!(
-                        guard.estado().aprobacion(aprobacion).map(|a| a.estado),
+                        estado_aprobacion(&guard, turno, aprobacion),
                         Some(EstadoAprobacion::Aprobada)
                     );
                     assert_eq!(
-                        guard.estado().turno(turno).map(|x| x.estado),
+                        estado_turno(&guard, hilo, turno),
                         Some(EstadoTurno::Corriendo)
                     );
                 }
@@ -605,11 +629,11 @@ async fn e2e_claude_aprobacion_denegar() {
     {
         let guard = almacen.lock().expect("lock");
         assert_eq!(
-            guard.estado().aprobacion(id).map(|a| a.estado),
+            estado_aprobacion(&guard, turno, id),
             Some(EstadoAprobacion::Rechazada)
         );
         assert_eq!(
-            guard.estado().turno(turno).map(|t| t.estado),
+            estado_turno(&guard, hilo, turno),
             Some(EstadoTurno::Completado)
         );
     }
@@ -664,11 +688,11 @@ async fn e2e_acp_aprobacion_permitir_y_denegar() {
         {
             let guard = almacen.lock().expect("lock");
             assert_eq!(
-                guard.estado().aprobacion(id).map(|a| a.estado),
+                estado_aprobacion(&guard, turno, id),
                 Some(EstadoAprobacion::Aprobada)
             );
             assert_eq!(
-                guard.estado().turno(turno).map(|t| t.estado),
+                estado_turno(&guard, hilo, turno),
                 Some(EstadoTurno::Completado)
             );
         }
@@ -718,11 +742,11 @@ async fn e2e_acp_aprobacion_permitir_y_denegar() {
         {
             let guard = almacen.lock().expect("lock");
             assert_eq!(
-                guard.estado().aprobacion(id).map(|a| a.estado),
+                estado_aprobacion(&guard, turno, id),
                 Some(EstadoAprobacion::Rechazada)
             );
             assert_eq!(
-                guard.estado().turno(turno).map(|t| t.estado),
+                estado_turno(&guard, hilo, turno),
                 Some(EstadoTurno::Cancelado)
             );
         }
@@ -778,12 +802,9 @@ async fn e2e_acp_aprobacion_permitir_y_denegar() {
         assert!(vio_fin);
         {
             let guard = almacen.lock().expect("lock");
+            assert_eq!(estado_aprobacion(&guard, turno, id), Some(estado_aprob));
             assert_eq!(
-                guard.estado().aprobacion(id).map(|a| a.estado),
-                Some(estado_aprob)
-            );
-            assert_eq!(
-                guard.estado().turno(turno).map(|t| t.estado),
+                estado_turno(&guard, hilo, turno),
                 Some(EstadoTurno::Completado)
             );
         }
@@ -824,7 +845,7 @@ async fn e2e_claude_interrupcion_y_cancelacion_forzada() {
                     // El almacén refleja de inmediato el turno cancelado y el hilo inactivo.
                     let guard = almacen.lock().expect("lock");
                     assert_eq!(
-                        guard.estado().turno(turno).map(|t| t.estado),
+                        estado_turno(&guard, hilo, turno),
                         Some(EstadoTurno::Cancelado)
                     );
                     assert_eq!(
@@ -876,7 +897,7 @@ async fn e2e_claude_interrupcion_y_cancelacion_forzada() {
 
         let guard = almacen.lock().expect("lock");
         assert_eq!(
-            guard.estado().turno(turno).map(|t| t.estado),
+            estado_turno(&guard, hilo, turno),
             Some(EstadoTurno::Cancelado)
         );
         assert_eq!(
@@ -932,7 +953,7 @@ async fn e2e_acp_interrupcion_con_aprobaciones_pendientes() {
         {
             let guard = almacen.lock().expect("lock");
             assert_eq!(
-                guard.estado().turno(turno).map(|t| t.estado),
+                estado_turno(&guard, hilo, turno),
                 Some(EstadoTurno::Cancelado)
             );
             assert_eq!(
@@ -988,14 +1009,11 @@ async fn e2e_acp_interrupcion_con_aprobaciones_pendientes() {
     {
         let guard = almacen.lock().expect("lock");
         assert_eq!(
-            guard
-                .estado()
-                .aprobacion(aprobacion_primera)
-                .map(|a| a.estado),
+            estado_aprobacion(&guard, turno, aprobacion_primera),
             Some(EstadoAprobacion::Rechazada)
         );
         assert_eq!(
-            guard.estado().turno(turno).map(|t| t.estado),
+            estado_turno(&guard, hilo, turno),
             Some(EstadoTurno::Cancelado)
         );
         assert_eq!(
@@ -1068,7 +1086,7 @@ async fn e2e_acp_error_de_turno_y_error_de_protocolo_cierran_turno_fallido() {
         {
             let guard = almacen.lock().expect("lock");
             assert_eq!(
-                guard.estado().turno(turno).map(|t| t.estado),
+                estado_turno(&guard, hilo, turno),
                 Some(EstadoTurno::Fallido)
             );
             assert_eq!(
@@ -1105,7 +1123,7 @@ async fn e2e_acp_error_de_turno_y_error_de_protocolo_cierran_turno_fallido() {
         {
             let guard = almacen.lock().expect("lock");
             assert_eq!(
-                guard.estado().turno(turno).map(|t| t.estado),
+                estado_turno(&guard, hilo, turno),
                 Some(EstadoTurno::Fallido)
             );
             assert_eq!(
@@ -1158,7 +1176,7 @@ async fn e2e_caida_abrupta_de_proceso_no_deja_turno_colgado() {
         {
             let guard = almacen.lock().expect("lock");
             assert_eq!(
-                guard.estado().turno(turno).map(|t| t.estado),
+                estado_turno(&guard, hilo, turno),
                 Some(EstadoTurno::Fallido)
             );
             assert_eq!(
@@ -1194,12 +1212,7 @@ async fn e2e_caida_abrupta_de_proceso_no_deja_turno_colgado() {
             }
         }
         assert_eq!(
-            almacen
-                .lock()
-                .expect("lock")
-                .estado()
-                .turno(turno2)
-                .map(|t| t.estado),
+            estado_turno(&almacen.lock().expect("lock"), hilo, turno2),
             Some(EstadoTurno::Completado)
         );
         assert!(con_limite(motor2.cerrar()).await.expect("cerrar").exito());
@@ -1251,11 +1264,11 @@ async fn e2e_caida_abrupta_de_proceso_no_deja_turno_colgado() {
 
         let guard = almacen.lock().expect("lock");
         assert_eq!(
-            guard.estado().aprobacion(id).map(|a| a.estado),
+            estado_aprobacion(&guard, turno, id),
             Some(EstadoAprobacion::Rechazada)
         );
         assert_eq!(
-            guard.estado().turno(turno).map(|t| t.estado),
+            estado_turno(&guard, hilo, turno),
             Some(EstadoTurno::Fallido)
         );
         assert_eq!(

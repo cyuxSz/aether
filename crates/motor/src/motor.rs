@@ -114,6 +114,24 @@ fn volcar_texto(
     Ok(())
 }
 
+/// Estado persistido de una aprobación perteneciente a algún turno del hilo.
+fn estado_aprobacion_persistida(
+    almacen: &Almacen,
+    hilo: HiloId,
+    aprobacion: AprobacionId,
+) -> Result<Option<EstadoAprobacion>, ErrorMotor> {
+    for turno in almacen.turnos_de_hilo(hilo)? {
+        if let Some(x) = almacen
+            .aprobaciones_de_turno(turno.id)?
+            .into_iter()
+            .find(|x| x.id == aprobacion)
+        {
+            return Ok(Some(x.estado));
+        }
+    }
+    Ok(None)
+}
+
 /// Comprueba que el hilo exista y no tenga un turno activo.
 fn validar_hilo(almacen: &Mutex<Almacen>, hilo: HiloId) -> Result<(), ErrorMotor> {
     con_almacen(almacen, |a| {
@@ -395,8 +413,14 @@ impl MotorHilo {
         decision: DecisionAgente,
     ) -> Result<(), ErrorMotor> {
         let Some(id_agente) = self.a_agente.get(&aprobacion).cloned() else {
+            let hilo = self.hilo;
             return con_almacen(&self.almacen, |a| {
-                match a.estado().aprobacion(aprobacion).map(|x| x.estado) {
+                // En memoria solo quedan las pendientes; las decididas se buscan en SQLite.
+                let estado = match a.estado().aprobacion(aprobacion) {
+                    Some(x) => Some(x.estado),
+                    None => estado_aprobacion_persistida(a, hilo, aprobacion)?,
+                };
+                match estado {
                     None => Err(ErrorDecision::AprobacionNoExiste(aprobacion).into()),
                     Some(EstadoAprobacion::Pendiente) => Err(ErrorMotor::EstadoInvalido(format!(
                         "la aprobación {aprobacion} no está gestionada por este motor"
@@ -485,6 +509,7 @@ impl MotorHilo {
             ));
         };
         let aprobaciones: Vec<AprobacionId> = self.a_agente.keys().copied().collect();
+        let hilo = self.hilo;
 
         let estado = con_almacen(&self.almacen, |a| {
             let ahora = Instante::ahora();
@@ -512,8 +537,10 @@ impl MotorHilo {
                 Cierre::Cancelado => Comando::CancelarTurno { turno },
             };
             a.ejecutar(comando, ahora)?;
-            a.estado()
-                .turno(turno)
+            // Un turno cerrado ya no vive en memoria: el estado final se lee de SQLite.
+            a.turnos_de_hilo(hilo)?
+                .into_iter()
+                .find(|t| t.id == turno)
                 .map(|t| t.estado)
                 .ok_or_else(|| ErrorMotor::EstadoInvalido(format!("el turno {turno} no existe")))
         })?;
