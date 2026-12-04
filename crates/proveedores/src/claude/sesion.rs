@@ -241,6 +241,10 @@ impl SesionClaude {
     }
 
     /// Lee y decodifica el siguiente evento del subproceso (`None` al llegar EOF).
+    ///
+    /// Una línea descartada por exceder el tope de tamaño se informa como
+    /// `ErrorClaude::Protocolo`, pero la sesión sigue viva: solo se perdió esa
+    /// línea y las siguientes se pueden seguir leyendo con normalidad.
     pub async fn siguiente_evento(&mut self) -> Result<Option<EventoClaude>, ErrorClaude> {
         self.reportar_error_pendiente()?;
         let evento = match self.proceso.siguiente_linea().await {
@@ -400,6 +404,11 @@ impl SesionClaude {
         self.proceso.stderr_reciente()
     }
 
+    /// Terminación del subproceso si ya terminó; `None` si sigue en marcha.
+    pub fn terminacion_actual(&self) -> Option<Terminacion> {
+        *self.proceso.terminacion().borrow()
+    }
+
     /// PID del proceso hijo, si está disponible.
     pub fn pid(&self) -> Option<u32> {
         self.proceso.pid()
@@ -427,5 +436,6 @@ impl SesionClaude {
         self.turno_interrumpido = false;
         self.cola_seguimiento.clear();
         self.aprobaciones.clear();
+        self.error_pendiente = None;
     }
 }

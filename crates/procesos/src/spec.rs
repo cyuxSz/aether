@@ -12,6 +12,9 @@ pub const CAPACIDAD_STDERR_DEFECTO: usize = 64 * 1024;
 /// Tope por defecto, en bytes, de una línea de stdout (16 MiB).
 pub const MAX_BYTES_LINEA_DEFECTO: usize = 16 * 1024 * 1024;
 
+/// Líneas de stdout encoladas por defecto antes de aplicar contrapresión.
+pub const CAPACIDAD_LINEAS_DEFECTO: usize = 1024;
+
 /// Variables del host que sí llegan al hijo por defecto (lista blanca).
 #[cfg(windows)]
 const ENTORNO_BASE: &[&str] = &[
@@ -85,6 +88,7 @@ pub struct Spec {
     pub(crate) plazo_amable: Duration,
     pub(crate) capacidad_stderr: usize,
     pub(crate) max_bytes_linea: usize,
+    pub(crate) capacidad_lineas: usize,
 }
 
 impl Spec {
@@ -98,6 +102,7 @@ impl Spec {
             plazo_amable: Duration::from_secs(5),
             capacidad_stderr: CAPACIDAD_STDERR_DEFECTO,
             max_bytes_linea: MAX_BYTES_LINEA_DEFECTO,
+            capacidad_lineas: CAPACIDAD_LINEAS_DEFECTO,
         }
     }
 
@@ -161,6 +166,14 @@ impl Spec {
     /// acumularla y se reporta como `Linea::Truncada`.
     pub fn max_bytes_linea(mut self, bytes: usize) -> Self {
         self.max_bytes_linea = bytes;
+        self
+    }
+
+    /// Líneas de stdout que pueden esperar sin consumir (por defecto 1024).
+    /// Al llenarse, el lector deja de leer y el hijo se bloquea al escribir.
+    /// Debe ser mayor que 0; `lanzar` rechaza 0 con `InvalidInput`.
+    pub fn capacidad_lineas(mut self, lineas: usize) -> Self {
+        self.capacidad_lineas = lineas;
         self
     }
 

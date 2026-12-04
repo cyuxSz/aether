@@ -1236,12 +1236,41 @@ fn identificadores_con_control_o_demasiado_largos_se_rechazan() {
         }
     }
 
+    // Caracteres de formato bidi o invisibles.
+    for c in [
+        '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{FEFF}',
+    ] {
+        for caso in [
+            solicitud(format!("req{c}1"), "Write".to_string()),
+            respuesta(format!("req{c}1")),
+        ] {
+            match decodificar_valor(caso) {
+                Err(ErrorClaude::Protocolo(msg)) => {
+                    assert!(!msg.contains(c), "el error no debe reflejar el valor");
+                }
+                otro => panic!("se esperaba error para U+{:04X}, llegó {otro:?}", c as u32),
+            }
+        }
+    }
+
     // En el límite exacto sigue aceptándose.
     let ok = solicitud("r".repeat(256), "t".repeat(256));
     assert!(matches!(
         decodificar_valor(ok),
         Ok(EventoClaude::SolicitudAprobacion(_))
     ));
+}
+
+/// Espera, con plazo, a que el subproceso de la sesión haya terminado.
+async fn esperar_terminacion(sesion: &SesionClaude) {
+    let inicio = std::time::Instant::now();
+    while sesion.terminacion_actual().is_none() {
+        assert!(
+            inicio.elapsed() < Duration::from_secs(20),
+            "el binario de prueba no terminó"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 // Seguimiento encolado: no se pierde si falla la escritura tras el `result`.
@@ -1260,8 +1289,9 @@ async fn e2e_fallo_al_despachar_seguimiento_conserva_cola_y_devuelve_resultado()
             .expect("encolar"),
         EstadoEnvio::Encolado { posicion: 1 }
     );
-    // Deja que el binario emita el `result` y salga, cerrando su stdin.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Espera a que el binario haya salido (stdin cerrado); su `result` queda
+    // ya en el pipe y se lee después.
+    esperar_terminacion(&sesion).await;
 
     let ev = con_limite(sesion.siguiente_evento())
         .await
@@ -1277,6 +1307,31 @@ async fn e2e_fallo_al_despachar_seguimiento_conserva_cola_y_devuelve_resultado()
     ));
     assert_eq!(sesion.pendientes_seguimiento(), 1);
     let _ = con_limite(sesion.cancelar()).await;
+}
+
+// Tras cancelar, un error de escritura diferido obsoleto no debe aflorar.
+#[tokio::test]
+async fn e2e_cancelar_descarta_el_error_de_escritura_pendiente() {
+    let mut sesion = con_limite(SesionClaude::iniciar(config_prueba("result_y_salir")))
+        .await
+        .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("primero", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    con_limite(sesion.enviar_mensaje("segundo", ModoEnvio::Seguir))
+        .await
+        .expect("encolar");
+    esperar_terminacion(&sesion).await;
+    let ev = con_limite(sesion.siguiente_evento())
+        .await
+        .expect("resultado");
+    assert!(matches!(ev, Some(EventoClaude::Resultado(_))));
+    // Queda un error de escritura diferido; cancelar lo descarta.
+    let _ = con_limite(sesion.cancelar()).await;
+    assert!(matches!(
+        con_limite(sesion.siguiente_evento()).await,
+        Ok(None)
+    ));
 }
 
 // Entradas de aprobación demasiado grandes se deniegan sin almacenarlas.

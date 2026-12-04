@@ -210,6 +210,11 @@ pub struct LimiteTasa {
 }
 
 /// Solicitud de aprobación interactiva (`control_request` / `can_use_tool`).
+///
+/// Seguridad: `display_name`, `tool_use_id`, `descripcion` y `entrada` vienen
+/// del subproceso y son datos no confiables. La capa que los muestre al
+/// usuario debe escapar su contenido (control, secuencias de terminal, texto
+/// bidi, marcado) antes de renderizarlos.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SolicitudAprobacion {
     pub request_id: String,
@@ -232,6 +237,9 @@ pub enum DecisionAprobacion {
 }
 
 /// Respuesta de control emitida por el CLI (`control_response`).
+///
+/// Seguridad: `subtype` y `error` (igual que `payload`) vienen del subproceso
+/// y son datos no confiables. La capa que los muestre debe escapar su contenido.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RespuestaControl {
     pub request_id: String,
@@ -327,8 +335,17 @@ fn texto(v: &Value, clave: &str) -> Option<String> {
 /// Longitud máxima en bytes de los identificadores que vienen del subproceso.
 const MAX_LONGITUD_IDENTIFICADOR: usize = 256;
 
+/// Caracteres de formato invisibles o de dirección bidi que no deben aparecer
+/// en identificadores: U+200B..U+200F, U+202A..U+202E, U+2066..U+2069 y U+FEFF.
+fn es_formato_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
 /// Rechaza (fail-closed) identificadores del subproceso con caracteres de
-/// control o demasiado largos, para que no inyecten secuencias en logs o
+/// control, de formato bidi/invisibles o demasiado largos, para que no inyecten secuencias en logs o
 /// terminal al interpolarse en mensajes de error.
 fn identificador_seguro(campo: &str, valor: String) -> Result<String, ErrorClaude> {
     if valor.len() > MAX_LONGITUD_IDENTIFICADOR {
@@ -336,9 +353,12 @@ fn identificador_seguro(campo: &str, valor: String) -> Result<String, ErrorClaud
             "{campo} demasiado largo (máximo {MAX_LONGITUD_IDENTIFICADOR} bytes)"
         )));
     }
-    if valor.chars().any(char::is_control) {
+    if valor
+        .chars()
+        .any(|c| c.is_control() || es_formato_invisible(c))
+    {
         return Err(ErrorClaude::Protocolo(format!(
-            "{campo} contiene caracteres de control"
+            "{campo} contiene caracteres de control o de formato invisibles"
         )));
     }
     Ok(valor)

@@ -370,7 +370,7 @@ async fn linea_mas_larga_que_el_tope_se_descarta_y_la_lectura_continua() {
     let mut p = lanzar(spec(&["larga", "100000"]).max_bytes_linea(1024)).expect("lanzar");
     assert_eq!(siguiente_json(&mut p).await, json!({"a": 1}));
     match con_limite(p.siguiente_linea()).await {
-        Some(Linea::Truncada { bytes }) => assert!(bytes >= 100_000, "bytes = {bytes}"),
+        Some(Linea::Truncada { bytes }) => assert_eq!(bytes, 100_001),
         otra => panic!("se esperaba línea truncada, llegó {otra:?}"),
     }
     assert_eq!(siguiente_json(&mut p).await, json!({"b": 2}));
@@ -388,4 +388,56 @@ async fn linea_dentro_del_tope_no_se_trunca() {
     }
     assert_eq!(siguiente_json(&mut p).await, json!({"b": 2}));
     con_limite(p.esperar()).await.expect("esperar");
+}
+
+#[tokio::test]
+async fn capacidad_cero_se_rechaza() {
+    let e = lanzar(spec(&["mixto"]).capacidad_lineas(0))
+        .err()
+        .expect("debe fallar");
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+// Sin consumidor, el canal acotado frena al lector y el hijo se bloquea al
+// escribir; cancelar sigue terminando.
+#[tokio::test]
+async fn rafaga_sin_consumidor_bloquea_al_hijo_y_cancelar_termina() {
+    let dir = dir_temporal();
+    let ruta = ruta_latido(&dir);
+    let ruta_s = ruta.to_string_lossy().into_owned();
+    let cap = 16;
+    let mut p = lanzar(
+        spec(&["rafaga", &ruta_s])
+            .capacidad_lineas(cap)
+            .plazo_amable(Duration::from_millis(200)),
+    )
+    .expect("lanzar");
+    esperar_latido_vivo(&ruta).await;
+    // El conteo se estabiliza: el hijo quedó bloqueado en su escritura.
+    let mut previo = tam(&ruta);
+    let inicio = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ahora = tam(&ruta);
+        if ahora == previo {
+            break;
+        }
+        previo = ahora;
+        assert!(
+            inicio.elapsed() < Duration::from_secs(20),
+            "el hijo nunca se bloqueó"
+        );
+    }
+    // Cota: cola + línea en vuelo + BufReader (8 KiB) + pipe del SO (hasta
+    // 1 MiB en algunos sistemas), a 100 bytes por línea.
+    let max = cap as u64 + 2 + (8 * 1024 + 1024 * 1024) / 100;
+    assert!(previo <= max, "líneas escritas = {previo}, máximo {max}");
+    let t = con_limite(p.cancelar()).await.expect("cancelar");
+    assert!(t.forzada, "el hijo bloqueado no sale solo: {t:?}");
+    // Solo quedan las líneas encoladas, no una cantidad ilimitada.
+    let mut leidas = 0;
+    while con_limite(p.siguiente_linea()).await.is_some() {
+        leidas += 1;
+    }
+    assert!(leidas <= cap, "se leyeron {leidas} líneas, cap {cap}");
 }

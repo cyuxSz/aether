@@ -46,7 +46,7 @@ const TOPE_EOF: Duration = Duration::from_secs(1);
 pub struct Proceso {
     pid: Option<u32>,
     stdin: Option<ChildStdin>,
-    lineas: mpsc::UnboundedReceiver<Linea>,
+    lineas: mpsc::Receiver<Linea>,
     stderr: Arc<Mutex<Anillo>>,
     term: watch::Receiver<Option<Terminacion>>,
     forzada: Arc<AtomicBool>,
@@ -57,6 +57,12 @@ pub struct Proceso {
 
 /// Lanza el proceso. Debe llamarse dentro de un runtime tokio.
 pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
+    if spec.capacidad_lineas == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "capacidad_lineas debe ser mayor que 0",
+        ));
+    }
     let mut cmd = spec.comando()?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -76,7 +82,7 @@ pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
     let stdout = hijo.stdout.take();
     let stderr_pipe = hijo.stderr.take();
 
-    let (tx, lineas) = mpsc::unbounded_channel();
+    let (tx, lineas) = mpsc::channel(spec.capacidad_lineas);
     let mut lectores = Vec::new();
     if let Some(out) = stdout {
         lectores.push(tokio::spawn(leer_stdout(out, tx, spec.max_bytes_linea)));
@@ -129,11 +135,7 @@ fn senal(_st: &std::process::ExitStatus) -> Option<i32> {
 ///
 /// Una línea que excede el tope se descarta hasta su salto de línea y se
 /// reporta como `Linea::Truncada`; la lectura posterior sigue normal.
-async fn leer_stdout(
-    out: tokio::process::ChildStdout,
-    tx: mpsc::UnboundedSender<Linea>,
-    max: usize,
-) {
+async fn leer_stdout(out: tokio::process::ChildStdout, tx: mpsc::Sender<Linea>, max: usize) {
     let mut lector = BufReader::new(out);
     let mut buf: Vec<u8> = Vec::new();
     let mut total: u64 = 0;
@@ -161,7 +163,7 @@ async fn leer_stdout(
         };
         lector.consume(consumir);
         if completa {
-            if !emitir_linea(&mut buf, total, descartando, &tx) {
+            if !emitir_linea(&mut buf, total, descartando, &tx).await {
                 return;
             }
             total = 0;
@@ -170,16 +172,19 @@ async fn leer_stdout(
     }
     // EOF sin salto de línea final: la última línea parcial también se emite.
     if total > 0 {
-        emitir_linea(&mut buf, total, descartando, &tx);
+        emitir_linea(&mut buf, total, descartando, &tx).await;
     }
 }
 
 /// Emite la línea acumulada; devuelve `false` si el receptor ya no existe.
-fn emitir_linea(
+///
+/// El canal es acotado: si el consumidor no lee, `send` espera, el lector
+/// deja de vaciar el pipe y el hijo se bloquea al escribir (contrapresión).
+async fn emitir_linea(
     buf: &mut Vec<u8>,
     total: u64,
     descartada: bool,
-    tx: &mpsc::UnboundedSender<Linea>,
+    tx: &mpsc::Sender<Linea>,
 ) -> bool {
     let linea = if descartada {
         Linea::Truncada { bytes: total }
@@ -196,7 +201,7 @@ fn emitir_linea(
         }
     };
     buf.clear();
-    tx.send(linea).is_ok()
+    tx.send(linea).await.is_ok()
 }
 
 async fn leer_stderr(mut err: tokio::process::ChildStderr, anillo: Arc<Mutex<Anillo>>) {
@@ -268,7 +273,13 @@ impl Proceso {
     async fn drenar(&mut self) {
         for h in std::mem::take(&mut self.lectores) {
             // Un nieto que heredó los pipes no debe colgarnos.
-            let _ = tokio::time::timeout(TOPE_EOF, h).await;
+            // Un lector bloqueado por un canal lleno que nadie consume se
+            // aborta al vencer el plazo; las líneas ya encoladas siguen
+            // disponibles para el consumidor.
+            let mut h = h;
+            if tokio::time::timeout(TOPE_EOF, &mut h).await.is_err() {
+                h.abort();
+            }
         }
     }
 
