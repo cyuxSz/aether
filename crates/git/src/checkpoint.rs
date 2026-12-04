@@ -601,14 +601,23 @@ mod pruebas {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_a_directorio_en_destino_se_rechaza() {
+    fn symlink_a_directorio_en_destino_no_se_atraviesa() {
         let (t, repo, cp) = instantanea_con_d_f();
         let fuera = t.path().join("fuera");
         std::fs::create_dir(&fuera).unwrap();
         std::fs::write(fuera.join("valioso"), "v").unwrap();
         std::os::unix::fs::symlink(&fuera, repo.raiz.join("d")).unwrap();
-        let e = repo.restaurar_checkpoint(&cp).unwrap_err();
-        assert!(matches!(e, GitError::ArgumentoInvalido(_)), "{e:?}");
+        // Un symlink no rastreado es una entrada sobrante: se puede quitar el enlace
+        // (sin tocar su destino) o rechazar; nunca escribir ni borrar a través de él.
+        match repo.restaurar_checkpoint(&cp) {
+            Ok(()) => {
+                let m = std::fs::symlink_metadata(repo.raiz.join("d")).unwrap();
+                assert!(m.is_dir(), "d debe ser un directorio real");
+                assert_eq!(std::fs::read_to_string(repo.raiz.join("d/f")).unwrap(), "x");
+                assert!(!fuera.join("f").exists());
+            }
+            Err(e) => assert!(matches!(e, GitError::ArgumentoInvalido(_)), "{e:?}"),
+        }
         assert_eq!(std::fs::read_to_string(fuera.join("valioso")).unwrap(), "v");
     }
 
