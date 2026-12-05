@@ -45,11 +45,13 @@ const FLAGS_OBLIGATORIOS: &[&str] = &[
     "stream-json",
     "--verbose",
     "--permission-mode",
-    "default",
+    "manual",
     "--permission-prompts",
     "host",
     "--permission-prompt-tool",
     "stdio",
+    "--settings",
+    "{\"permissions\":{\"ask\":[\"Write\",\"Edit\",\"NotebookEdit\",\"Bash\",\"PowerShell\"]}}",
 ];
 
 fn main() {
