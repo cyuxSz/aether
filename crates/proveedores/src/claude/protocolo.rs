@@ -337,7 +337,8 @@ const MAX_LONGITUD_IDENTIFICADOR: usize = 256;
 
 /// Caracteres de formato invisibles o de dirección bidi que no deben aparecer
 /// en identificadores: U+00AD, U+061C, U+200B..U+200F, U+2028..U+202E,
-/// U+2060..U+206F y U+FEFF.
+/// U+2060..U+206F, U+FEFF, U+180E, U+FFF9..U+FFFB y los caracteres de
+/// etiqueta U+E0000..U+E007F.
 fn es_formato_invisible(c: char) -> bool {
     matches!(
         c,
@@ -347,6 +348,9 @@ fn es_formato_invisible(c: char) -> bool {
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
+            | '\u{180E}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 

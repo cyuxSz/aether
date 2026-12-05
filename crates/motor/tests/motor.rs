@@ -1,0 +1,1479 @@
+//! Pruebas de integración de punta a punta y de contrato para `MotorHilo`.
+//!
+//! Usa `Almacen::en_memoria()` y los binarios auxiliares `claude_prueba` y
+//! `acp_prueba` de `aether-proveedores`, sin invocar agentes reales.
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+
+use aether_core::almacen::Almacen;
+use aether_core::dominio::{EstadoAprobacion, EstadoHilo, EstadoTurno, Instante, Rol};
+use aether_core::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
+use aether_core::orquestador::{Comando, ErrorDecision, Evento};
+use aether_motor::{ErrorMotor, EventoMotor, MotorHilo};
+use aether_proveedores::acp::{AgenteAcp, ConfigAcp};
+use aether_proveedores::agente::{
+    ConfigAgente, DecisionAgente, ErrorAgente, EventoAgente, RazonFinTurno,
+};
+use aether_proveedores::claude::ConfigClaude;
+use tempfile::NamedTempFile;
+
+static COMPILAR_BINARIOS: Once = Once::new();
+
+/// Estado persistido de un turno, leído de SQLite (los turnos cerrados ya no están en memoria).
+fn estado_turno(almacen: &Almacen, hilo: HiloId, turno: TurnoId) -> Option<EstadoTurno> {
+    almacen
+        .turnos_de_hilo(hilo)
+        .expect("turnos del hilo")
+        .into_iter()
+        .find(|t| t.id == turno)
+        .map(|t| t.estado)
+}
+
+/// Estado persistido de una aprobación, leído de SQLite (las decididas ya no están en memoria).
+fn estado_aprobacion(
+    almacen: &Almacen,
+    turno: TurnoId,
+    aprobacion: AprobacionId,
+) -> Option<EstadoAprobacion> {
+    almacen
+        .aprobaciones_de_turno(turno)
+        .expect("aprobaciones del turno")
+        .into_iter()
+        .find(|a| a.id == aprobacion)
+        .map(|a| a.estado)
+}
+
+fn raiz_workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("raíz del workspace")
+        .to_path_buf()
+}
+
+fn dir_perfil_target() -> PathBuf {
+    let exe = std::env::current_exe().expect("ruta del binario de prueba");
+    for ancestro in exe.ancestors() {
+        if matches!(
+            ancestro.file_name().and_then(|n| n.to_str()),
+            Some("deps" | "build")
+        ) && let Some(perfil) = ancestro.parent()
+        {
+            return perfil.to_path_buf();
+        }
+    }
+    let perfil = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| raiz_workspace().join("target"))
+        .join(perfil)
+}
+
+fn ruta_binario_prueba(nombre: &str, var_override: &str) -> PathBuf {
+    if let Some(ruta) = std::env::var_os(var_override) {
+        let p = PathBuf::from(ruta);
+        assert!(
+            p.is_file(),
+            "la variable {var_override} apunta a una ruta inexistente: {}",
+            p.display()
+        );
+        return p;
+    }
+
+    let ruta = dir_perfil_target().join(format!("{nombre}{}", std::env::consts::EXE_SUFFIX));
+    if !ruta.is_file() {
+        COMPILAR_BINARIOS.call_once(|| {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+            let mut cmd = Command::new(cargo);
+            cmd.current_dir(raiz_workspace()).args([
+                "build",
+                "-p",
+                "aether-proveedores",
+                "--bin",
+                "claude_prueba",
+                "--bin",
+                "acp_prueba",
+            ]);
+            if !cfg!(debug_assertions) {
+                cmd.arg("--release");
+            }
+            let estado = cmd
+                .status()
+                .expect("ejecutar cargo build para binarios auxiliares");
+            assert!(
+                estado.success(),
+                "falló la compilación de binarios auxiliares de aether-proveedores"
+            );
+        });
+    }
+
+    assert!(
+        ruta.is_file(),
+        "no se encontró el binario auxiliar en {}",
+        ruta.display()
+    );
+    ruta
+}
+
+fn bin_claude() -> PathBuf {
+    ruta_binario_prueba("claude_prueba", "AETHER_BIN_CLAUDE_PRUEBA")
+}
+
+fn bin_acp() -> PathBuf {
+    ruta_binario_prueba("acp_prueba", "AETHER_BIN_ACP_PRUEBA")
+}
+
+fn ruta_fixture_claude(nombre: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("proveedores")
+        .join("tests")
+        .join("fixtures")
+        .join(nombre)
+}
+
+fn ruta_fixture_acp(nombre: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("proveedores")
+        .join("tests")
+        .join("fixtures")
+        .join("acp")
+        .join(nombre)
+}
+
+fn config_claude_fixture_ruta(ruta: &Path) -> ConfigAgente {
+    let mut cfg = ConfigClaude {
+        programa: bin_claude().into_os_string(),
+        ..ConfigClaude::default()
+    };
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_MODO"),
+        OsString::from("reproducir"),
+    ));
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_FIXTURE"),
+        ruta.as_os_str().to_os_string(),
+    ));
+    ConfigAgente::Claude(cfg)
+}
+
+fn config_claude_reproducir(fixture: &str) -> ConfigAgente {
+    config_claude_fixture_ruta(&ruta_fixture_claude(fixture))
+}
+
+fn config_claude_terco(plazo_amable: Duration) -> ConfigAgente {
+    let mut cfg = ConfigClaude {
+        programa: bin_claude().into_os_string(),
+        plazo_amable: Some(plazo_amable),
+        ..ConfigClaude::default()
+    };
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_MODO"),
+        OsString::from("terco"),
+    ));
+    ConfigAgente::Claude(cfg)
+}
+
+fn config_acp_reproducir(agente: AgenteAcp, fixture: &str) -> ConfigAgente {
+    let mut cfg = ConfigAcp::con_agente(agente);
+    cfg.programa = bin_acp().into_os_string();
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_MODO"),
+        OsString::from("reproducir"),
+    ));
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_FIXTURE"),
+        ruta_fixture_acp(fixture).into_os_string(),
+    ));
+    ConfigAgente::Acp(cfg)
+}
+
+fn config_acp_modo(agente: AgenteAcp, modo: &str) -> ConfigAgente {
+    let mut cfg = ConfigAcp::con_agente(agente);
+    cfg.programa = bin_acp().into_os_string();
+    cfg.env
+        .push((OsString::from("AETHER_PRUEBA_MODO"), OsString::from(modo)));
+    ConfigAgente::Acp(cfg)
+}
+
+async fn con_limite<F: Future>(f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(20), f)
+        .await
+        .expect("tiempo agotado en prueba")
+}
+
+fn preparar_almacen_con_proyecto() -> (Arc<Mutex<Almacen>>, ProyectoId) {
+    let mut almacen = Almacen::en_memoria().expect("crear almacén en memoria");
+    let proyecto = ProyectoId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::CrearProyecto {
+                id: proyecto,
+                nombre: "Aether".to_owned(),
+                ruta: "C:/repo".to_owned(),
+            },
+            Instante(1),
+        )
+        .expect("crear proyecto");
+    (Arc::new(Mutex::new(almacen)), proyecto)
+}
+
+fn crear_hilo_en_almacen(
+    almacen: &Arc<Mutex<Almacen>>,
+    proyecto: ProyectoId,
+    titulo: &str,
+    proveedor: &str,
+) -> HiloId {
+    let hilo = HiloId::nuevo();
+    almacen
+        .lock()
+        .expect("lock almacén")
+        .ejecutar(
+            Comando::CrearHilo {
+                id: hilo,
+                proyecto,
+                titulo: titulo.to_owned(),
+                proveedor: proveedor.to_owned(),
+            },
+            Instante(2),
+        )
+        .expect("crear hilo");
+    hilo
+}
+
+// CA-1: Ciclo de turno completo y acumulación de salida (Claude y ACP).
+
+#[tokio::test]
+async fn e2e_claude_turno_simple_acumula_texto_y_completa() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+
+    let mut motor = con_limite(MotorHilo::crear_e_iniciar(
+        Arc::clone(&almacen),
+        proyecto,
+        "Hilo Claude simple",
+        "claude",
+        config_claude_reproducir("simple.ndjson"),
+    ))
+    .await
+    .expect("crear e iniciar motor Claude");
+
+    let hilo = motor.hilo_id();
+    assert!(motor.turno_activo().is_none());
+
+    let turno = con_limite(motor.enviar_mensaje("responde listo"))
+        .await
+        .expect("enviar mensaje");
+    assert_eq!(motor.turno_activo(), Some(turno));
+
+    // Durante el turno el almacén refleja el mensaje del usuario y el turno corriendo.
+    {
+        let guard = almacen.lock().expect("lock");
+        assert_eq!(
+            guard.estado().hilo(hilo).map(|h| h.estado),
+            Some(EstadoHilo::Ocupado)
+        );
+        assert_eq!(
+            guard
+                .turno_activo(hilo)
+                .expect("consulta turno")
+                .map(|t| t.id),
+            Some(turno)
+        );
+    }
+
+    let mut parciales = String::new();
+    let mut vio_fin = false;
+    while let Some(ev) = con_limite(motor.siguiente_evento())
+        .await
+        .expect("bombear evento")
+    {
+        match ev {
+            EventoMotor::Agente(EventoAgente::TextoParcial { texto }) => {
+                parciales.push_str(&texto);
+            }
+            EventoMotor::TurnoFinalizado {
+                turno: t,
+                estado,
+                razon,
+                mensaje_error,
+            } => {
+                assert_eq!(t, turno);
+                assert_eq!(estado, EstadoTurno::Completado);
+                assert_eq!(razon, RazonFinTurno::Completado);
+                assert!(mensaje_error.is_none());
+                vio_fin = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(vio_fin);
+    assert_eq!(parciales, "listo");
+    assert!(motor.turno_activo().is_none());
+    assert_eq!(
+        motor.session_id(),
+        Some("00000000-0000-4000-8000-000000000003")
+    );
+
+    // El almacén contiene un único mensaje acumulado del asistente (no fragmentado por delta).
+    {
+        let guard = almacen.lock().expect("lock");
+        assert_eq!(
+            guard.estado().hilo(hilo).map(|h| h.estado),
+            Some(EstadoHilo::Inactivo)
+        );
+        assert!(
+            guard
+                .turno_activo(hilo)
+                .expect("sin turno activo")
+                .is_none()
+        );
+        assert_eq!(
+            estado_turno(&guard, hilo, turno),
+            Some(EstadoTurno::Completado)
+        );
+        let mensajes = guard.mensajes_de_hilo(hilo).expect("mensajes de hilo");
+        assert_eq!(mensajes.len(), 2);
+        assert_eq!(mensajes[0].rol, Rol::Usuario);
+        assert_eq!(mensajes[0].contenido, "responde listo");
+        assert_eq!(mensajes[1].rol, Rol::Asistente);
+        assert_eq!(mensajes[1].turno, Some(turno));
+        assert_eq!(mensajes[1].contenido, "listo");
+    }
+
+    let term = con_limite(motor.cerrar()).await.expect("cerrar motor");
+    assert!(term.exito());
+}
+
+#[tokio::test]
+async fn e2e_acp_turno_simple_acumula_texto_y_completa() {
+    for (agente, proveedor, fixture, sid_esperado) in [
+        (
+            AgenteAcp::OpenCode,
+            "opencode",
+            "opencode-simple.log",
+            "ses_000000000000000000000001",
+        ),
+        (
+            AgenteAcp::Antigravity,
+            "antigravity",
+            "agy-simple.log",
+            "00000000-0000-4000-8000-000000000101",
+        ),
+    ] {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Hilo ACP simple", proveedor);
+
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_acp_reproducir(agente, fixture),
+        ))
+        .await
+        .expect("iniciar motor ACP");
+
+        assert_eq!(motor.session_id(), Some(sid_esperado));
+
+        let turno = con_limite(motor.enviar_mensaje("responde solo: listo"))
+            .await
+            .expect("enviar mensaje ACP");
+
+        let mut vio_lista = false;
+        let mut vio_fin = false;
+        while let Some(ev) = con_limite(motor.siguiente_evento())
+            .await
+            .expect("evento ACP")
+        {
+            match ev {
+                EventoMotor::Agente(EventoAgente::SesionLista { session_id, .. }) => {
+                    assert_eq!(session_id, sid_esperado);
+                    vio_lista = true;
+                }
+                EventoMotor::TurnoFinalizado {
+                    turno: t,
+                    estado,
+                    razon,
+                    ..
+                } => {
+                    assert_eq!(t, turno);
+                    assert_eq!(estado, EstadoTurno::Completado);
+                    assert_eq!(razon, RazonFinTurno::Completado);
+                    vio_fin = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(vio_lista && vio_fin);
+        assert!(motor.turno_activo().is_none());
+
+        {
+            let guard = almacen.lock().expect("lock");
+            assert_eq!(
+                estado_turno(&guard, hilo, turno),
+                Some(EstadoTurno::Completado)
+            );
+            assert_eq!(
+                guard.estado().hilo(hilo).map(|h| h.estado),
+                Some(EstadoHilo::Inactivo)
+            );
+            let mensajes = guard.mensajes_de_hilo(hilo).expect("mensajes");
+            assert_eq!(mensajes.len(), 2);
+            assert_eq!(mensajes[0].rol, Rol::Usuario);
+            assert_eq!(mensajes[1].rol, Rol::Asistente);
+            assert_eq!(mensajes[1].turno, Some(turno));
+            assert_eq!(mensajes[1].contenido, "listo");
+        }
+
+        assert!(con_limite(motor.cerrar()).await.expect("cerrar").exito());
+    }
+}
+
+// CA-2: Aprobaciones interactivas y mapeo AprobacionId <-> IdAprobacion.
+
+#[tokio::test]
+async fn e2e_claude_aprobacion_permitir_y_opcion_no_disponible() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Aprobación allow", "claude");
+
+    let mut motor = con_limite(MotorHilo::iniciar(
+        Arc::clone(&almacen),
+        hilo,
+        config_claude_reproducir("aprobacion-allow.log"),
+    ))
+    .await
+    .expect("iniciar motor");
+
+    let turno = con_limite(motor.enviar_mensaje("crea allow.txt"))
+        .await
+        .expect("enviar mensaje");
+
+    let mut aprobacion_vista = None;
+    let mut vio_fin = false;
+
+    while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+        match ev {
+            EventoMotor::AprobacionSolicitada {
+                aprobacion,
+                turno: t,
+                herramienta,
+                descripcion,
+                opciones,
+            } => {
+                assert_eq!(t, turno);
+                assert_eq!(herramienta, "Write");
+                assert_eq!(descripcion, "Write: allow.txt");
+                assert!(
+                    opciones.permitir_una_vez && !opciones.permitir_siempre && opciones.denegar
+                );
+                assert_eq!(motor.aprobaciones_pendientes(), 1);
+                aprobacion_vista = Some(aprobacion);
+
+                // El almacén refleja el turno esperando aprobación y la aprobación pendiente.
+                {
+                    let guard = almacen.lock().expect("lock");
+                    assert_eq!(
+                        estado_turno(&guard, hilo, turno),
+                        Some(EstadoTurno::EsperandoAprobacion)
+                    );
+                    assert_eq!(
+                        estado_aprobacion(&guard, turno, aprobacion),
+                        Some(EstadoAprobacion::Pendiente)
+                    );
+                }
+
+                // PermitirSiempre no existe en Claude y debe conservar la aprobación pendiente.
+                let err_opcion = motor
+                    .resolver_aprobacion(aprobacion, DecisionAgente::PermitirSiempre)
+                    .await;
+                assert!(matches!(
+                    err_opcion,
+                    Err(ErrorMotor::Agente(ErrorAgente::OpcionNoDisponible(
+                        "permitir_siempre"
+                    )))
+                ));
+                assert_eq!(motor.aprobaciones_pendientes(), 1);
+                {
+                    let guard = almacen.lock().expect("lock");
+                    assert_eq!(
+                        estado_aprobacion(&guard, turno, aprobacion),
+                        Some(EstadoAprobacion::Pendiente)
+                    );
+                    assert_eq!(
+                        estado_turno(&guard, hilo, turno),
+                        Some(EstadoTurno::EsperandoAprobacion)
+                    );
+                }
+
+                // Ahora sí se aprueba correctamente.
+                con_limite(motor.resolver_aprobacion(aprobacion, DecisionAgente::Permitir))
+                    .await
+                    .expect("aprobar");
+                assert_eq!(motor.aprobaciones_pendientes(), 0);
+                {
+                    let guard = almacen.lock().expect("lock");
+                    assert_eq!(
+                        estado_aprobacion(&guard, turno, aprobacion),
+                        Some(EstadoAprobacion::Aprobada)
+                    );
+                    assert_eq!(
+                        estado_turno(&guard, hilo, turno),
+                        Some(EstadoTurno::Corriendo)
+                    );
+                }
+
+                // Una segunda resolución sobre el mismo AprobacionId es rechazada por decisión.
+                let err_doble = motor
+                    .resolver_aprobacion(aprobacion, DecisionAgente::Permitir)
+                    .await;
+                assert!(matches!(
+                    err_doble,
+                    Err(ErrorMotor::Decision(ErrorDecision::AprobacionYaResuelta(id)))
+                        if id == aprobacion
+                ));
+            }
+            EventoMotor::TurnoFinalizado {
+                turno: t,
+                estado,
+                razon,
+                ..
+            } => {
+                assert_eq!(t, turno);
+                assert_eq!(estado, EstadoTurno::Completado);
+                assert_eq!(razon, RazonFinTurno::Completado);
+                vio_fin = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(aprobacion_vista.is_some() && vio_fin);
+
+    // El MensajeCompleto tras la aprobación quedó persistido como mensaje del asistente.
+    {
+        let guard = almacen.lock().expect("lock");
+        let mensajes = guard.mensajes_de_hilo(hilo).expect("mensajes");
+        assert!(
+            mensajes
+                .iter()
+                .any(|m| m.rol == Rol::Asistente && m.contenido.contains("allow.txt")),
+            "se esperaba el mensaje completo del asistente persistido: {mensajes:?}"
+        );
+    }
+
+    assert!(con_limite(motor.cerrar()).await.expect("cerrar").exito());
+}
+
+#[tokio::test]
+async fn e2e_claude_aprobacion_denegar() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Aprobación deny", "claude");
+
+    let mut motor = con_limite(MotorHilo::iniciar(
+        Arc::clone(&almacen),
+        hilo,
+        config_claude_reproducir("aprobacion-deny.log"),
+    ))
+    .await
+    .expect("iniciar motor");
+
+    let turno = con_limite(motor.enviar_mensaje("crea deny.txt"))
+        .await
+        .expect("enviar");
+
+    let mut aprobacion_id = None;
+    let mut vio_fin = false;
+
+    while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+        match ev {
+            EventoMotor::AprobacionSolicitada { aprobacion, .. } => {
+                aprobacion_id = Some(aprobacion);
+                con_limite(
+                    motor
+                        .resolver_aprobacion(aprobacion, DecisionAgente::Denegar { mensaje: None }),
+                )
+                .await
+                .expect("denegar");
+            }
+            EventoMotor::TurnoFinalizado {
+                turno: t,
+                estado,
+                razon,
+                ..
+            } => {
+                assert_eq!(t, turno);
+                assert_eq!(estado, EstadoTurno::Completado);
+                assert_eq!(razon, RazonFinTurno::Completado);
+                vio_fin = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let id = aprobacion_id.expect("debió recibirse AprobacionSolicitada");
+    assert!(vio_fin);
+    {
+        let guard = almacen.lock().expect("lock");
+        assert_eq!(
+            estado_aprobacion(&guard, turno, id),
+            Some(EstadoAprobacion::Rechazada)
+        );
+        assert_eq!(
+            estado_turno(&guard, hilo, turno),
+            Some(EstadoTurno::Completado)
+        );
+    }
+
+    assert!(con_limite(motor.cerrar()).await.expect("cerrar").exito());
+}
+
+#[tokio::test]
+async fn e2e_acp_aprobacion_permitir_y_denegar() {
+    // OpenCode allow -> turno completado, aprobación aprobada.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "OC allow", "opencode");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_acp_reproducir(AgenteAcp::OpenCode, "opencode-allow.log"),
+        ))
+        .await
+        .expect("iniciar oc allow");
+
+        let turno = con_limite(motor.enviar_mensaje("crea allow.txt"))
+            .await
+            .expect("enviar");
+
+        let mut aprob_id = None;
+        let mut vio_fin = false;
+        while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+            match ev {
+                EventoMotor::AprobacionSolicitada {
+                    aprobacion,
+                    herramienta,
+                    ..
+                } => {
+                    assert_eq!(herramienta, "write");
+                    aprob_id = Some(aprobacion);
+                    con_limite(motor.resolver_aprobacion(aprobacion, DecisionAgente::Permitir))
+                        .await
+                        .expect("permitir");
+                }
+                EventoMotor::TurnoFinalizado { estado, razon, .. } => {
+                    assert_eq!(estado, EstadoTurno::Completado);
+                    assert_eq!(razon, RazonFinTurno::Completado);
+                    vio_fin = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let id = aprob_id.expect("aprobación OC allow");
+        assert!(vio_fin);
+        {
+            let guard = almacen.lock().expect("lock");
+            assert_eq!(
+                estado_aprobacion(&guard, turno, id),
+                Some(EstadoAprobacion::Aprobada)
+            );
+            assert_eq!(
+                estado_turno(&guard, hilo, turno),
+                Some(EstadoTurno::Completado)
+            );
+        }
+        assert!(con_limite(motor.cerrar()).await.expect("cerrar").exito());
+    }
+
+    // OpenCode deny -> agente responde stopReason cancelled -> turno cancelado.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "OC deny", "opencode");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_acp_reproducir(AgenteAcp::OpenCode, "opencode-deny.log"),
+        ))
+        .await
+        .expect("iniciar oc deny");
+
+        let turno = con_limite(motor.enviar_mensaje("crea deny.txt"))
+            .await
+            .expect("enviar");
+
+        let mut aprob_id = None;
+        let mut vio_fin = false;
+        while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+            match ev {
+                EventoMotor::AprobacionSolicitada { aprobacion, .. } => {
+                    aprob_id = Some(aprobacion);
+                    con_limite(motor.resolver_aprobacion(
+                        aprobacion,
+                        DecisionAgente::Denegar { mensaje: None },
+                    ))
+                    .await
+                    .expect("denegar");
+                }
+                EventoMotor::TurnoFinalizado { estado, razon, .. } => {
+                    assert_eq!(estado, EstadoTurno::Cancelado);
+                    assert_eq!(razon, RazonFinTurno::Cancelado);
+                    vio_fin = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let id = aprob_id.expect("aprobación OC deny");
+        assert!(vio_fin);
+        {
+            let guard = almacen.lock().expect("lock");
+            assert_eq!(
+                estado_aprobacion(&guard, turno, id),
+                Some(EstadoAprobacion::Rechazada)
+            );
+            assert_eq!(
+                estado_turno(&guard, hilo, turno),
+                Some(EstadoTurno::Cancelado)
+            );
+        }
+        assert!(con_limite(motor.cerrar()).await.expect("cerrar").exito());
+    }
+
+    // Antigravity allow (id texto) y deny.
+    for (fixture, decision, estado_aprob) in [
+        (
+            "agy-cmdallow.log",
+            DecisionAgente::Permitir,
+            EstadoAprobacion::Aprobada,
+        ),
+        (
+            "agy-cmddeny.log",
+            DecisionAgente::Denegar { mensaje: None },
+            EstadoAprobacion::Rechazada,
+        ),
+    ] {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, fixture, "antigravity");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_acp_reproducir(AgenteAcp::Antigravity, fixture),
+        ))
+        .await
+        .expect("iniciar agy");
+
+        let turno = con_limite(motor.enviar_mensaje("ejecuta comando"))
+            .await
+            .expect("enviar");
+
+        let mut aprob_id = None;
+        let mut vio_fin = false;
+        while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+            match ev {
+                EventoMotor::AprobacionSolicitada { aprobacion, .. } => {
+                    aprob_id = Some(aprobacion);
+                    con_limite(motor.resolver_aprobacion(aprobacion, decision.clone()))
+                        .await
+                        .expect("resolver");
+                }
+                EventoMotor::TurnoFinalizado { estado, .. } => {
+                    assert_eq!(estado, EstadoTurno::Completado);
+                    vio_fin = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let id = aprob_id.expect("aprobación agy");
+        assert!(vio_fin);
+        {
+            let guard = almacen.lock().expect("lock");
+            assert_eq!(estado_aprobacion(&guard, turno, id), Some(estado_aprob));
+            assert_eq!(
+                estado_turno(&guard, hilo, turno),
+                Some(EstadoTurno::Completado)
+            );
+        }
+        assert!(con_limite(motor.cerrar()).await.expect("cerrar").exito());
+    }
+}
+
+// CA-3: Interrupción de turno y cancelación forzada coherentes.
+
+#[tokio::test]
+async fn e2e_claude_interrupcion_y_cancelacion_forzada() {
+    // Interrupción ordenada con cancelar.log.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Interrumpir Claude", "claude");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_claude_reproducir("cancelar.log"),
+        ))
+        .await
+        .expect("iniciar");
+
+        let turno = con_limite(motor.enviar_mensaje("cuenta del 1 al 300"))
+            .await
+            .expect("enviar");
+
+        let mut interrumpido = false;
+        let mut dreno_cancelado = false;
+        while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+            match ev {
+                EventoMotor::Agente(EventoAgente::SesionLista { .. }) if !interrumpido => {
+                    con_limite(motor.interrumpir_turno())
+                        .await
+                        .expect("interrumpir turno");
+                    interrumpido = true;
+
+                    // El almacén refleja de inmediato el turno cancelado y el hilo inactivo.
+                    let guard = almacen.lock().expect("lock");
+                    assert_eq!(
+                        estado_turno(&guard, hilo, turno),
+                        Some(EstadoTurno::Cancelado)
+                    );
+                    assert_eq!(
+                        guard.estado().hilo(hilo).map(|h| h.estado),
+                        Some(EstadoHilo::Inactivo)
+                    );
+                }
+                EventoMotor::Agente(EventoAgente::FinTurno {
+                    razon: RazonFinTurno::Cancelado,
+                    ..
+                }) => {
+                    dreno_cancelado = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(interrumpido && dreno_cancelado);
+        assert!(motor.turno_activo().is_none());
+        let _ = con_limite(motor.cerrar()).await.expect("cerrar");
+    }
+
+    // Cancelación forzada de un subproceso terco con turno activo.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Terco Claude", "claude");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_claude_terco(Duration::from_millis(150)),
+        ))
+        .await
+        .expect("iniciar terco");
+
+        let turno = con_limite(motor.enviar_mensaje("trabaja"))
+            .await
+            .expect("enviar terco");
+        let primero = con_limite(motor.siguiente_evento())
+            .await
+            .expect("evento terco");
+        assert!(matches!(
+            primero,
+            Some(EventoMotor::Agente(EventoAgente::SesionLista { .. }))
+        ));
+
+        let term = con_limite(motor.cancelar()).await.expect("cancelar terco");
+        assert!(term.forzada);
+        assert!(motor.turno_activo().is_none());
+
+        let guard = almacen.lock().expect("lock");
+        assert_eq!(
+            estado_turno(&guard, hilo, turno),
+            Some(EstadoTurno::Cancelado)
+        );
+        assert_eq!(
+            guard.estado().hilo(hilo).map(|h| h.estado),
+            Some(EstadoHilo::Inactivo)
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_acp_interrupcion_con_aprobaciones_pendientes() {
+    // Interrupción estándar en OpenCode y Antigravity.
+    for (agente, proveedor, fixture) in [
+        (AgenteAcp::OpenCode, "opencode", "opencode-cancel.log"),
+        (AgenteAcp::Antigravity, "antigravity", "agy-cancel.log"),
+    ] {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, fixture, proveedor);
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_acp_reproducir(agente, fixture),
+        ))
+        .await
+        .expect("iniciar");
+
+        let _ = con_limite(motor.siguiente_evento())
+            .await
+            .expect("SesionLista");
+        let turno = con_limite(motor.enviar_mensaje("escribe un poema largo"))
+            .await
+            .expect("enviar");
+
+        con_limite(motor.interrumpir_turno())
+            .await
+            .expect("interrumpir");
+
+        let mut dreno = false;
+        while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+            if matches!(
+                ev,
+                EventoMotor::Agente(EventoAgente::FinTurno {
+                    razon: RazonFinTurno::Cancelado,
+                    ..
+                })
+            ) {
+                dreno = true;
+                break;
+            }
+        }
+        assert!(dreno, "faltó drenar FinTurno::Cancelado en {fixture}");
+
+        {
+            let guard = almacen.lock().expect("lock");
+            assert_eq!(
+                estado_turno(&guard, hilo, turno),
+                Some(EstadoTurno::Cancelado)
+            );
+            assert_eq!(
+                guard.estado().hilo(hilo).map(|h| h.estado),
+                Some(EstadoHilo::Inactivo)
+            );
+        }
+        assert!(con_limite(motor.cerrar()).await.expect("cerrar").exito());
+    }
+
+    // Interrupción con dos aprobaciones pendientes simultáneas en ACP.
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let hilo = crear_hilo_en_almacen(&almacen, proyecto, "ACP dos permisos", "antigravity");
+    let mut motor = con_limite(MotorHilo::iniciar(
+        Arc::clone(&almacen),
+        hilo,
+        config_acp_modo(AgenteAcp::Antigravity, "cancelar_con_permiso_pendiente"),
+    ))
+    .await
+    .expect("iniciar");
+
+    let _ = con_limite(motor.siguiente_evento())
+        .await
+        .expect("SesionLista");
+    let turno = con_limite(motor.enviar_mensaje("ejecuta acciones"))
+        .await
+        .expect("enviar");
+
+    let aprobacion_primera = match con_limite(motor.siguiente_evento())
+        .await
+        .expect("primera solicitud")
+        .expect("evento")
+    {
+        EventoMotor::AprobacionSolicitada { aprobacion, .. } => aprobacion,
+        otro => panic!("se esperaba AprobacionSolicitada, llegó {otro:?}"),
+    };
+    let segunda = con_limite(motor.siguiente_evento())
+        .await
+        .expect("segunda solicitud")
+        .expect("evento");
+    assert!(matches!(
+        segunda,
+        EventoMotor::Agente(EventoAgente::SolicitudAprobacion { .. })
+    ));
+    assert_eq!(motor.aprobaciones_pendientes(), 2);
+
+    con_limite(motor.interrumpir_turno())
+        .await
+        .expect("interrumpir con permisos pendientes");
+    assert_eq!(motor.aprobaciones_pendientes(), 0);
+    assert!(motor.turno_activo().is_none());
+
+    {
+        let guard = almacen.lock().expect("lock");
+        assert_eq!(
+            estado_aprobacion(&guard, turno, aprobacion_primera),
+            Some(EstadoAprobacion::Rechazada)
+        );
+        assert_eq!(
+            estado_turno(&guard, hilo, turno),
+            Some(EstadoTurno::Cancelado)
+        );
+        assert_eq!(
+            guard.estado().hilo(hilo).map(|h| h.estado),
+            Some(EstadoHilo::Inactivo)
+        );
+    }
+
+    let fin = con_limite(motor.siguiente_evento())
+        .await
+        .expect("drenar FinTurno")
+        .expect("evento fin");
+    assert!(matches!(
+        fin,
+        EventoMotor::Agente(EventoAgente::FinTurno {
+            razon: RazonFinTurno::Cancelado,
+            ..
+        })
+    ));
+    assert!(con_limite(motor.cerrar()).await.expect("cerrar").exito());
+}
+
+// CA-4: Error de turno, error de protocolo y caída abrupta sin turnos colgados.
+
+#[tokio::test]
+async fn e2e_acp_error_de_turno_y_error_de_protocolo_cierran_turno_fallido() {
+    // Error JSON-RPC en session/prompt -> FinTurno(Error) -> EstadoTurno::Fallido.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Error turno ACP", "opencode");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_acp_modo(AgenteAcp::OpenCode, "error_turno"),
+        ))
+        .await
+        .expect("iniciar");
+
+        let _ = con_limite(motor.siguiente_evento())
+            .await
+            .expect("SesionLista");
+        let turno = con_limite(motor.enviar_mensaje("falla"))
+            .await
+            .expect("enviar");
+
+        let ev = con_limite(motor.siguiente_evento())
+            .await
+            .expect("leer FinTurno de error")
+            .expect("evento");
+        match ev {
+            EventoMotor::TurnoFinalizado {
+                turno: t,
+                estado,
+                razon,
+                mensaje_error,
+            } => {
+                assert_eq!(t, turno);
+                assert_eq!(estado, EstadoTurno::Fallido);
+                assert_eq!(razon, RazonFinTurno::Error);
+                assert!(
+                    mensaje_error
+                        .as_deref()
+                        .is_some_and(|m| m.contains("-32001"))
+                );
+            }
+            otro => panic!("se esperaba TurnoFinalizado(Fallido), llegó {otro:?}"),
+        }
+
+        assert!(motor.turno_activo().is_none());
+        {
+            let guard = almacen.lock().expect("lock");
+            assert_eq!(
+                estado_turno(&guard, hilo, turno),
+                Some(EstadoTurno::Fallido)
+            );
+            assert_eq!(
+                guard.estado().hilo(hilo).map(|h| h.estado),
+                Some(EstadoHilo::Inactivo)
+            );
+        }
+        assert!(con_limite(motor.cerrar()).await.expect("cerrar").exito());
+    }
+
+    // Error de protocolo en siguiente_evento (`resultado_invalido`) -> Err(ErrorMotor::Agente) + turno Fallido.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Protocolo inválido", "opencode");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_acp_modo(AgenteAcp::OpenCode, "resultado_invalido"),
+        ))
+        .await
+        .expect("iniciar");
+
+        let _ = con_limite(motor.siguiente_evento())
+            .await
+            .expect("SesionLista");
+        let turno = con_limite(motor.enviar_mensaje("invalido"))
+            .await
+            .expect("enviar");
+
+        let err = con_limite(motor.siguiente_evento()).await;
+        assert!(matches!(err, Err(ErrorMotor::Agente(_))));
+        assert!(motor.turno_activo().is_none());
+
+        {
+            let guard = almacen.lock().expect("lock");
+            assert_eq!(
+                estado_turno(&guard, hilo, turno),
+                Some(EstadoTurno::Fallido)
+            );
+            assert_eq!(
+                guard.estado().hilo(hilo).map(|h| h.estado),
+                Some(EstadoHilo::Inactivo)
+            );
+        }
+        let _ = con_limite(motor.cerrar()).await;
+    }
+}
+
+#[tokio::test]
+async fn e2e_caida_abrupta_de_proceso_no_deja_turno_colgado() {
+    // Caída en estado Corriendo con texto parcial previo: preserva texto y marca turno Fallido.
+    {
+        let mut fixture = NamedTempFile::new().expect("crear fixture temporal");
+        use std::io::Write;
+        writeln!(
+            fixture,
+            r#"<< {{"type":"user","message":{{"role":"user","content":"hola"}}}}
+>> {{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000055","cwd":"C:\\repo","model":"claude-haiku-5-5","permissionMode":"default","claude_code_version":"2.1.336","tools":[]}}
+>> {{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"antes de caer"}}}}}}
+<< {{"type":"salida_inmediata_simulada"}}"#
+        )
+        .expect("escribir fixture");
+
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Caída corriendo", "claude");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_claude_fixture_ruta(fixture.path()),
+        ))
+        .await
+        .expect("iniciar");
+
+        let turno = con_limite(motor.enviar_mensaje("hola"))
+            .await
+            .expect("enviar");
+
+        let mut vio_aborto = false;
+        while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+            if matches!(ev, EventoMotor::TurnoAbortadoPorCaida { turno: t } if t == turno) {
+                vio_aborto = true;
+            }
+        }
+        assert!(vio_aborto);
+        assert!(motor.turno_activo().is_none());
+
+        {
+            let guard = almacen.lock().expect("lock");
+            assert_eq!(
+                estado_turno(&guard, hilo, turno),
+                Some(EstadoTurno::Fallido)
+            );
+            assert_eq!(
+                guard.estado().hilo(hilo).map(|h| h.estado),
+                Some(EstadoHilo::Inactivo)
+            );
+            let mensajes = guard.mensajes_de_hilo(hilo).expect("mensajes");
+            assert!(
+                mensajes
+                    .iter()
+                    .any(|m| m.rol == Rol::Asistente && m.contenido == "antes de caer"),
+                "el texto acumulado antes de la caída debe conservarse: {mensajes:?}"
+            );
+        }
+
+        // El hilo queda libre y admite una nueva sesión y un nuevo turno sin bloqueos.
+        let mut motor2 = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_claude_reproducir("simple.ndjson"),
+        ))
+        .await
+        .expect("reiniciar en el mismo hilo");
+        let turno2 = con_limite(motor2.enviar_mensaje("responde listo"))
+            .await
+            .expect("segundo turno tras caída");
+        while let Some(ev) = con_limite(motor2.siguiente_evento())
+            .await
+            .expect("evento segundo turno")
+        {
+            if matches!(ev, EventoMotor::TurnoFinalizado { .. }) {
+                break;
+            }
+        }
+        assert_eq!(
+            estado_turno(&almacen.lock().expect("lock"), hilo, turno2),
+            Some(EstadoTurno::Completado)
+        );
+        assert!(con_limite(motor2.cerrar()).await.expect("cerrar").exito());
+    }
+
+    // Caída en estado EsperandoAprobacion: rechaza la aprobación pendiente y marca turno Fallido.
+    {
+        let mut fixture = NamedTempFile::new().expect("crear fixture temporal");
+        use std::io::Write;
+        writeln!(
+            fixture,
+            r#"<< {{"type":"user","message":{{"role":"user","content":"hola"}}}}
+>> {{"type":"control_request","request_id":"req-caida","request":{{"subtype":"can_use_tool","tool_name":"Write","input":{{"file_path":"a.txt"}}}}}}
+<< {{"type":"salida_inmediata_simulada"}}"#
+        )
+        .expect("escribir fixture");
+
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Caída aprobando", "claude");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_claude_fixture_ruta(fixture.path()),
+        ))
+        .await
+        .expect("iniciar");
+
+        let turno = con_limite(motor.enviar_mensaje("hola"))
+            .await
+            .expect("enviar");
+
+        let mut aprob_id = None;
+        let mut vio_aborto = false;
+        while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+            match ev {
+                EventoMotor::AprobacionSolicitada { aprobacion, .. } => {
+                    aprob_id = Some(aprobacion);
+                }
+                EventoMotor::TurnoAbortadoPorCaida { turno: t } if t == turno => {
+                    vio_aborto = true;
+                }
+                _ => {}
+            }
+        }
+
+        let id = aprob_id.expect("debió registrarse la aprobación");
+        assert!(vio_aborto);
+        assert_eq!(motor.aprobaciones_pendientes(), 0);
+
+        let guard = almacen.lock().expect("lock");
+        assert_eq!(
+            estado_aprobacion(&guard, turno, id),
+            Some(EstadoAprobacion::Rechazada)
+        );
+        assert_eq!(
+            estado_turno(&guard, hilo, turno),
+            Some(EstadoTurno::Fallido)
+        );
+        assert_eq!(
+            guard.estado().hilo(hilo).map(|h| h.estado),
+            Some(EstadoHilo::Inactivo)
+        );
+    }
+}
+
+// CA-5: Validación de estado, creación de hilo y errores tipados.
+
+#[tokio::test]
+async fn rechaza_comandos_y_estados_invalidos_sin_corromper_almacen() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+
+    // Proyecto inexistente en crear_e_iniciar -> ErrorMotor::Decision(ProyectoNoExiste).
+    let proyecto_ajeno = ProyectoId::nuevo();
+    let err_proy = con_limite(MotorHilo::crear_e_iniciar(
+        Arc::clone(&almacen),
+        proyecto_ajeno,
+        "Hilo inválido",
+        "claude",
+        config_claude_reproducir("simple.ndjson"),
+    ))
+    .await;
+    assert!(matches!(
+        err_proy,
+        Err(ErrorMotor::Decision(ErrorDecision::ProyectoNoExiste(p))) if p == proyecto_ajeno
+    ));
+
+    // Hilo inexistente en iniciar -> ErrorMotor::Decision(HiloNoExiste).
+    let hilo_ajeno = HiloId::nuevo();
+    let err_hilo = con_limite(MotorHilo::iniciar(
+        Arc::clone(&almacen),
+        hilo_ajeno,
+        config_claude_reproducir("simple.ndjson"),
+    ))
+    .await;
+    assert!(matches!(
+        err_hilo,
+        Err(ErrorMotor::Decision(ErrorDecision::HiloNoExiste(h))) if h == hilo_ajeno
+    ));
+
+    // Crear hilo válido con crear_e_iniciar usando proceso terco.
+    let mut motor = con_limite(MotorHilo::crear_e_iniciar(
+        Arc::clone(&almacen),
+        proyecto,
+        "Hilo validaciones",
+        "claude",
+        config_claude_terco(Duration::from_millis(150)),
+    ))
+    .await
+    .expect("crear e iniciar");
+    let hilo = motor.hilo_id();
+
+    // Interrumpir sin turno activo -> ErrorMotor::EstadoInvalido.
+    assert!(matches!(
+        motor.interrumpir_turno().await,
+        Err(ErrorMotor::EstadoInvalido(_))
+    ));
+
+    // Resolver aprobación inexistente -> ErrorMotor::Decision(AprobacionNoExiste).
+    let aprob_inexistente = AprobacionId::nuevo();
+    assert!(matches!(
+        motor
+            .resolver_aprobacion(aprob_inexistente, DecisionAgente::Permitir)
+            .await,
+        Err(ErrorMotor::Decision(ErrorDecision::AprobacionNoExiste(id))) if id == aprob_inexistente
+    ));
+
+    // Mensaje vacío -> ErrorMotor::Decision(ContenidoVacio) sin dejar mensaje ni turno.
+    assert!(matches!(
+        motor.enviar_mensaje("   ").await,
+        Err(ErrorMotor::Decision(ErrorDecision::ContenidoVacio { .. }))
+    ));
+    {
+        let guard = almacen.lock().expect("lock");
+        assert!(guard.mensajes_de_hilo(hilo).expect("mensajes").is_empty());
+        assert!(guard.turno_activo(hilo).expect("turno").is_none());
+    }
+
+    // Iniciar turno real y verificar que un segundo enviar_mensaje se rechaza sin agregar mensaje huérfano.
+    let turno = con_limite(motor.enviar_mensaje("primer turno"))
+        .await
+        .expect("iniciar primer turno");
+    assert!(matches!(
+        motor.enviar_mensaje("segundo simultáneo").await,
+        Err(ErrorMotor::Decision(ErrorDecision::TurnoActivoEnHilo(h))) if h == hilo
+    ));
+    {
+        let guard = almacen.lock().expect("lock");
+        let mensajes = guard.mensajes_de_hilo(hilo).expect("mensajes");
+        assert_eq!(mensajes.len(), 1);
+        assert_eq!(mensajes[0].contenido, "primer turno");
+        assert_eq!(
+            guard.turno_activo(hilo).expect("turno").map(|t| t.id),
+            Some(turno)
+        );
+    }
+
+    let _ = con_limite(motor.cancelar()).await.expect("cancelar");
+}
+
+// CA-6: Concurrencia de Arc<Mutex<Almacen>> sin retener el lock en .await.
+
+#[tokio::test]
+async fn almacen_accesible_concurrentemente_durante_espera_de_sesion() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let suscripcion = almacen.lock().expect("lock").suscribir();
+
+    let mut motor = con_limite(MotorHilo::crear_e_iniciar(
+        Arc::clone(&almacen),
+        proyecto,
+        "Concurrencia almacén",
+        "claude",
+        config_claude_terco(Duration::from_millis(150)),
+    ))
+    .await
+    .expect("crear e iniciar terco");
+    let hilo = motor.hilo_id();
+
+    let turno = con_limite(motor.enviar_mensaje("espera bloqueada"))
+        .await
+        .expect("enviar");
+
+    // Consumir SesionLista; la siguiente lectura quedará suspendida esperando stdout.
+    let primero = con_limite(motor.siguiente_evento())
+        .await
+        .expect("SesionLista");
+    assert!(matches!(
+        primero,
+        Some(EventoMotor::Agente(EventoAgente::SesionLista { .. }))
+    ));
+
+    // Mientras `siguiente_evento()` está en espera asíncrona, el Mutex del almacén debe estar libre.
+    {
+        let fut = motor.siguiente_evento();
+        tokio::pin!(fut);
+
+        tokio::select! {
+            res = &mut fut => {
+                panic!("el proceso terco no debía emitir más eventos, devolvió {res:?}");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                let guard = almacen
+                    .try_lock()
+                    .expect("el lock del almacén NO debe retenerse durante un .await");
+                assert_eq!(
+                    guard.turno_activo(hilo).expect("turno activo").map(|t| t.id),
+                    Some(turno)
+                );
+            }
+        }
+    }
+
+    // Verificar que la suscripción del almacén recibió los eventos confirmados en orden.
+    let mut eventos = Vec::new();
+    while let Ok(ev) = suscripcion.try_recv() {
+        eventos.push(ev.evento);
+    }
+    assert!(
+        eventos
+            .iter()
+            .any(|e| matches!(e, Evento::HiloCreado { .. }))
+    );
+    assert!(
+        eventos
+            .iter()
+            .any(|e| matches!(e, Evento::MensajeAgregado { .. }))
+    );
+    assert!(
+        eventos
+            .iter()
+            .any(|e| matches!(e, Evento::TurnoIniciado { .. }))
+    );
+
+    let _ = con_limite(motor.cancelar()).await.expect("cancelar terco");
+}
+
+// Un fallo del almacén al cerrar no debe perder el turno activo del motor.
+#[tokio::test]
+async fn fallo_del_almacen_al_cerrar_conserva_el_turno_activo() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let mut motor = con_limite(MotorHilo::crear_e_iniciar(
+        Arc::clone(&almacen),
+        proyecto,
+        "Fallo de cierre",
+        "claude",
+        config_claude_terco(Duration::from_millis(150)),
+    ))
+    .await
+    .expect("crear e iniciar");
+    let turno = con_limite(motor.enviar_mensaje("trabaja"))
+        .await
+        .expect("enviar");
+
+    // Envenena el mutex para que el cierre en el almacén falle.
+    let envenenador = Arc::clone(&almacen);
+    let _ = std::thread::spawn(move || {
+        let _guard = envenenador.lock().expect("lock");
+        panic!("envenenar el almacén");
+    })
+    .join();
+
+    let res = con_limite(motor.cancelar()).await;
+    assert!(matches!(res, Err(ErrorMotor::EstadoInvalido(_))));
+    assert_eq!(motor.turno_activo(), Some(turno));
+}
