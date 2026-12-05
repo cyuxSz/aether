@@ -595,16 +595,27 @@ impl SesionAcp {
             ));
         }
         // Una solicitud fuera de turno, de otra sesión, con carga enorme o con
-        // el turno ya interrumpido no se retiene: se cancela de inmediato y el
-        // evento se emite sin quedar pendiente.
-        if !self.turno_activo
-            || self.turno_interrumpido
-            || sol.session_id != self.session_id
-            || sol.bytes_llamada > MAX_BYTES_ENTRADA_APROBACION
-        {
+        // el turno ya interrumpido no se retiene: se cancela de inmediato y se
+        // informa como rechazada, sin quedar pendiente.
+        let motivo = if sol.session_id != self.session_id {
+            Some("solicitud de permiso de otra sesión".to_owned())
+        } else if !self.turno_activo || self.turno_interrumpido {
+            Some("solicitud de permiso fuera de turno".to_owned())
+        } else if sol.bytes_llamada > MAX_BYTES_ENTRADA_APROBACION {
+            Some(format!(
+                "llamada demasiado grande ({} bytes; máximo {MAX_BYTES_ENTRADA_APROBACION})",
+                sol.bytes_llamada
+            ))
+        } else {
+            None
+        };
+        if let Some(motivo) = motivo {
             let respuesta = codificar_respuesta_permiso(&sol.id, &DecisionPermiso::Cancelar)?;
             self.proceso.escribir_json(&respuesta).await?;
-            return Ok(EventoAcp::SolicitudPermiso(sol));
+            return Ok(EventoAcp::SolicitudPermisoRechazada {
+                solicitud: sol,
+                motivo,
+            });
         }
         if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
             // El agente no debe quedar esperando una respuesta que no llegará. La escritura es

@@ -1599,7 +1599,12 @@ async fn e2e_aprobacion_con_entrada_enorme_se_deniega_sin_guardarla() {
     while let Some(ev) = con_limite(sesion.siguiente_evento()).await.expect("evento") {
         match ev {
             EventoClaude::SolicitudAprobacion(_) => {
+                panic!("la solicitud enorme no debe quedar pendiente")
+            }
+            EventoClaude::SolicitudAprobacionRechazada { solicitud, motivo } => {
                 vista = true;
+                assert_eq!(solicitud.request_id, "req-enorme");
+                assert!(motivo.contains("demasiado grande"), "{motivo}");
                 assert_eq!(sesion.aprobaciones_pendientes(), 0);
             }
             EventoClaude::Resultado(r) => {
@@ -1622,6 +1627,104 @@ async fn e2e_aprobacion_con_entrada_enorme_se_deniega_sin_guardarla() {
             .await,
         Err(ErrorClaude::AprobacionDesconocida(_))
     ));
+    let _ = con_limite(sesion.cancelar()).await;
+}
+
+#[tokio::test]
+async fn aprobacion_fuera_de_turno_se_deniega_sin_retenerla() {
+    let mut sesion = con_limite(SesionClaude::iniciar(config_prueba(
+        "aprobacion_fuera_de_turno",
+    )))
+    .await
+    .expect("iniciar");
+
+    let ev = con_limite(sesion.siguiente_evento())
+        .await
+        .expect("evento")
+        .expect("solicitud fuera de turno");
+    match &ev {
+        EventoClaude::SolicitudAprobacionRechazada { solicitud, motivo } => {
+            assert_eq!(solicitud.request_id, "req-fuera");
+            assert!(motivo.contains("fuera de turno"), "{motivo}");
+        }
+        otro => panic!("se esperaba una solicitud rechazada, llegó {otro:?}"),
+    }
+    assert_eq!(sesion.aprobaciones_pendientes(), 0);
+    assert!(matches!(
+        con_limite(sesion.responder_aprobacion(
+            "req-fuera",
+            DecisionAprobacion::Permitir {
+                entrada_actualizada: None
+            }
+        ))
+        .await,
+        Err(ErrorClaude::AprobacionDesconocida(_))
+    ));
+
+    let ev = con_limite(sesion.siguiente_evento())
+        .await
+        .expect("evento")
+        .expect("respuesta registrada por el agente");
+    let EventoClaude::Desconocido(v) = ev else {
+        panic!("se esperaba prueba_respuesta, llegó {ev:?}");
+    };
+    assert_eq!(v["request_id"], "req-fuera");
+    assert_eq!(v["behavior"], "deny");
+    let _ = con_limite(sesion.cancelar()).await;
+}
+
+#[tokio::test]
+async fn interrumpir_deniega_y_descarta_las_aprobaciones_pendientes() {
+    let mut sesion = con_limite(SesionClaude::iniciar(config_prueba(
+        "aprobaciones_e_interrupcion",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    for esperado in ["req-a", "req-b"] {
+        match con_limite(sesion.siguiente_evento()).await.expect("evento") {
+            Some(EventoClaude::SolicitudAprobacion(sol)) => assert_eq!(sol.request_id, esperado),
+            otro => panic!("se esperaba {esperado}, llegó {otro:?}"),
+        }
+    }
+    assert_eq!(sesion.aprobaciones_pendientes(), 2);
+
+    con_limite(sesion.interrumpir_turno())
+        .await
+        .expect("interrumpir");
+    assert_eq!(sesion.aprobaciones_pendientes(), 0);
+    assert!(matches!(
+        con_limite(sesion.responder_aprobacion(
+            "req-a",
+            DecisionAprobacion::Permitir {
+                entrada_actualizada: None
+            }
+        ))
+        .await,
+        Err(ErrorClaude::AprobacionDesconocida(_))
+    ));
+
+    // Una solicitud que llega con el turno ya interrumpido tampoco se retiene.
+    match con_limite(sesion.siguiente_evento()).await.expect("evento") {
+        Some(EventoClaude::SolicitudAprobacionRechazada { solicitud, .. }) => {
+            assert_eq!(solicitud.request_id, "req-tarde");
+        }
+        otro => panic!("se esperaba req-tarde rechazada, llegó {otro:?}"),
+    }
+    assert_eq!(sesion.aprobaciones_pendientes(), 0);
+
+    let Some(EventoClaude::Desconocido(v)) =
+        con_limite(sesion.siguiente_evento()).await.expect("evento")
+    else {
+        panic!("se esperaba prueba_respuestas");
+    };
+    assert_eq!(v["interrumpido"], true);
+    assert_eq!(v["respuestas"], json!(["req-a:deny", "req-b:deny"]));
+    assert_eq!(v["tarde"], "req-tarde:deny");
+    let fin = con_limite(sesion.siguiente_evento()).await.expect("evento");
+    assert!(matches!(fin, Some(EventoClaude::Resultado(_))), "{fin:?}");
     let _ = con_limite(sesion.cancelar()).await;
 }
 

@@ -1308,7 +1308,12 @@ async fn e2e_limite_aprobaciones_pendientes_y_entrada_enorme() {
     {
         match ev {
             EventoAcp::SolicitudPermiso(_) => {
+                panic!("la solicitud enorme no debe quedar pendiente")
+            }
+            EventoAcp::SolicitudPermisoRechazada { solicitud, motivo } => {
                 vista = true;
+                assert_eq!(solicitud.id, IdRpc::Texto("perm-enorme".to_string()));
+                assert!(motivo.contains("demasiado grande"), "{motivo}");
                 assert_eq!(sesion_enorme.aprobaciones_pendientes(), 0);
             }
             EventoAcp::Actualizacion(a) => {
@@ -1693,7 +1698,10 @@ async fn e2e_permisos_fuera_de_turno_o_de_otra_sesion_se_cancelan() {
         .await
         .expect("evento")
         .expect("permiso fuera de turno");
-    assert!(matches!(ev, EventoAcp::SolicitudPermiso(_)));
+    assert!(
+        matches!(&ev, EventoAcp::SolicitudPermisoRechazada { motivo, .. } if motivo.contains("fuera de turno")),
+        "llegó: {ev:?}"
+    );
     assert_eq!(sesion.aprobaciones_pendientes(), 0);
 
     con_limite(sesion.enviar_mensaje("hola", ModoEnvio::Seguir))
@@ -1703,7 +1711,10 @@ async fn e2e_permisos_fuera_de_turno_o_de_otra_sesion_se_cancelan() {
         .await
         .expect("evento")
         .expect("permiso de otra sesión");
-    assert!(matches!(ev, EventoAcp::SolicitudPermiso(_)));
+    assert!(
+        matches!(&ev, EventoAcp::SolicitudPermisoRechazada { motivo, .. } if motivo.contains("otra sesión")),
+        "llegó: {ev:?}"
+    );
     assert_eq!(sesion.aprobaciones_pendientes(), 0);
 
     let fin = con_limite(sesion.siguiente_evento())
@@ -1905,10 +1916,15 @@ async fn solicitud_invalida_se_cancela_aun_con_el_limite_de_pendientes_lleno() {
     con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
         .await
         .expect("enviar");
-    for _ in 0..=MAX_APROBACIONES_PENDIENTES {
+    for _ in 0..MAX_APROBACIONES_PENDIENTES {
         let ev = con_limite(sesion.siguiente_evento()).await.expect("evento");
         assert!(matches!(ev, Some(EventoAcp::SolicitudPermiso(_))));
     }
+    let ev = con_limite(sesion.siguiente_evento()).await.expect("evento");
+    assert!(
+        matches!(ev, Some(EventoAcp::SolicitudPermisoRechazada { .. })),
+        "llegó: {ev:?}"
+    );
     assert_eq!(
         sesion.aprobaciones_pendientes(),
         MAX_APROBACIONES_PENDIENTES

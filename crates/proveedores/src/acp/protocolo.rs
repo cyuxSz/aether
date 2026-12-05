@@ -89,6 +89,12 @@ pub enum EventoAcp {
     Actualizacion(ActualizacionSesion),
     /// Solicitud interactiva de permiso (`session/request_permission`).
     SolicitudPermiso(SolicitudPermiso),
+    /// Solicitud de permiso que la sesión canceló automáticamente sin
+    /// retenerla (fuera de turno, de otra sesión, carga enorme...). No admite respuesta.
+    SolicitudPermisoRechazada {
+        solicitud: SolicitudPermiso,
+        motivo: String,
+    },
     /// Petición del agente rechazada automáticamente con error JSON-RPC `-32601`.
     PeticionNoSoportada {
         id: IdRpc,

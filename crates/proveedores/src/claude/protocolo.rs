@@ -19,6 +19,12 @@ pub enum EventoClaude {
     EventoStream(EventoStream),
     LimiteTasa(LimiteTasa),
     SolicitudAprobacion(SolicitudAprobacion),
+    /// Solicitud `can_use_tool` que la sesión denegó automáticamente sin
+    /// retenerla (fuera de turno, entrada enorme...). No admite respuesta.
+    SolicitudAprobacionRechazada {
+        solicitud: SolicitudAprobacion,
+        motivo: String,
+    },
     RespuestaControl(RespuestaControl),
     Resultado(ResultadoTurno),
     /// Mensaje JSON cuyo tipo o subtipo no está modelado; conserva el valor crudo.
