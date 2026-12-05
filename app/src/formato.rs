@@ -78,6 +78,8 @@ const MARCA_CONTROL: char = '\u{FFFD}';
 const MAX_CUERPO_CSI: usize = 32;
 
 /// Caracteres de formato invisibles, separadores de linea o de control bidireccional.
+///
+/// No incluye los selectores de variacion: ver [`es_selector_variacion`].
 fn es_formato_invisible(c: char) -> bool {
     matches!(
         c,
@@ -91,6 +93,16 @@ fn es_formato_invisible(c: char) -> bool {
             | '\u{FFF9}'..='\u{FFFB}'
             | '\u{E0000}'..='\u{E007F}'
     )
+}
+
+/// Selectores de variacion (U+FE00 a U+FE0F y U+E0100 a U+E01EF).
+///
+/// Son invisibles, asi que se marcan en texto de una linea (nombres, comandos,
+/// errores) y se rechazan en URLs, donde podrian disfrazar el contenido. En los
+/// mensajes multilinea se conservan porque forman parte de emoji legitimos
+/// como `❤️` o `1️⃣`.
+fn es_selector_variacion(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
 /// Bytes de la secuencia CSI completa y bien formada al inicio de `resto`.
@@ -123,11 +135,16 @@ fn largo_csi(resto: &str) -> Option<usize> {
 /// como `\u{FFFD}`; `\r\n` cuenta como un solo salto de linea. Con `multilinea`
 /// conserva `\n` y `\t` y quita solo secuencias CSI completas y bien formadas
 /// (colores, estilos); sin `multilinea` no quita nada, muestra los saltos como
-/// `␤` y los tabuladores como espacios.
-fn limpiar(texto: &str, multilinea: bool) -> String {
-    let mut salida = String::with_capacity(texto.len());
+/// `␤`, los tabuladores como espacios y marca los selectores de variacion.
+///
+/// Deja de recorrer en cuanto la salida pasa de `tope` bytes: lo que sigue se
+/// descartaria al acotar.
+fn limpiar(texto: &str, multilinea: bool, tope: usize) -> String {
+    let mut salida = String::with_capacity(texto.len().min(tope.saturating_add(4)));
     let mut i = 0;
-    while let Some(c) = texto[i..].chars().next() {
+    while salida.len() <= tope
+        && let Some(c) = texto[i..].chars().next()
+    {
         let resto = &texto[i..];
         if multilinea
             && c == '\x1b'
@@ -145,6 +162,7 @@ fn limpiar(texto: &str, multilinea: bool) -> String {
             '\t' => ' ',
             '\x1b' => MARCA_ESC,
             c if c.is_control() || es_formato_invisible(c) => MARCA_CONTROL,
+            c if !multilinea && es_selector_variacion(c) => MARCA_CONTROL,
             c => c,
         };
         salida.push(visible);
@@ -178,18 +196,19 @@ fn acotar(mut texto: String, max_bytes: usize) -> String {
 ///
 /// No elimina ningun caracter: lo que no se puede mostrar queda marcado.
 pub fn sanear_linea_agente(texto: &str, max_bytes: usize) -> String {
-    acotar(limpiar(texto, false), max_bytes)
+    acotar(limpiar(texto, false, max_bytes), max_bytes)
 }
 
 /// Texto no confiable multilinea (contenido de mensajes).
 pub fn sanear_texto_agente(texto: &str, max_bytes: usize) -> String {
-    acotar(limpiar(texto, true), max_bytes)
+    acotar(limpiar(texto, true, max_bytes), max_bytes)
 }
 
 /// Indica si `url` es un destino web que se puede abrir con un clic.
 ///
 /// Solo acepta `http://` y `https://` con algo detras del esquema y sin
-/// espacios, controles, formato invisible ni marcas de saneamiento.
+/// espacios, controles, formato invisible, selectores de variacion ni marcas
+/// de saneamiento.
 pub fn es_url_segura(url: &str) -> bool {
     let minusculas = url.get(..8).unwrap_or(url).to_ascii_lowercase();
     let resto = if minusculas.starts_with("https://") {
@@ -205,6 +224,7 @@ pub fn es_url_segura(url: &str) -> bool {
             c.is_whitespace()
                 || c.is_control()
                 || es_formato_invisible(c)
+                || es_selector_variacion(c)
                 || matches!(c, MARCA_ESC | MARCA_SALTO | MARCA_CONTROL)
         })
 }

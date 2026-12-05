@@ -22,10 +22,27 @@ pub fn crear_directorio(dir: &Path) -> std::io::Result<()> {
         }
         match std::fs::DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {
-                // Si el sistema de archivos no admite permisos POSIX, el directorio sigue siendo usable.
-                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-                Ok(())
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Sin seguir enlaces: un symlink o un archivo en la ruta final no se toca.
+                let meta = std::fs::symlink_metadata(dir)?;
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "la ruta del directorio de datos es un enlace simbolico",
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "la ruta del directorio de datos existe y no es un directorio",
+                    ));
+                }
+                match std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+                    Ok(()) => Ok(()),
+                    // Si el sistema de archivos no admite permisos POSIX, el directorio sigue siendo usable.
+                    Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         }

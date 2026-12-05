@@ -30,6 +30,8 @@ pub const INTERVALO_REPARSEO_STREAMING: Duration = Duration::from_millis(80);
 pub const MAX_BYTES_MARKDOWN: usize = 256 * 1024;
 /// Mensajes de seguimiento que se pueden dejar en cola a la vez.
 pub const MAX_COLA_SEGUIMIENTO_UI: usize = 8;
+/// Tope de bytes del texto que se acumula en el mensaje que se sigue recibiendo.
+pub const MAX_BYTES_EN_VIVO: usize = 1024 * 1024;
 
 /// Configuracion del agente a partir del proveedor del hilo y la ruta del proyecto.
 ///
@@ -182,7 +184,8 @@ impl ComposerEstado {
         self.marcado.clone()
     }
 
-    fn piso(&self, mut i: usize) -> usize {
+    /// Mayor limite de caracter que no pasa de `i` ni del final del texto.
+    pub fn piso(&self, mut i: usize) -> usize {
         i = i.min(self.texto.len());
         while !self.texto.is_char_boundary(i) {
             i -= 1;
@@ -196,6 +199,25 @@ impl ComposerEstado {
             i += 1;
         }
         i
+    }
+
+    /// Offset en UTF-16 del byte `byte`, llevado antes al limite de caracter anterior.
+    pub fn a_utf16(&self, byte: usize) -> usize {
+        self.texto[..self.piso(byte)].encode_utf16().count()
+    }
+
+    /// Offset en bytes, siempre en limite de caracter, del offset UTF-16 `utf16`.
+    ///
+    /// Un offset que cae en medio de un par sustituto avanza al caracter siguiente.
+    pub fn desde_utf16(&self, utf16: usize) -> usize {
+        let mut cuenta = 0;
+        for (i, c) in self.texto.char_indices() {
+            if cuenta >= utf16 {
+                return i;
+            }
+            cuenta += c.len_utf16();
+        }
+        self.texto.len()
     }
 
     fn ajustar(&self, rango: Range<usize>) -> Range<usize> {
@@ -417,6 +439,8 @@ pub struct ModeloHilo {
     ultimo_parseo_vivo: Option<Instant>,
     /// El borrador en vivo cambio desde su ultima interpretacion.
     vivo_sucio: bool,
+    /// El borrador en vivo llego a [`MAX_BYTES_EN_VIVO`] y ya no crece.
+    vivo_truncado: bool,
     parseos: usize,
     cola: Vec<MensajeEnCola>,
     siguiente_seguimiento: u64,
@@ -454,6 +478,7 @@ impl ModeloHilo {
             cambios: Vec::new(),
             ultimo_parseo_vivo: None,
             vivo_sucio: false,
+            vivo_truncado: false,
             parseos: 0,
             cola: Vec::new(),
             siguiente_seguimiento: 0,
@@ -691,6 +716,7 @@ impl ModeloHilo {
         }
         self.ultimo_parseo_vivo = None;
         self.vivo_sucio = false;
+        self.vivo_truncado = false;
     }
 
     fn quitar_aprobaciones(&mut self) {
@@ -787,19 +813,25 @@ impl ModeloHilo {
                 if let Some(i) = self.en_vivo
                     && let Some(ElementoHilo::Mensaje { contenido, .. }) = self.elementos.get_mut(i)
                 {
-                    contenido.push_str(&texto);
+                    if self.vivo_truncado {
+                        return;
+                    }
+                    self.vivo_truncado = anadir_con_tope(contenido, &texto);
                     self.vivo_sucio = true;
                     self.anotar(i, 1, 1);
                     return;
                 }
+                let mut contenido = String::new();
+                let truncado = anadir_con_tope(&mut contenido, &texto);
                 let i = self.empujar(ElementoHilo::Mensaje {
                     rol: Rol::Asistente,
-                    contenido: texto,
+                    contenido,
                     en_vivo: true,
                 });
                 self.en_vivo = Some(i);
                 self.ultimo_parseo_vivo = None;
                 self.vivo_sucio = false;
+                self.vivo_truncado = truncado;
             }
             EventoMotor::Agente(EventoAgente::MensajeCompleto { texto }) => {
                 self.marcar_corriendo_si_inicia();
@@ -942,6 +974,23 @@ impl ModeloHilo {
             }
         }
     }
+}
+
+/// Agrega `texto` sin pasar de [`MAX_BYTES_EN_VIVO`]. Si no cabe entero, corta en
+/// limite de caracter, cierra con `…` y devuelve `true`.
+fn anadir_con_tope(contenido: &mut String, texto: &str) -> bool {
+    let libre = MAX_BYTES_EN_VIVO.saturating_sub(contenido.len());
+    if texto.len() <= libre {
+        contenido.push_str(texto);
+        return false;
+    }
+    let mut corte = libre;
+    while !texto.is_char_boundary(corte) {
+        corte -= 1;
+    }
+    contenido.push_str(&texto[..corte]);
+    contenido.push('…');
+    true
 }
 
 fn aviso_cola_llena() -> String {
