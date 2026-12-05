@@ -29,6 +29,10 @@
 //!   otra sesión que debe recibir `cancelled`.
 //! - `tormenta_excedida`: emite el máximo de permisos pendientes y uno más de la misma
 //!   sesión, que debe recibir `cancelled`.
+//! - `tormenta_excedida_y_salir`: emite el máximo de permisos pendientes y uno más de la
+//!   misma sesión y sale sin leer la respuesta.
+//! - `stderr_sucio`: completa handshake, escribe en stderr texto con secuencias de terminal
+//!   y caracteres de control o bidi, y espera EOF.
 //! - `result_y_salir`: responde a `session/prompt` con `end_turn` y sale de inmediato.
 
 use std::collections::HashMap;
@@ -561,6 +565,24 @@ fn main() {
             }
             emitir_permiso(&mut salida, "p-exceso", SESSION_ID_BASE);
             exigir_cancelado(&mut lector, "p-exceso");
+            esperar_eof(&mut lector);
+        }
+        "tormenta_excedida_y_salir" => {
+            let _ = completar_handshake(&mut lector, &mut salida, SESSION_ID_BASE);
+            let _ = leer_prompt(&mut lector, SESSION_ID_BASE);
+            for i in 0..64 {
+                emitir_permiso(&mut salida, &format!("p-{i}"), SESSION_ID_BASE);
+            }
+            emitir_permiso(&mut salida, "p-exceso", SESSION_ID_BASE);
+        }
+        "stderr_sucio" => {
+            let _ = completar_handshake(&mut lector, &mut salida, SESSION_ID_BASE);
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(
+                b"\x1b[31mrojo\x1b[0m\taviso\r\n\x07x\xe2\x80\xaey\n\x1b]0;titulo\x07fin\n",
+            );
+            let _ = err.flush();
+            drop(err);
             esperar_eof(&mut lector);
         }
         "silencio_handshake" => {

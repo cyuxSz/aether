@@ -397,7 +397,9 @@ fn entrada(msg: impl Into<String>) -> ErrorAcp {
     ErrorAcp::EntradaInvalida(msg.into())
 }
 
-/// Caracteres de control o de formato bidi/invisibles que no se admiten en identificadores.
+/// Caracteres de control o de formato bidi/invisibles que no se admiten en identificadores:
+/// incluye las etiquetas Unicode U+E0000..U+E007F y los selectores de variación
+/// U+FE00..U+FE0F y U+E0100..U+E01EF.
 fn es_caracter_prohibido(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -411,7 +413,15 @@ fn es_caracter_prohibido(c: char) -> bool {
                 | '\u{180E}'
                 | '\u{FFF9}'..='\u{FFFB}'
                 | '\u{E0000}'..='\u{E007F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{E0100}'..='\u{E01EF}'
         )
+}
+
+/// Sanea texto multilínea del agente (p. ej. su stderr): sin secuencias de terminal ni
+/// caracteres de control o invisibles, salvo `\n` y `\t`.
+pub(crate) fn texto_visible_multilinea(valor: &str) -> String {
+    crate::saneo::texto_visible_multilinea(valor, es_caracter_prohibido)
 }
 
 /// Longitud máxima en bytes de las etiquetas que se muestran al usuario.

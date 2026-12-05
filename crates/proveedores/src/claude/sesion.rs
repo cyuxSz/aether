@@ -14,6 +14,7 @@ use super::ErrorClaude;
 use super::protocolo::{
     DecisionAprobacion, EventoClaude, codificar_inicializacion, codificar_interrupcion,
     codificar_mensaje_usuario, codificar_respuesta_aprobacion, decodificar_valor,
+    texto_visible_multilinea,
 };
 
 /// Límite de mensajes encolados localmente en espera del fin de turno.
@@ -417,9 +418,10 @@ impl SesionClaude {
         self.aprobaciones.len()
     }
 
-    /// Últimos bytes registrados en stderr del subproceso.
+    /// Últimos bytes registrados en stderr del subproceso, saneados: sin secuencias de
+    /// terminal ni caracteres de control o de formato invisibles, salvo `\n` y `\t`.
     pub fn stderr_reciente(&self) -> String {
-        self.proceso.stderr_reciente()
+        texto_visible_multilinea(&self.proceso.stderr_reciente())
     }
 
     /// Terminación del subproceso si ya terminó; `None` si sigue en marcha.

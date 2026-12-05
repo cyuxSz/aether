@@ -62,6 +62,7 @@ pub(crate) struct EntornoPropio<'a> {
 /// La config global y de sistema del usuario se respeta a propósito (es su entorno): por eso
 /// se conservan `GIT_CONFIG_GLOBAL/SYSTEM/NOSYSTEM` y la identidad `GIT_AUTHOR_*` /
 /// `GIT_COMMITTER_*` (sin las fechas).
+/// Con git desactiva siempre los hooks del repositorio (ver `ruta_sin_hooks`).
 /// Fija `GIT_TERMINAL_PROMPT=0` y las variables de `EntornoPropio` (después de quitar las
 /// heredadas). Fija también `LC_ALL=C` y `LANGUAGE` vacío: los mensajes de git que
 /// el código interpreta (p. ej. "cannot lock ref") no dependen del idioma del usuario.
@@ -75,6 +76,9 @@ pub(crate) fn ejecutar_bytes(
 ) -> Result<Vec<u8>, GitError> {
     let mut cmd = Command::new(programa);
     if programa == "git" {
+        let mut hooks = OsString::from("core.hooksPath=");
+        hooks.push(ruta_sin_hooks()?);
+        cmd.arg("-c").arg(hooks);
         cmd.args(["-c", "core.quotePath=false"]);
         if propio.indice.is_some() {
             // Con un índice temporal git no debe escribir `sharedindex.*` en el .git real ni
@@ -119,6 +123,36 @@ pub(crate) fn ejecutar_bytes(
         codigo: salida.status.code(),
         stderr,
     })
+}
+
+/// Ruta que se pasa como `core.hooksPath` para que git no encuentre ningún hook: ni los de
+/// `.git/hooks` ni los de un `core.hooksPath` configurado en el repo (la opción `-c` de la línea
+/// de comandos tiene prioridad sobre la config del repo y se propaga a los subprocesos de git).
+///
+/// La ruta está fuera de cualquier árbol de trabajo y nunca puede existir como directorio:
+/// - Unix: `/dev/null`, un dispositivo de caracteres; `/dev/null/<hook>` no puede existir.
+/// - Otras plataformas: `<ejecutable actual>/sin-hooks`; el ejecutable en curso es un archivo
+///   regular que el sistema no deja reemplazar mientras corre, así que no puede tener hijos.
+pub(crate) fn ruta_sin_hooks() -> Result<&'static OsStr, GitError> {
+    #[cfg(unix)]
+    {
+        Ok(OsStr::new("/dev/null"))
+    }
+    #[cfg(not(unix))]
+    {
+        use std::sync::OnceLock;
+        static RUTA: OnceLock<Option<PathBuf>> = OnceLock::new();
+        RUTA.get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|exe| exe.join("sin-hooks"))
+        })
+        .as_deref()
+        .map(Path::as_os_str)
+        .ok_or_else(|| {
+            GitError::Salida("no se pudo determinar la ruta para desactivar los hooks".into())
+        })
+    }
 }
 
 /// Oculta el valor de las opciones `--message=`, `--title=` y `--body=` para que el texto

@@ -2071,6 +2071,115 @@ fn textos_del_agente_se_sanean_al_decodificar() {
 }
 
 #[test]
+fn etiquetas_y_selectores_de_variacion_se_reemplazan_o_rechazan() {
+    for c in [
+        '\u{E0000}',
+        '\u{E0041}',
+        '\u{E007F}',
+        '\u{FE00}',
+        '\u{FE0F}',
+        '\u{E0100}',
+        '\u{E01EF}',
+    ] {
+        let info = decodificar_respuesta_nueva_sesion(&json!({
+            "sessionId": "ses_1",
+            "modes": {"currentModeId": "m", "availableModes": [
+                {"id": "m", "name": format!("a{c}b")},
+                {"id": format!("m{c}"), "name": "invalido"}
+            ]}
+        }))
+        .expect("session/new");
+        let modos = info.modos.expect("modos");
+        assert_eq!(
+            modos.disponibles.len(),
+            1,
+            "id con U+{:04X} debía rechazarse",
+            c as u32
+        );
+        assert_eq!(modos.disponibles[0].nombre, "a\u{FFFD}b");
+
+        let id_malo = json!({
+            "jsonrpc": "2.0",
+            "id": format!("r{c}1"),
+            "method": "fs/read_text_file",
+            "params": {}
+        });
+        assert!(
+            matches!(decodificar_valor(id_malo), Err(ErrorAcp::Protocolo(_))),
+            "id con U+{:04X} debía rechazarse",
+            c as u32
+        );
+    }
+}
+
+#[test]
+fn current_value_con_caracteres_invisibles_o_de_control_se_descarta() {
+    for malo in ["v\u{202E}", "v\u{0007}", "v\u{200B}", "\u{001B}[31mv"] {
+        let info = decodificar_respuesta_nueva_sesion(&json!({
+            "sessionId": "ses_1",
+            "configOptions": [{
+                "id": "o", "name": "O", "type": "select",
+                "currentValue": malo,
+                "options": [{"value": "v", "name": "V"}]
+            }]
+        }))
+        .expect("session/new");
+        assert_eq!(
+            info.opciones_config[0].valor_actual, None,
+            "currentValue {malo:?} debía descartarse"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exceso_de_aprobaciones_se_reporta_aunque_falle_la_respuesta_cancelled() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_prueba(
+        AgenteAcp::OpenCode,
+        "tormenta_excedida_y_salir",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    for _ in 0..MAX_APROBACIONES_PENDIENTES {
+        let ev = con_limite(sesion.siguiente_evento()).await.expect("evento");
+        assert!(matches!(ev, Some(EventoAcp::SolicitudPermiso(_))));
+    }
+    // El agente ya salió: escribir la respuesta `cancelled` falla, pero el error
+    // reportado debe seguir siendo el exceso de aprobaciones.
+    esperar_terminacion(&sesion).await;
+    let res = con_limite(sesion.siguiente_evento()).await;
+    assert!(
+        matches!(res, Err(ErrorAcp::DemasiadasAprobaciones { .. })),
+        "llegó: {res:?}"
+    );
+}
+
+#[tokio::test]
+async fn stderr_reciente_se_sanea() {
+    let sesion = con_limite(SesionAcp::iniciar(config_prueba(
+        AgenteAcp::OpenCode,
+        "stderr_sucio",
+    )))
+    .await
+    .expect("iniciar");
+    let inicio = Instant::now();
+    while !sesion.stderr_reciente().contains("fin") {
+        assert!(
+            inicio.elapsed() < Duration::from_secs(20),
+            "no llegó el stderr: {:?}",
+            sesion.stderr_reciente()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sesion.stderr_reciente(),
+        "rojo\taviso\n\u{FFFD}x\u{FFFD}y\nfin\n"
+    );
+}
+
+#[test]
 fn mensaje_de_error_rpc_se_sanea() {
     let msg = decodificar_valor(json!({
         "jsonrpc": "2.0",

@@ -18,6 +18,8 @@
 //!   Si `AETHER_PRUEBA_ESPERA_DENY` es un `request_id`, lee una respuesta, comprueba que
 //!   deniega ese identificador y emite un `result` con texto `<behavior>:<request_id>`.
 //! - `result_enorme`: lee `initialize` y `user`, emite una línea de 17 MiB y espera EOF.
+//! - `stderr_sucio`: lee `initialize`, escribe en stderr texto con secuencias de terminal
+//!   y caracteres de control o bidi, y espera EOF.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -265,6 +267,16 @@ fn main() {
                 "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{relleno}\"}}"
             );
             let _ = salida.flush();
+            esperar_eof(&mut lector);
+        }
+        "stderr_sucio" => {
+            let _ = leer_initialize(&mut lector);
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(
+                b"\x1b[31mrojo\x1b[0m\taviso\r\n\x07x\xe2\x80\xaey\n\x1b]0;titulo\x07fin\n",
+            );
+            let _ = err.flush();
+            drop(err);
             esperar_eof(&mut lector);
         }
         "reproducir" => {

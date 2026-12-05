@@ -1448,6 +1448,10 @@ fn identificadores_con_control_o_demasiado_largos_se_rechazan() {
         '\u{E0000}',
         '\u{E0041}',
         '\u{E007F}',
+        '\u{FE00}',
+        '\u{FE0F}',
+        '\u{E0100}',
+        '\u{E01EF}',
     ] {
         for caso in [
             solicitud(format!("req{c}1"), "Write".to_string()),
@@ -1619,4 +1623,24 @@ async fn e2e_aprobacion_con_entrada_enorme_se_deniega_sin_guardarla() {
         Err(ErrorClaude::AprobacionDesconocida(_))
     ));
     let _ = con_limite(sesion.cancelar()).await;
+}
+
+#[tokio::test]
+async fn stderr_reciente_se_sanea() {
+    let sesion = con_limite(SesionClaude::iniciar(config_prueba("stderr_sucio")))
+        .await
+        .expect("iniciar");
+    let inicio = Instant::now();
+    while !sesion.stderr_reciente().contains("fin") {
+        assert!(
+            inicio.elapsed() < Duration::from_secs(20),
+            "no llegó el stderr: {:?}",
+            sesion.stderr_reciente()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sesion.stderr_reciente(),
+        "rojo\taviso\n\u{FFFD}x\u{FFFD}y\nfin\n"
+    );
 }

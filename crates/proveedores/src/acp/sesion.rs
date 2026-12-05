@@ -17,7 +17,7 @@ use super::protocolo::{
     codificar_cancelacion, codificar_error_metodo_no_encontrado, codificar_inicializacion,
     codificar_nueva_sesion, codificar_prompt, codificar_respuesta_permiso,
     decodificar_respuesta_inicializacion, decodificar_respuesta_nueva_sesion,
-    decodificar_respuesta_prompt, decodificar_valor, id_desde_valor,
+    decodificar_respuesta_prompt, decodificar_valor, id_desde_valor, texto_visible_multilinea,
 };
 
 /// Plazo por defecto para cada respuesta del handshake.
@@ -607,9 +607,10 @@ impl SesionAcp {
             return Ok(EventoAcp::SolicitudPermiso(sol));
         }
         if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
-            // El agente no debe quedar esperando una respuesta que no llegará.
+            // El agente no debe quedar esperando una respuesta que no llegará. La escritura es
+            // best effort: si falla, el error que importa sigue siendo el exceso de solicitudes.
             let respuesta = codificar_respuesta_permiso(&sol.id, &DecisionPermiso::Cancelar)?;
-            self.proceso.escribir_json(&respuesta).await?;
+            let _ = self.proceso.escribir_json(&respuesta).await;
             return Err(ErrorAcp::DemasiadasAprobaciones {
                 maximo: MAX_APROBACIONES_PENDIENTES,
             });
@@ -753,12 +754,13 @@ impl SesionAcp {
         self.aprobaciones.len()
     }
 
-    /// Últimos bytes registrados en stderr del subproceso.
+    /// Últimos bytes registrados en stderr del subproceso, saneados: sin secuencias de
+    /// terminal ni caracteres de control o invisibles, salvo `\n` y `\t`.
     ///
-    /// Seguridad: es contenido no confiable del agente; debe escaparse antes
-    /// de mostrarse al usuario.
+    /// Seguridad: sigue siendo contenido no confiable del agente; la capa que lo muestre
+    /// debe escapar el marcado propio de su formato.
     pub fn stderr_reciente(&self) -> String {
-        self.proceso.stderr_reciente()
+        texto_visible_multilinea(&self.proceso.stderr_reciente())
     }
 
     /// Terminación del subproceso si ya terminó; `None` si sigue en marcha.
