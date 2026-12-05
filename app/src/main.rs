@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use aether_app::modelo_barra::ModeloBarra;
 use aether_app::rutas::{crear_directorio, ruta_almacen};
 use aether_core::almacen::Almacen;
+use aether_core::dominio::Instante;
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
     px, size,
@@ -34,12 +35,21 @@ fn cargar() -> Contenido {
     {
         return Contenido::Error(format!("No se pudo crear {}: {e}", dir.display()));
     }
-    match Almacen::abrir(&ruta) {
-        Ok(almacen) => Contenido::Modelo {
-            barra: ModeloBarra::desde_estado(almacen.estado()),
-            almacen: Arc::new(Mutex::new(almacen)),
-        },
-        Err(e) => Contenido::Error(format!("No se pudo abrir {}: {e}", ruta.display())),
+    let mut almacen = match Almacen::abrir(&ruta) {
+        Ok(almacen) => almacen,
+        Err(e) => return Contenido::Error(format!("No se pudo abrir {}: {e}", ruta.display())),
+    };
+    // Los turnos que quedaron activos tras un cierre inesperado ya no tienen
+    // agente detras: se cierran como interrumpidos para liberar sus hilos.
+    if let Err(e) = almacen.recuperar_turnos_colgados(Instante::ahora()) {
+        return Contenido::Error(format!(
+            "No se pudieron recuperar los turnos de {}: {e}",
+            ruta.display()
+        ));
+    }
+    Contenido::Modelo {
+        barra: ModeloBarra::desde_estado(almacen.estado()),
+        almacen: Arc::new(Mutex::new(almacen)),
     }
 }
 
