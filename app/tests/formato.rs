@@ -190,3 +190,39 @@ fn url_segura_solo_acepta_http_y_https_sin_caracteres_ocultos() {
         assert!(!es_url_segura(malo), "{malo:?}");
     }
 }
+
+#[test]
+fn selectores_de_variacion_se_marcan_en_lineas_y_urls() {
+    use aether_app::formato::es_url_segura;
+    for selector in ['\u{FE00}', '\u{FE0F}', '\u{E0100}', '\u{E01EF}'] {
+        let linea = sanear_linea_agente(&format!("rm{selector} -rf"), 100);
+        assert_eq!(linea, "rm\u{FFFD} -rf", "{selector:?}");
+        assert!(
+            !es_url_segura(&format!("https://ejemplo{selector}.test/")),
+            "{selector:?}"
+        );
+    }
+}
+
+#[test]
+fn selectores_de_variacion_de_emoji_se_conservan_en_mensajes() {
+    let texto = "Listo \u{2764}\u{FE0F} 1\u{FE0F}\u{20E3}";
+    assert_eq!(sanear_texto_agente(texto, 1024), texto);
+}
+
+#[test]
+fn sanear_con_tope_coincide_con_sanear_completo_y_acotar() {
+    let base = "a\u{1b}[31mñ\u{1b}[0m\r\nb\u{200B}c\u{1b}\té🙂\n";
+    let largo = base.repeat(200);
+    let completo = sanear_texto_agente(&largo, usize::MAX);
+    for max in [0, 1, 2, 3, 4, 5, 7, 10, 31, 64, 100, 1000, completo.len()] {
+        let acotado = sanear_texto_agente(&largo, max);
+        assert!(acotado.len() <= max, "max {max}: {}", acotado.len());
+        let sin_puntos = acotado.strip_suffix('…').unwrap_or(&acotado);
+        assert!(
+            completo.starts_with(sin_puntos),
+            "max {max}: {acotado:?} no es prefijo del saneado completo"
+        );
+    }
+    assert_eq!(sanear_texto_agente(&largo, completo.len()), completo);
+}

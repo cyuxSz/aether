@@ -4,6 +4,10 @@
 //! mensaje. A partir de ahi un hilo de fondo con un runtime Tokio de un solo
 //! hilo mantiene una sesion por `HiloId`, atiende las ordenes de la interfaz y
 //! reenvia los eventos del motor por un canal asincrono.
+//!
+//! Cada hilo tiene como mucho una tarea de sesion y un motor vivos. Cuando el
+//! agente termina, la misma tarea cierra el motor y, si quedaron mensajes
+//! encolados, abre otro; solo al no quedar nada suelta su canal de ordenes.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -13,7 +17,7 @@ use std::time::Duration;
 
 use aether_core::almacen::Almacen;
 use aether_core::ids::{AprobacionId, HiloId};
-use aether_motor::{ErrorMotor, EventoMotor, MotorHilo};
+use aether_motor::{Avance, ErrorMotor, EventoMotor, MotorHilo};
 use aether_proveedores::agente::{ConfigAgente, DecisionAgente};
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
@@ -27,8 +31,12 @@ const PLAZO_APAGADO: Duration = Duration::from_secs(10);
 pub trait MotorConversacion: Send {
     fn enviar_mensaje(&mut self, contenido: String)
     -> impl Future<Output = Result<(), ErrorMotor>>;
-    fn siguiente_evento(&mut self)
-    -> impl Future<Output = Result<Option<EventoMotor>, ErrorMotor>>;
+    /// Resuelve cuando hay salida del agente lista para procesar. No consume
+    /// nada y se puede cancelar en cualquier punto sin perder salida.
+    fn esperar_salida(&mut self) -> impl Future<Output = ()>;
+    /// Procesa como mucho una unidad de salida ya disponible. Puede esperar
+    /// escrituras al agente, pero nunca salida nueva.
+    fn procesar_salida(&mut self) -> impl Future<Output = Result<Avance, ErrorMotor>>;
     fn resolver_aprobacion(
         &mut self,
         aprobacion: AprobacionId,
@@ -56,8 +64,12 @@ impl MotorConversacion for MotorHilo {
         MotorHilo::enviar_mensaje(self, contenido).await.map(|_| ())
     }
 
-    async fn siguiente_evento(&mut self) -> Result<Option<EventoMotor>, ErrorMotor> {
-        MotorHilo::siguiente_evento(self).await
+    async fn esperar_salida(&mut self) {
+        MotorHilo::esperar_salida(self).await;
+    }
+
+    async fn procesar_salida(&mut self) -> Result<Avance, ErrorMotor> {
+        MotorHilo::procesar_salida(self).await
     }
 
     async fn resolver_aprobacion(
@@ -386,12 +398,14 @@ async fn bucle_principal<F: FabricaMotor>(
             Mensaje::Apagar => break,
         };
         let hilo = orden.hilo();
+        // Mientras la tarea de la sesion no suelte su receptor, ella atiende la
+        // orden aunque su motor este cerrandose.
         let orden = match sesiones.get(&hilo) {
-            Some(tx) if !tx.is_closed() => match tx.send(orden) {
+            Some(tx) => match tx.send(orden) {
                 Ok(()) => continue,
                 Err(e) => e.0,
             },
-            _ => orden,
+            None => orden,
         };
         sesiones.remove(&hilo);
         let OrdenHilo::EnviarMensaje { contenido, .. } = orden else {
@@ -432,6 +446,12 @@ fn resolver_config(almacen: &Mutex<Almacen>, hilo: HiloId) -> Result<ConfigAgent
     Ok(config_agente_para_hilo(h, estado.proyecto(h.proyecto)))
 }
 
+/// Tarea de la sesion de un hilo.
+///
+/// Abre un motor con `primer_mensaje` y lo atiende hasta que el agente termina
+/// o se cierran las ordenes. Tras cerrar el motor, un mensaje que ya estaba
+/// encolado abre otro en esta misma tarea; asi nunca conviven dos motores del
+/// mismo hilo.
 async fn sesion<F: FabricaMotor>(
     almacen: Arc<Mutex<Almacen>>,
     fabrica: Arc<F>,
@@ -443,60 +463,119 @@ async fn sesion<F: FabricaMotor>(
     let avisar = |n: NotificacionHilo| {
         let _ = avisos.send(n);
     };
-    let config = match resolver_config(&almacen, hilo) {
+    let mut siguiente = Some(primer_mensaje);
+    while let Some(contenido) = siguiente.take() {
+        let abierta = match abrir(&almacen, fabrica.as_ref(), hilo, contenido, &avisar).await {
+            Some(mut motor) => {
+                conversar(&mut motor, hilo, &mut ordenes, &avisar).await;
+                motor.cerrar().await;
+                true
+            }
+            None => false,
+        };
+        // Desde aqui hasta el final de la tarea no hay ningun `.await`: en el
+        // runtime de un solo hilo nadie puede encolar una orden entre la ultima
+        // comprobacion y la liberacion del receptor.
+        siguiente = tomar_pendientes(&mut ordenes, hilo, &avisar);
+        if siguiente.is_none() && abierta {
+            avisar(NotificacionHilo::SesionCerrada { hilo });
+        }
+    }
+}
+
+/// Inicia un motor y le envia el primer mensaje. `None` si no arranco.
+async fn abrir<F: FabricaMotor>(
+    almacen: &Arc<Mutex<Almacen>>,
+    fabrica: &F,
+    hilo: HiloId,
+    contenido: String,
+    avisar: &impl Fn(NotificacionHilo),
+) -> Option<F::Motor> {
+    let config = match resolver_config(almacen, hilo) {
         Ok(c) => c,
         Err(mensaje) => {
             avisar(NotificacionHilo::Error { hilo, mensaje });
-            return;
+            return None;
         }
     };
-    let mut motor = match fabrica.iniciar(Arc::clone(&almacen), hilo, config).await {
+    let mut motor = match fabrica.iniciar(Arc::clone(almacen), hilo, config).await {
         Ok(m) => m,
         Err(e) => {
             avisar(NotificacionHilo::Error {
                 hilo,
                 mensaje: format!("no se pudo iniciar el agente: {e}"),
             });
-            return;
+            return None;
         }
     };
-    match motor.enviar_mensaje(primer_mensaje).await {
+    match motor.enviar_mensaje(contenido).await {
         Ok(()) => avisar(NotificacionHilo::TurnoIniciado { hilo }),
         Err(e) => avisar(NotificacionHilo::Error {
             hilo,
             mensaje: e.to_string(),
         }),
     }
+    Some(motor)
+}
 
+/// Atiende ordenes y salida del agente hasta que este termina o se cierran
+/// las ordenes.
+///
+/// Solo compiten la recepcion de una orden y la espera de salida, que se
+/// pueden cancelar sin perder nada. El procesamiento de la salida ya lista
+/// corre fuera de esa carrera y nunca se corta a medias; las ordenes que
+/// llegan entretanto se atienden justo despues.
+async fn conversar<M: MotorConversacion>(
+    motor: &mut M,
+    hilo: HiloId,
+    ordenes: &mut mpsc::UnboundedReceiver<OrdenHilo>,
+    avisar: &impl Fn(NotificacionHilo),
+) {
     loop {
         tokio::select! {
+            biased;
             orden = ordenes.recv() => match orden {
-                Some(orden) => atender(&mut motor, hilo, orden, &avisar).await,
-                None => break,
+                Some(orden) => atender(motor, hilo, orden, avisar).await,
+                None => return,
             },
-            evento = motor.siguiente_evento() => match evento {
-                Ok(Some(evento)) => avisar(NotificacionHilo::Evento { hilo, evento }),
-                Ok(None) => break,
+            () = motor.esperar_salida() => match motor.procesar_salida().await {
+                Ok(Avance::Evento(evento)) => avisar(NotificacionHilo::Evento { hilo, evento }),
+                Ok(Avance::SinEvento) => {}
+                Ok(Avance::Fin) => return,
                 Err(e) => {
                     avisar(NotificacionHilo::Error { hilo, mensaje: e.to_string() });
-                    break;
+                    return;
                 }
             },
         }
     }
-    // Las ordenes que llegaron mientras terminaba no quedan sin respuesta.
-    ordenes.close();
+}
+
+/// Responde, sin esperar, a las ordenes encoladas cuando no hay motor.
+///
+/// Devuelve el primer mensaje pendiente, que reabre la sesion; las ordenes
+/// posteriores quedan en el canal para esa sesion nueva.
+fn tomar_pendientes(
+    ordenes: &mut mpsc::UnboundedReceiver<OrdenHilo>,
+    hilo: HiloId,
+    avisar: &impl Fn(NotificacionHilo),
+) -> Option<String> {
     while let Ok(orden) = ordenes.try_recv() {
-        if let OrdenHilo::ResolverAprobacion { aprobacion, .. } = orden {
-            avisar(NotificacionHilo::AprobacionFallida {
-                hilo,
-                aprobacion,
-                mensaje: "la sesión del agente terminó".into(),
-            });
+        match orden {
+            OrdenHilo::EnviarMensaje { contenido, .. } => return Some(contenido),
+            OrdenHilo::ResolverAprobacion { aprobacion, .. } => {
+                avisar(NotificacionHilo::AprobacionFallida {
+                    hilo,
+                    aprobacion,
+                    mensaje: "la sesión del agente terminó".into(),
+                });
+            }
+            OrdenHilo::InterrumpirTurno { .. } => {
+                avisar(NotificacionHilo::TurnoInterrumpido { hilo });
+            }
         }
     }
-    motor.cerrar().await;
-    avisar(NotificacionHilo::SesionCerrada { hilo });
+    None
 }
 
 async fn atender<M: MotorConversacion>(

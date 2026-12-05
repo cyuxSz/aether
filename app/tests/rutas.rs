@@ -171,3 +171,19 @@ fn un_directorio_existente_se_ajusta_a_0700() {
     let modo = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(modo, 0o700);
 }
+
+#[cfg(unix)]
+#[test]
+fn un_symlink_en_la_ruta_final_se_rechaza_sin_tocar_el_destino() {
+    use std::os::unix::fs::PermissionsExt;
+    let raiz = raiz_temporal::Raiz::nueva();
+    let destino = raiz.ruta().join("ajeno");
+    std::fs::create_dir(&destino).unwrap();
+    std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = raiz.ruta().join("aether");
+    std::os::unix::fs::symlink(&destino, &dir).unwrap();
+
+    assert!(aether_app::rutas::crear_directorio(&dir).is_err());
+    let modo = std::fs::metadata(&destino).unwrap().permissions().mode() & 0o777;
+    assert_eq!(modo, 0o755);
+}

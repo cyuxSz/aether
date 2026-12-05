@@ -69,7 +69,9 @@ impl VistaComposer {
         }
     }
 
+    /// Acceso al estado para modificarlo; olvida la disposicion pintada.
     pub fn estado_mut(&mut self) -> &mut ComposerEstado {
+        self.disposicion = None;
         &mut self.estado
     }
 
@@ -80,18 +82,20 @@ impl VistaComposer {
     pub fn fijar_turno_activo(&mut self, activo: bool, cx: &mut Context<Self>) {
         if self.turno_activo != activo {
             self.turno_activo = activo;
+            // Cambia el marcador: las lineas pintadas ya no valen.
+            self.disposicion = None;
             cx.notify();
         }
     }
 
     /// Con turno activo tambien se edita: lo enviado queda en la cola.
     fn editar(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ComposerEstado)) {
-        f(&mut self.estado);
+        f(self.estado_mut());
         cx.notify();
     }
 
     fn mover(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ComposerEstado)) {
-        f(&mut self.estado);
+        f(self.estado_mut());
         cx.notify();
     }
 
@@ -164,10 +168,9 @@ impl VistaComposer {
         }
     }
 
-    fn indice_en(&self, posicion: Point<Pixels>) -> usize {
-        let Some(d) = &self.disposicion else {
-            return self.estado.texto().len();
-        };
+    /// Offset del texto bajo `posicion`, o `None` sin una disposicion vigente.
+    fn indice_pintado(&self, posicion: Point<Pixels>) -> Option<usize> {
+        let d = self.disposicion.as_ref()?;
         let local = posicion - d.origen;
         let mut elegida = None;
         for (inicio, y, linea) in &d.lineas {
@@ -175,49 +178,38 @@ impl VistaComposer {
                 elegida = Some((*inicio, *y, linea));
             }
         }
-        let Some((inicio, y, linea)) = elegida else {
-            return 0;
-        };
+        let (inicio, y, linea) = elegida?;
         let en_linea = point(local.x, (local.y - y).max(px(0.)));
         let i = match linea.closest_index_for_position(en_linea, d.alto_linea) {
             Ok(i) | Err(i) => i,
         };
-        (inicio + i).min(self.estado.texto().len())
+        Some(self.estado.piso(inicio + i))
+    }
+
+    /// Offset del texto bajo `posicion`; sin disposicion, el final del texto.
+    fn indice_en(&self, posicion: Point<Pixels>) -> usize {
+        self.indice_pintado(posicion)
+            .unwrap_or(self.estado.texto().len())
     }
 
     fn al_pulsar(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.foco);
         let i = self.indice_en(ev.position);
+        let estado = self.estado_mut();
         if ev.modifiers.shift {
-            self.estado.seleccionar_hasta(i);
+            estado.seleccionar_hasta(i);
         } else {
-            self.estado.colocar_cursor(i);
+            estado.colocar_cursor(i);
         }
         cx.notify();
     }
 
-    fn a_utf16(&self, i: usize) -> usize {
-        let texto = self.estado.texto();
-        texto[..i.min(texto.len())].encode_utf16().count()
-    }
-
-    fn desde_utf16(&self, objetivo: usize) -> usize {
-        let mut utf16 = 0;
-        for (i, c) in self.estado.texto().char_indices() {
-            if utf16 >= objetivo {
-                return i;
-            }
-            utf16 += c.len_utf16();
-        }
-        self.estado.texto().len()
-    }
-
     fn rango_a_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.a_utf16(r.start)..self.a_utf16(r.end)
+        self.estado.a_utf16(r.start)..self.estado.a_utf16(r.end)
     }
 
     fn rango_desde_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.desde_utf16(r.start)..self.desde_utf16(r.end)
+        self.estado.desde_utf16(r.start)..self.estado.desde_utf16(r.end)
     }
 }
 
@@ -257,7 +249,7 @@ impl EntityInputHandler for VistaComposer {
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.estado.desmarcar();
+        self.estado_mut().desmarcar();
     }
 
     fn replace_text_in_range(
@@ -309,7 +301,7 @@ impl EntityInputHandler for VistaComposer {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let d = self.disposicion.as_ref()?;
-        let inicio = self.desde_utf16(rango.start);
+        let inicio = self.estado.desde_utf16(rango.start);
         let (base, y, linea) = d.lineas.iter().rev().find(|(base, _, _)| *base <= inicio)?;
         let p = linea.position_for_index(inicio - base, d.alto_linea)?;
         let origen = d.origen + point(p.x, *y + p.y);
@@ -322,8 +314,8 @@ impl EntityInputHandler for VistaComposer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let i = self.indice_en(posicion);
-        Some(self.a_utf16(i))
+        let i = self.indice_pintado(posicion)?;
+        Some(self.estado.a_utf16(i))
     }
 }
 
@@ -456,15 +448,14 @@ impl Element for TextoComposer {
         );
         let p = composer.paleta;
         let vacio = composer.estado.esta_vacio();
+        let sin_lineas = lineas.is_empty();
         let posicion = |i: usize| -> Point<Pixels> {
             if vacio {
                 return bounds.origin;
             }
-            let (base, y, linea) = lineas
-                .iter()
-                .rev()
-                .find(|(base, _, _)| *base <= i)
-                .expect("al menos una linea");
+            let Some((base, y, linea)) = lineas.iter().rev().find(|(base, _, _)| *base <= i) else {
+                return bounds.origin;
+            };
             let p = linea
                 .position_for_index(i - base, alto_linea)
                 .unwrap_or_default();
@@ -481,7 +472,7 @@ impl Element for TextoComposer {
 
         let rango = composer.estado.seleccion();
         let mut seleccion = Vec::new();
-        if !rango.is_empty() && !vacio {
+        if !rango.is_empty() && !vacio && !sin_lineas {
             let color = Rgba {
                 a: 0.28,
                 ..p.acento

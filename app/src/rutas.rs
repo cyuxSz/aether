@@ -22,10 +22,38 @@ pub fn crear_directorio(dir: &Path) -> std::io::Result<()> {
         }
         match std::fs::DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {
-                // Si el sistema de archivos no admite permisos POSIX, el directorio sigue siendo usable.
-                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-                Ok(())
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Sin seguir enlaces: un symlink o un archivo en la ruta final no se toca.
+                // Queda una ventana TOCTOU entre `symlink_metadata` y `set_permissions`;
+                // solo la explota quien ya escribe en el directorio de datos del propio usuario.
+                let meta = std::fs::symlink_metadata(dir)?;
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "la ruta del directorio de datos es un enlace simbólico; elimínalo o muévelo y vuelve a abrir la app",
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "la ruta del directorio de datos existe y no es un directorio; elimínalo o muévelo y vuelve a abrir la app",
+                    ));
+                }
+                match std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+                    Ok(()) => Ok(()),
+                    // Sin permisos POSIX (vfat, NTFS, montajes de red), el directorio sigue siendo usable.
+                    // PermissionDenied también aparece si el directorio es de otro usuario; se
+                    // acepta porque la ruta vive en el directorio personal del usuario actual.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         }

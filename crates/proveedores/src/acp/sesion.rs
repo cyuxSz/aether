@@ -498,6 +498,16 @@ impl SesionAcp {
         Ok(EstadoEnvio::Enviado)
     }
 
+    /// Espera hasta que `siguiente_evento` tenga algo que leer sin esperar
+    /// salida nueva del agente. No consume nada y se puede cancelar sin perder
+    /// eventos.
+    pub async fn esperar_evento(&mut self) {
+        if self.error_pendiente.is_some() || !self.eventos_handshake.is_empty() {
+            return;
+        }
+        self.proceso.esperar_linea().await;
+    }
+
     /// Lee y procesa el siguiente evento de la sesión (`None` al llegar EOF).
     ///
     /// Una línea descartada por exceder el tope de tamaño se informa como

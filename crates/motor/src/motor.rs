@@ -10,8 +10,8 @@ use aether_core::orquestador::{Comando, ErrorDecision};
 use aether_procesos::Terminacion;
 use aether_proveedores::ModoEnvio;
 use aether_proveedores::agente::{
-    ConfigAgente, DecisionAgente, EventoAgente, IdAprobacion, OpcionesAprobacion, RazonFinTurno,
-    SesionAgente,
+    ConfigAgente, DecisionAgente, EventoAgente, IdAprobacion, OpcionesAprobacion, PasoAgente,
+    RazonFinTurno, SesionAgente,
 };
 
 use crate::error::ErrorMotor;
@@ -46,6 +46,17 @@ pub enum EventoMotor {
     },
     /// El subproceso terminó sin `FinTurno` y el turno activo se cerró como fallido.
     TurnoAbortadoPorCaida { turno: TurnoId },
+}
+
+/// Resultado de [`MotorHilo::procesar_salida`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Avance {
+    /// Evento ya aplicado en el almacén.
+    Evento(EventoMotor),
+    /// Se procesó salida del agente que no produjo eventos.
+    SinEvento,
+    /// El agente cerró su salida y no queda nada por entregar.
+    Fin,
 }
 
 /// Solicitud de aprobación recibida mientras otra sigue pendiente en el almacén.
@@ -301,17 +312,41 @@ impl MotorHilo {
 
     /// Lee el siguiente evento de la sesión, lo aplica en el almacén y lo entrega al llamador.
     pub async fn siguiente_evento(&mut self) -> Result<Option<EventoMotor>, ErrorMotor> {
-        if let Some(ev) = self.salida.pop_front() {
-            return Ok(Some(ev));
+        loop {
+            self.esperar_salida().await;
+            match self.procesar_salida().await? {
+                Avance::Evento(ev) => return Ok(Some(ev)),
+                Avance::Fin => return Ok(None),
+                Avance::SinEvento => {}
+            }
         }
-        match self.sesion.siguiente_evento().await {
-            Ok(Some(ev)) => self.procesar(ev).await.map(Some),
-            Ok(None) => match self.turno {
+    }
+
+    /// Espera hasta que haya salida del agente lista para
+    /// [`Self::procesar_salida`]: un evento retenido, una línea leída o el fin
+    /// del stdout. No consume nada y se puede cancelar sin pérdida.
+    pub async fn esperar_salida(&mut self) {
+        if self.salida.is_empty() {
+            self.sesion.esperar_evento().await;
+        }
+    }
+
+    /// Procesa como mucho una unidad de salida ya disponible y la aplica en el
+    /// almacén. Puede esperar escrituras al agente, pero no salida nueva si
+    /// antes se esperó con [`Self::esperar_salida`].
+    pub async fn procesar_salida(&mut self) -> Result<Avance, ErrorMotor> {
+        if let Some(ev) = self.salida.pop_front() {
+            return Ok(Avance::Evento(ev));
+        }
+        match self.sesion.paso().await {
+            Ok(PasoAgente::Evento(ev)) => self.procesar(ev).await.map(Avance::Evento),
+            Ok(PasoAgente::SinEvento) => Ok(Avance::SinEvento),
+            Ok(PasoAgente::Fin) => match self.turno {
                 Some(turno) => {
                     self.cerrar_turno(Cierre::Fallo)?;
-                    Ok(Some(EventoMotor::TurnoAbortadoPorCaida { turno }))
+                    Ok(Avance::Evento(EventoMotor::TurnoAbortadoPorCaida { turno }))
                 }
-                None => Ok(None),
+                None => Ok(Avance::Fin),
             },
             Err(e) => {
                 if self.turno.is_some() {
