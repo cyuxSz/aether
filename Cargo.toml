@@ -9,6 +9,10 @@ thiserror = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 gpui = "=0.2.2"
+tokio = { version = "1", default-features = false }
+tempfile = "3"
+win32job = "2"
+nix = { version = "0.30", default-features = false }
 
 [workspace.package]
 version = "0.1.0"

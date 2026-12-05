@@ -1,0 +1,20 @@
+[package]
+name = "aether-motor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+aether-core = { path = "../core" }
+aether-procesos = { path = "../procesos" }
+aether-proveedores = { path = "../proveedores" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
