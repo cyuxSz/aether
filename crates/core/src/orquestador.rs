@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::dominio::{
-    Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje, Proyecto, Rol,
-    Turno,
+    Aprobacion, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje,
+    Proyecto, Rol, Turno, UMBRAL_AVISO_CUOTA_PCT,
 };
 use crate::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
 
@@ -54,6 +54,15 @@ pub enum Comando {
     CancelarTurno {
         turno: TurnoId,
     },
+    /// Registra una lectura de cuota de un proveedor de agentes.
+    ActualizarCuota {
+        proveedor: String,
+        usado_pct: Option<u8>,
+        ventana: Option<String>,
+        reinicio: Option<Instante>,
+        agotada: bool,
+        costo_usd: Option<f64>,
+    },
 }
 
 /// Hecho ya decidido; es lo que se guarda en el log.
@@ -86,6 +95,14 @@ pub enum Evento {
         estado: EstadoTurno,
         fin: Instante,
     },
+    CuotaActualizada {
+        cuota: EstadoCuota,
+    },
+    /// La cuota cruzo el umbral de aviso o se agoto.
+    AvisoCuota {
+        cuota: EstadoCuota,
+        umbral_pct: u8,
+    },
 }
 
 impl Evento {
@@ -99,6 +116,8 @@ impl Evento {
             Self::AprobacionSolicitada { .. } => "aprobacion_solicitada",
             Self::AprobacionResuelta { .. } => "aprobacion_resuelta",
             Self::TurnoTerminado { .. } => "turno_terminado",
+            Self::CuotaActualizada { .. } => "cuota_actualizada",
+            Self::AvisoCuota { .. } => "aviso_cuota",
         }
     }
 }
@@ -136,6 +155,10 @@ pub enum ErrorDecision {
     AprobacionNoExiste(AprobacionId),
     #[error("la aprobacion {0} ya fue resuelta")]
     AprobacionYaResuelta(AprobacionId),
+    #[error("el porcentaje {0} supera 100")]
+    PorcentajeInvalido(u8),
+    #[error("el costo debe ser finito y no negativo")]
+    CostoInvalido,
 }
 
 /// Contadores de entidades retenidas en memoria dentro de `Estado`.
@@ -163,6 +186,7 @@ pub struct Estado {
     hilos: BTreeMap<HiloId, Hilo>,
     turnos: BTreeMap<TurnoId, Turno>,
     aprobaciones: BTreeMap<AprobacionId, Aprobacion>,
+    cuotas: BTreeMap<String, EstadoCuota>,
 }
 
 impl Estado {
@@ -202,6 +226,16 @@ impl Estado {
         self.aprobaciones.get(&id)
     }
 
+    /// Ultima lectura de cuota del proveedor (el nombre se normaliza).
+    pub fn cuota(&self, proveedor: &str) -> Option<&EstadoCuota> {
+        self.cuotas.get(&normalizar_proveedor(proveedor))
+    }
+
+    /// Ultimas lecturas de cuota por proveedor normalizado.
+    pub fn cuotas(&self) -> &BTreeMap<String, EstadoCuota> {
+        &self.cuotas
+    }
+
     /// Turno no terminal del hilo, si lo hay.
     pub fn turno_activo(&self, hilo: HiloId) -> Option<&Turno> {
         self.turnos
@@ -216,6 +250,7 @@ impl Estado {
         hilos: Vec<Hilo>,
         turnos: Vec<Turno>,
         aprobaciones: Vec<Aprobacion>,
+        cuotas: Vec<EstadoCuota>,
     ) -> Self {
         Self {
             proyectos: proyectos.into_iter().map(|x| (x.id, x)).collect(),
@@ -230,7 +265,62 @@ impl Estado {
                 .filter(|x| x.estado == EstadoAprobacion::Pendiente)
                 .map(|x| (x.id, x))
                 .collect(),
+            cuotas: cuotas
+                .into_iter()
+                .map(|x| (x.proveedor.clone(), x))
+                .collect(),
         }
+    }
+}
+
+/// Clave canonica de un proveedor: sin espacios externos y en minusculas.
+pub fn normalizar_proveedor(proveedor: &str) -> String {
+    proveedor.trim().to_ascii_lowercase()
+}
+
+/// `true` si la lectura alcanza el umbral de aviso.
+fn sobre_umbral(usado_pct: Option<u8>) -> bool {
+    usado_pct.is_some_and(|p| p >= UMBRAL_AVISO_CUOTA_PCT)
+}
+
+/// Fusiona una lectura entrante con la previa del mismo proveedor.
+fn fusionar_cuota(previa: Option<&EstadoCuota>, entrante: EstadoCuota) -> EstadoCuota {
+    let EstadoCuota {
+        proveedor,
+        usado_pct,
+        ventana,
+        reinicio,
+        agotada,
+        costo_usd,
+        actualizado,
+    } = entrante;
+    let ventana = ventana.or_else(|| previa.and_then(|p| p.ventana.clone()));
+    let costo_usd = costo_usd.or_else(|| previa.and_then(|p| p.costo_usd));
+    let (usado_pct, reinicio, agotada) = if agotada {
+        (
+            usado_pct.or_else(|| previa.and_then(|p| p.usado_pct)),
+            reinicio.or_else(|| previa.and_then(|p| p.reinicio)),
+            true,
+        )
+    } else if usado_pct.is_some() {
+        // Una lectura completa reemplaza el reinicio (uno vencido se limpia).
+        (usado_pct, reinicio, false)
+    } else {
+        // Lectura parcial: no borra lo que ya se sabia de la ventana.
+        (
+            previa.and_then(|p| p.usado_pct),
+            reinicio.or_else(|| previa.and_then(|p| p.reinicio)),
+            previa.is_some_and(|p| p.agotada),
+        )
+    };
+    EstadoCuota {
+        proveedor,
+        usado_pct,
+        ventana,
+        reinicio,
+        agotada,
+        costo_usd,
+        actualizado,
     }
 }
 
@@ -467,6 +557,55 @@ pub fn decidir_con_historico(
             });
             Ok(eventos)
         }
+        Comando::ActualizarCuota {
+            proveedor,
+            usado_pct,
+            ventana,
+            reinicio,
+            agotada,
+            costo_usd,
+        } => {
+            let clave = normalizar_proveedor(proveedor);
+            if clave.is_empty() {
+                return Err(E::NombreVacio { campo: "proveedor" });
+            }
+            if let Some(p) = usado_pct
+                && *p > 100
+            {
+                return Err(E::PorcentajeInvalido(*p));
+            }
+            if let Some(c) = costo_usd
+                && (!c.is_finite() || *c < 0.0)
+            {
+                return Err(E::CostoInvalido);
+            }
+            let previa = estado.cuotas.get(&clave);
+            let cuota = fusionar_cuota(
+                previa,
+                EstadoCuota {
+                    proveedor: clave,
+                    usado_pct: *usado_pct,
+                    ventana: ventana.clone(),
+                    reinicio: *reinicio,
+                    agotada: *agotada,
+                    costo_usd: *costo_usd,
+                    actualizado: ahora,
+                },
+            );
+            let cruza =
+                sobre_umbral(cuota.usado_pct) && !previa.is_some_and(|p| sobre_umbral(p.usado_pct));
+            let se_agota = cuota.agotada && !previa.is_some_and(|p| p.agotada);
+            let mut eventos = vec![Evento::CuotaActualizada {
+                cuota: cuota.clone(),
+            }];
+            if cruza || se_agota {
+                eventos.push(Evento::AvisoCuota {
+                    cuota,
+                    umbral_pct: UMBRAL_AVISO_CUOTA_PCT,
+                });
+            }
+            Ok(eventos)
+        }
     }
 }
 
@@ -531,5 +670,11 @@ pub fn aplicar(estado: &mut Estado, evento: &Evento) {
                 h.estado = EstadoHilo::Inactivo;
             }
         }
+        Evento::CuotaActualizada { cuota } => {
+            estado
+                .cuotas
+                .insert(normalizar_proveedor(&cuota.proveedor), cuota.clone());
+        }
+        Evento::AvisoCuota { .. } => {}
     }
 }
