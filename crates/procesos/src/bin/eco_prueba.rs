@@ -19,6 +19,8 @@
 //! - `grande <n> <ruta>`: escribe líneas de `n` bytes sin parar y agrega un
 //!   byte a `ruta` por cada línea completa (se detiene si el pipe se llena).
 //! - `huerfano <ruta>`: lanza `latido <ruta>` como nieto y sale con 0 de inmediato.
+//! - `reservar <mib>`: reserva y escribe un búfer privado de `<mib>` MiB, escribe
+//!   `{"listo":true}` y espera EOF en stdin antes de salir con 0.
 
 use std::io::{self, BufRead, Read, Write};
 use std::process::{Command, Stdio};
@@ -172,6 +174,20 @@ fn main() {
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("lanzar nieto");
+        }
+        "reservar" => {
+            let mib: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut bufer = vec![0u8; mib * 1024 * 1024];
+            // Tocar cada página obliga al SO a comprometerla de verdad.
+            for (i, b) in bufer.iter_mut().enumerate().step_by(4096) {
+                *b = (i % 251) as u8 | 1;
+            }
+            let bufer = std::hint::black_box(bufer);
+            println!("{{\"listo\":true}}");
+            let _ = io::stdout().flush();
+            let mut basura = Vec::new();
+            let _ = io::stdin().read_to_end(&mut basura);
+            std::hint::black_box(&bufer);
         }
         otro => {
             eprintln!("modo desconocido: {otro}");

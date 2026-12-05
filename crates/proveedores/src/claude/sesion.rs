@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use aether_procesos::{Linea, Proceso, Spec, Terminacion};
+use aether_procesos::{Linea, MemoriaProceso, Proceso, Spec, Terminacion};
 use serde_json::Value;
 
 use crate::{EstadoEnvio, ModoEnvio};
@@ -42,6 +42,9 @@ pub struct ConfigClaude {
     pub env: Vec<(OsString, OsString)>,
     /// Plazo de cierre amable antes de matar el árbol al cancelar.
     pub plazo_amable: Option<Duration>,
+    /// Tope opcional del heap de V8 en MiB (`NODE_OPTIONS=--max-old-space-size`).
+    /// `None` no modifica `NODE_OPTIONS`; `Some(0)` se rechaza.
+    pub max_old_space_mb: Option<u32>,
 }
 
 impl Default for ConfigClaude {
@@ -54,6 +57,7 @@ impl Default for ConfigClaude {
             incluir_mensajes_parciales: false,
             env: Vec::new(),
             plazo_amable: None,
+            max_old_space_mb: None,
         }
     }
 }
@@ -155,6 +159,11 @@ pub fn construir_spec(config: &ConfigClaude) -> Result<Spec, ErrorClaude> {
     for (clave, valor) in &config.env {
         validar_env(clave, valor)?;
     }
+    if config.max_old_space_mb == Some(0) {
+        return Err(ErrorClaude::ConfiguracionInvalida(
+            "max_old_space_mb debe ser mayor que 0".to_string(),
+        ));
+    }
     let args = config.argumentos()?;
     let mut spec = Spec::new(&config.programa).args(args);
     if let Some(cwd) = &config.cwd {
@@ -163,6 +172,7 @@ pub fn construir_spec(config: &ConfigClaude) -> Result<Spec, ErrorClaude> {
     for (clave, valor) in &config.env {
         spec = spec.env(clave, valor);
     }
+    spec = crate::aplicar_max_old_space(&config.env, config.max_old_space_mb, spec);
     if let Some(plazo) = config.plazo_amable {
         spec = spec.plazo_amable(plazo);
     }
@@ -430,6 +440,12 @@ impl SesionClaude {
     /// PID del proceso hijo, si está disponible.
     pub fn pid(&self) -> Option<u32> {
         self.proceso.pid()
+    }
+
+    /// Memoria actual del subproceso; `None` si ya terminó o la plataforma no
+    /// permite medirla.
+    pub fn memoria(&self) -> Option<MemoriaProceso> {
+        self.proceso.memoria()
     }
 
     /// Entrega (una sola vez) el error de escritura diferido, si existe.

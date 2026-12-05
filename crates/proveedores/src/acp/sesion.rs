@@ -73,6 +73,9 @@ pub struct ConfigAcp {
     pub plazo_amable: Option<Duration>,
     /// Plazo máximo para cada respuesta del handshake (`initialize` y `session/new`).
     pub plazo_handshake: Duration,
+    /// Tope opcional del heap de V8 en MiB (`NODE_OPTIONS=--max-old-space-size`).
+    /// `None` no modifica `NODE_OPTIONS`; `Some(0)` se rechaza.
+    pub max_old_space_mb: Option<u32>,
 }
 
 impl ConfigAcp {
@@ -85,6 +88,7 @@ impl ConfigAcp {
             env: Vec::new(),
             plazo_amable: None,
             plazo_handshake: PLAZO_HANDSHAKE_POR_DEFECTO,
+            max_old_space_mb: None,
         }
     }
 
@@ -125,6 +129,9 @@ impl ConfigAcp {
         }
         for (clave, valor) in &self.env {
             validar_env(clave, valor)?;
+        }
+        if self.max_old_space_mb == Some(0) {
+            return invalida("max_old_space_mb debe ser mayor que 0".to_owned());
         }
         Ok(())
     }
@@ -169,6 +176,7 @@ pub fn construir_spec(config: &ConfigAcp) -> Result<Spec, ErrorAcp> {
     for (clave, valor) in &config.env {
         spec = spec.env(clave, valor);
     }
+    spec = crate::aplicar_max_old_space(&config.env, config.max_old_space_mb, spec);
     if let Some(plazo) = config.plazo_amable {
         spec = spec.plazo_amable(plazo);
     }
@@ -769,6 +777,12 @@ impl SesionAcp {
     /// PID del proceso hijo, si está disponible.
     pub fn pid(&self) -> Option<u32> {
         self.proceso.pid()
+    }
+
+    /// Memoria actual del subproceso; `None` si ya terminó o la plataforma no
+    /// permite medirla.
+    pub fn memoria(&self) -> Option<aether_procesos::MemoriaProceso> {
+        self.proceso.memoria()
     }
 
     /// Entrega (una sola vez) el error de escritura diferido, si existe.
