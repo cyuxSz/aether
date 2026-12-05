@@ -275,7 +275,7 @@ async fn esperar_respuesta(
                     metodo: metodo.to_owned(),
                     codigo: error.codigo,
                     mensaje: error.mensaje,
-                    datos: error.datos,
+                    datos: error.datos.map(Box::new),
                 });
             }
             MensajeRpc::SolicitudPermiso(_) => {
