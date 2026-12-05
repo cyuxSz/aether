@@ -186,6 +186,19 @@ fn config_claude_terco(plazo_amable: Duration) -> ConfigAgente {
     ConfigAgente::Claude(cfg)
 }
 
+fn config_claude_modo(modo: &str, extra: &[(&str, &str)]) -> ConfigAgente {
+    let mut cfg = ConfigClaude {
+        programa: bin_claude().into_os_string(),
+        ..ConfigClaude::default()
+    };
+    cfg.env
+        .push((OsString::from("AETHER_PRUEBA_MODO"), OsString::from(modo)));
+    for (clave, valor) in extra {
+        cfg.env.push((OsString::from(clave), OsString::from(valor)));
+    }
+    ConfigAgente::Claude(cfg)
+}
+
 fn config_acp_reproducir(agente: AgenteAcp, fixture: &str) -> ConfigAgente {
     let mut cfg = ConfigAcp::con_agente(agente);
     cfg.programa = bin_acp().into_os_string();
@@ -1829,4 +1842,215 @@ async fn e2e_acp_y_desde_sesion_cierran_por_inactividad_sin_reanudacion_nativa()
         assert!(!motor.sesion_activa());
         assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), (0, 0));
     }
+}
+
+// Solicitudes rechazadas automáticamente, topes de espera y de texto.
+
+/// Lee eventos hasta `TurnoFinalizado`; devuelve las rechazadas vistas.
+async fn leer_hasta_fin_sin_aprobaciones(motor: &mut MotorHilo, turno: TurnoId) -> usize {
+    let mut rechazadas = 0;
+    loop {
+        let ev = con_limite(motor.siguiente_evento())
+            .await
+            .expect("evento")
+            .expect("el turno debe cerrarse");
+        match ev {
+            EventoMotor::AprobacionSolicitada { .. }
+            | EventoMotor::Agente(EventoAgente::SolicitudAprobacion { .. }) => {
+                panic!("una solicitud rechazada no debe quedar pendiente: {ev:?}")
+            }
+            EventoMotor::Agente(EventoAgente::AprobacionRechazada { .. }) => {
+                rechazadas += 1;
+                assert_eq!(motor.aprobaciones_pendientes(), 0);
+            }
+            EventoMotor::TurnoFinalizado {
+                turno: t, estado, ..
+            } => {
+                assert_eq!(t, turno);
+                assert_eq!(estado, EstadoTurno::Completado);
+                return rechazadas;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn solicitudes_rechazadas_automaticamente_no_se_registran() {
+    // Claude: entrada enorme denegada por la sesión.
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Entrada enorme", "claude");
+    let mut motor = con_limite(MotorHilo::iniciar(
+        Arc::clone(&almacen),
+        hilo,
+        config_claude_modo("aprobacion_enorme", &[]),
+    ))
+    .await
+    .expect("iniciar motor");
+    let turno = con_limite(motor.enviar_mensaje("inicia"))
+        .await
+        .expect("enviar");
+    assert_eq!(leer_hasta_fin_sin_aprobaciones(&mut motor, turno).await, 1);
+    {
+        let guard = almacen.lock().expect("lock");
+        assert!(
+            guard
+                .aprobaciones_de_turno(turno)
+                .expect("aprobaciones")
+                .is_empty()
+        );
+    }
+    let _ = con_limite(motor.cancelar()).await;
+
+    // ACP: permiso fuera de turno y permiso de otra sesión.
+    let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Permisos inválidos", "acp");
+    let mut motor = con_limite(MotorHilo::iniciar(
+        Arc::clone(&almacen),
+        hilo,
+        config_acp_modo(AgenteAcp::Antigravity, "permiso_invalido"),
+    ))
+    .await
+    .expect("iniciar motor acp");
+    loop {
+        let ev = con_limite(motor.siguiente_evento())
+            .await
+            .expect("evento")
+            .expect("evento fuera de turno");
+        if matches!(
+            ev,
+            EventoMotor::Agente(EventoAgente::AprobacionRechazada { .. })
+        ) {
+            break;
+        }
+    }
+    let turno = con_limite(motor.enviar_mensaje("hola"))
+        .await
+        .expect("enviar");
+    assert_eq!(leer_hasta_fin_sin_aprobaciones(&mut motor, turno).await, 1);
+    {
+        let guard = almacen.lock().expect("lock");
+        assert!(
+            guard
+                .aprobaciones_de_turno(turno)
+                .expect("aprobaciones")
+                .is_empty()
+        );
+    }
+    let _ = con_limite(motor.cerrar()).await;
+}
+
+#[tokio::test]
+async fn aprobaciones_que_exceden_la_espera_se_deniegan() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Tormenta", "claude");
+    let mut motor = con_limite(MotorHilo::iniciar(
+        Arc::clone(&almacen),
+        hilo,
+        config_claude_modo(
+            "tormenta_aprobaciones",
+            &[
+                ("AETHER_PRUEBA_CANTIDAD", "4"),
+                ("AETHER_PRUEBA_ESPERA_DENY", "req-tormenta-3"),
+            ],
+        ),
+    ))
+    .await
+    .expect("iniciar motor")
+    .con_max_aprobaciones_en_espera(2);
+    let turno = con_limite(motor.enviar_mensaje("inicia"))
+        .await
+        .expect("enviar");
+
+    let ev = con_limite(motor.siguiente_evento()).await.expect("evento");
+    assert!(
+        matches!(ev, Some(EventoMotor::AprobacionSolicitada { .. })),
+        "{ev:?}"
+    );
+    for _ in 0..2 {
+        let ev = con_limite(motor.siguiente_evento()).await.expect("evento");
+        assert!(
+            matches!(
+                ev,
+                Some(EventoMotor::Agente(
+                    EventoAgente::SolicitudAprobacion { .. }
+                ))
+            ),
+            "{ev:?}"
+        );
+    }
+    let ev = con_limite(motor.siguiente_evento()).await.expect("evento");
+    match ev {
+        Some(EventoMotor::Agente(EventoAgente::AprobacionRechazada { motivo, .. })) => {
+            assert!(motivo.contains("en espera"), "{motivo}");
+        }
+        otro => panic!("se esperaba AprobacionRechazada, llegó {otro:?}"),
+    }
+    assert_eq!(motor.aprobaciones_pendientes(), 3);
+
+    // El agente solo cierra el turno si recibió la denegación de `req-tormenta-3`.
+    loop {
+        let ev = con_limite(motor.siguiente_evento())
+            .await
+            .expect("evento")
+            .expect("el turno debe cerrarse");
+        if let EventoMotor::TurnoFinalizado { turno: t, .. } = ev {
+            assert_eq!(t, turno);
+            break;
+        }
+    }
+    let _ = con_limite(motor.cancelar()).await;
+}
+
+#[tokio::test]
+async fn texto_parcial_que_excede_el_maximo_se_vuelca_al_almacen() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Texto enorme", "claude");
+    let mut motor = con_limite(MotorHilo::iniciar(
+        Arc::clone(&almacen),
+        hilo,
+        config_claude_modo("texto_parcial_enorme", &[("AETHER_PRUEBA_CANTIDAD", "9")]),
+    ))
+    .await
+    .expect("iniciar motor");
+    let turno = con_limite(motor.enviar_mensaje("inicia"))
+        .await
+        .expect("enviar");
+
+    let textos_asistente = |almacen: &Arc<Mutex<Almacen>>| -> Vec<usize> {
+        almacen
+            .lock()
+            .expect("lock")
+            .mensajes_de_hilo(hilo)
+            .expect("mensajes")
+            .into_iter()
+            .filter(|m| m.rol == Rol::Asistente)
+            .map(|m| m.contenido.len())
+            .collect()
+    };
+    let mut parciales = 0;
+    while parciales < 9 {
+        let ev = con_limite(motor.siguiente_evento())
+            .await
+            .expect("evento")
+            .expect("evento de texto");
+        if matches!(ev, EventoMotor::Agente(EventoAgente::TextoParcial { .. })) {
+            parciales += 1;
+        }
+    }
+    // Superado el máximo, lo acumulado ya está persistido aunque el turno siga.
+    assert_eq!(motor.turno_activo(), Some(turno));
+    assert_eq!(textos_asistente(&almacen), vec![9 * 1024 * 1024]);
+
+    loop {
+        let ev = con_limite(motor.siguiente_evento())
+            .await
+            .expect("evento")
+            .expect("el turno debe cerrarse");
+        if let EventoMotor::TurnoFinalizado { estado, .. } = ev {
+            assert_eq!(estado, EstadoTurno::Completado);
+            break;
+        }
+    }
+    assert_eq!(textos_asistente(&almacen), vec![9 * 1024 * 1024]);
+    let _ = con_limite(motor.cerrar()).await;
 }

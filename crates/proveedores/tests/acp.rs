@@ -1308,7 +1308,12 @@ async fn e2e_limite_aprobaciones_pendientes_y_entrada_enorme() {
     {
         match ev {
             EventoAcp::SolicitudPermiso(_) => {
+                panic!("la solicitud enorme no debe quedar pendiente")
+            }
+            EventoAcp::SolicitudPermisoRechazada { solicitud, motivo } => {
                 vista = true;
+                assert_eq!(solicitud.id, IdRpc::Texto("perm-enorme".to_string()));
+                assert!(motivo.contains("demasiado grande"), "{motivo}");
                 assert_eq!(sesion_enorme.aprobaciones_pendientes(), 0);
             }
             EventoAcp::Actualizacion(a) => {
@@ -1693,7 +1698,10 @@ async fn e2e_permisos_fuera_de_turno_o_de_otra_sesion_se_cancelan() {
         .await
         .expect("evento")
         .expect("permiso fuera de turno");
-    assert!(matches!(ev, EventoAcp::SolicitudPermiso(_)));
+    assert!(
+        matches!(&ev, EventoAcp::SolicitudPermisoRechazada { motivo, .. } if motivo.contains("fuera de turno")),
+        "llegó: {ev:?}"
+    );
     assert_eq!(sesion.aprobaciones_pendientes(), 0);
 
     con_limite(sesion.enviar_mensaje("hola", ModoEnvio::Seguir))
@@ -1703,7 +1711,10 @@ async fn e2e_permisos_fuera_de_turno_o_de_otra_sesion_se_cancelan() {
         .await
         .expect("evento")
         .expect("permiso de otra sesión");
-    assert!(matches!(ev, EventoAcp::SolicitudPermiso(_)));
+    assert!(
+        matches!(&ev, EventoAcp::SolicitudPermisoRechazada { motivo, .. } if motivo.contains("otra sesión")),
+        "llegó: {ev:?}"
+    );
     assert_eq!(sesion.aprobaciones_pendientes(), 0);
 
     let fin = con_limite(sesion.siguiente_evento())
@@ -1905,10 +1916,15 @@ async fn solicitud_invalida_se_cancela_aun_con_el_limite_de_pendientes_lleno() {
     con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
         .await
         .expect("enviar");
-    for _ in 0..=MAX_APROBACIONES_PENDIENTES {
+    for _ in 0..MAX_APROBACIONES_PENDIENTES {
         let ev = con_limite(sesion.siguiente_evento()).await.expect("evento");
         assert!(matches!(ev, Some(EventoAcp::SolicitudPermiso(_))));
     }
+    let ev = con_limite(sesion.siguiente_evento()).await.expect("evento");
+    assert!(
+        matches!(ev, Some(EventoAcp::SolicitudPermisoRechazada { .. })),
+        "llegó: {ev:?}"
+    );
     assert_eq!(
         sesion.aprobaciones_pendientes(),
         MAX_APROBACIONES_PENDIENTES
@@ -2068,6 +2084,115 @@ fn textos_del_agente_se_sanean_al_decodificar() {
     assert_eq!(init.metodos_auth.len(), 1);
     assert_eq!(init.metodos_auth[0].nombre, limpio);
     assert_eq!(init.agente.expect("agente").nombre, limpio);
+}
+
+#[test]
+fn etiquetas_y_selectores_de_variacion_se_reemplazan_o_rechazan() {
+    for c in [
+        '\u{E0000}',
+        '\u{E0041}',
+        '\u{E007F}',
+        '\u{FE00}',
+        '\u{FE0F}',
+        '\u{E0100}',
+        '\u{E01EF}',
+    ] {
+        let info = decodificar_respuesta_nueva_sesion(&json!({
+            "sessionId": "ses_1",
+            "modes": {"currentModeId": "m", "availableModes": [
+                {"id": "m", "name": format!("a{c}b")},
+                {"id": format!("m{c}"), "name": "invalido"}
+            ]}
+        }))
+        .expect("session/new");
+        let modos = info.modos.expect("modos");
+        assert_eq!(
+            modos.disponibles.len(),
+            1,
+            "id con U+{:04X} debía rechazarse",
+            c as u32
+        );
+        assert_eq!(modos.disponibles[0].nombre, "a\u{FFFD}b");
+
+        let id_malo = json!({
+            "jsonrpc": "2.0",
+            "id": format!("r{c}1"),
+            "method": "fs/read_text_file",
+            "params": {}
+        });
+        assert!(
+            matches!(decodificar_valor(id_malo), Err(ErrorAcp::Protocolo(_))),
+            "id con U+{:04X} debía rechazarse",
+            c as u32
+        );
+    }
+}
+
+#[test]
+fn current_value_con_caracteres_invisibles_o_de_control_se_descarta() {
+    for malo in ["v\u{202E}", "v\u{0007}", "v\u{200B}", "\u{001B}[31mv"] {
+        let info = decodificar_respuesta_nueva_sesion(&json!({
+            "sessionId": "ses_1",
+            "configOptions": [{
+                "id": "o", "name": "O", "type": "select",
+                "currentValue": malo,
+                "options": [{"value": "v", "name": "V"}]
+            }]
+        }))
+        .expect("session/new");
+        assert_eq!(
+            info.opciones_config[0].valor_actual, None,
+            "currentValue {malo:?} debía descartarse"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exceso_de_aprobaciones_se_reporta_aunque_falle_la_respuesta_cancelled() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_prueba(
+        AgenteAcp::OpenCode,
+        "tormenta_excedida_y_salir",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("inicia", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    for _ in 0..MAX_APROBACIONES_PENDIENTES {
+        let ev = con_limite(sesion.siguiente_evento()).await.expect("evento");
+        assert!(matches!(ev, Some(EventoAcp::SolicitudPermiso(_))));
+    }
+    // El agente ya salió: escribir la respuesta `cancelled` falla, pero el error
+    // reportado debe seguir siendo el exceso de aprobaciones.
+    esperar_terminacion(&sesion).await;
+    let res = con_limite(sesion.siguiente_evento()).await;
+    assert!(
+        matches!(res, Err(ErrorAcp::DemasiadasAprobaciones { .. })),
+        "llegó: {res:?}"
+    );
+}
+
+#[tokio::test]
+async fn stderr_reciente_se_sanea() {
+    let sesion = con_limite(SesionAcp::iniciar(config_prueba(
+        AgenteAcp::OpenCode,
+        "stderr_sucio",
+    )))
+    .await
+    .expect("iniciar");
+    let inicio = Instant::now();
+    while !sesion.stderr_reciente().contains("fin") {
+        assert!(
+            inicio.elapsed() < Duration::from_secs(20),
+            "no llegó el stderr: {:?}",
+            sesion.stderr_reciente()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sesion.stderr_reciente(),
+        "rojo\taviso\n\u{FFFD}x\u{FFFD}y\nfin\n"
+    );
 }
 
 #[test]

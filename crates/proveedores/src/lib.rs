@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod agente;
 pub mod claude;
+mod saneo;
 
 use std::ffi::{OsStr, OsString};
 

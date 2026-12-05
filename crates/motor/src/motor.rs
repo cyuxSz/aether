@@ -26,6 +26,14 @@ pub const PLAZO_INACTIVIDAD_MINIMO: Duration = Duration::from_secs(10 * 60);
 /// Plazo de inactividad usado cuando el llamador no indica uno.
 pub const PLAZO_INACTIVIDAD_DEFECTO: Duration = Duration::from_secs(15 * 60);
 
+/// Máximo de solicitudes de aprobación retenidas en espera por defecto; coincide
+/// con el máximo de aprobaciones pendientes de las sesiones de agente.
+pub const MAX_APROBACIONES_EN_ESPERA: usize =
+    aether_proveedores::claude::MAX_APROBACIONES_PENDIENTES;
+
+/// Tamaño máximo en bytes del texto parcial acumulado antes de volcarlo al almacén.
+pub const MAX_BYTES_BUFER_TEXTO: usize = 8 * 1024 * 1024;
+
 /// Evento emitido por `MotorHilo` tras sincronizar la sesión del agente con el almacén.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EventoMotor {
@@ -98,6 +106,8 @@ pub struct MotorHilo {
     a_agente: HashMap<AprobacionId, IdAprobacion>,
     a_dominio: HashMap<IdAprobacion, AprobacionId>,
     aprobaciones_en_espera: VecDeque<SolicitudEnEspera>,
+    /// Tope de `aprobaciones_en_espera`; las que lo superan se deniegan.
+    max_en_espera: usize,
     /// Eventos ya procesados que se entregan antes de leer de la sesión.
     salida: VecDeque<EventoMotor>,
 }
@@ -193,8 +203,18 @@ impl MotorHilo {
             a_agente: HashMap::new(),
             a_dominio: HashMap::new(),
             aprobaciones_en_espera: VecDeque::new(),
+            max_en_espera: MAX_APROBACIONES_EN_ESPERA,
             salida: VecDeque::new(),
         }
+    }
+
+    /// Ajusta cuántas solicitudes de aprobación puede retener el motor en
+    /// espera mientras otra sigue pendiente (por defecto
+    /// `MAX_APROBACIONES_EN_ESPERA`, que es también el valor máximo). Las que
+    /// superan el tope se deniegan y se informan como rechazadas.
+    pub fn con_max_aprobaciones_en_espera(mut self, maximo: usize) -> Self {
+        self.max_en_espera = maximo.min(MAX_APROBACIONES_EN_ESPERA);
+        self
     }
 
     /// Crea un hilo nuevo en el almacén e inicia su sesión de agente.
@@ -293,16 +313,18 @@ impl MotorHilo {
                     "la sesión aún no terminó el turno anterior".to_owned(),
                 ));
             }
-            let ahora = Instante::ahora();
-            a.ejecutar(
-                Comando::EnviarMensajeUsuario {
-                    id: MensajeId::nuevo(),
-                    hilo,
-                    contenido: contenido.clone(),
-                },
-                ahora,
+            // Mensaje y turno se confirman juntos: nunca queda un mensaje sin turno.
+            a.ejecutar_varios(
+                &[
+                    Comando::EnviarMensajeUsuario {
+                        id: MensajeId::nuevo(),
+                        hilo,
+                        contenido: contenido.clone(),
+                    },
+                    Comando::IniciarTurno { id: turno, hilo },
+                ],
+                Instante::ahora(),
             )?;
-            a.ejecutar(Comando::IniciarTurno { id: turno, hilo }, ahora)?;
             Ok(())
         })?;
         self.turno = Some(turno);
@@ -384,7 +406,8 @@ impl MotorHilo {
     /// Igual que `cerrar_si_inactivo`, tomando `ahora` como instante actual.
     ///
     /// Devuelve `Ok(None)` sin tocar el subproceso si ya está pausado, si hay
-    /// un turno, aprobaciones, seguimientos o eventos pendientes, o si no
+    /// un turno, aprobaciones (también en espera), seguimientos, texto sin
+    /// volcar o eventos pendientes, o si no
     /// venció el plazo. Rechaza plazos menores que `PLAZO_INACTIVIDAD_MINIMO`.
     pub async fn cerrar_si_inactivo_en(
         &mut self,
@@ -408,6 +431,7 @@ impl MotorHilo {
         if ocupada
             || self.turno.is_some()
             || self.aprobaciones_pendientes() > 0
+            || !self.bufer_texto.is_empty()
             || !self.salida.is_empty()
             || ahora.saturating_duration_since(self.ultima_actividad) < plazo
         {
@@ -437,7 +461,7 @@ impl MotorHilo {
         match sesion.siguiente_evento().await {
             Ok(Some(ev)) => {
                 self.ultima_actividad = Instant::now();
-                self.procesar(ev).map(Some)
+                self.procesar(ev).await.map(Some)
             }
             Ok(None) => match self.turno {
                 Some(turno) => {
@@ -456,13 +480,16 @@ impl MotorHilo {
     }
 
     /// Aplica un evento del agente al almacén y devuelve el evento a entregar.
-    fn procesar(&mut self, evento: EventoAgente) -> Result<EventoMotor, ErrorMotor> {
+    async fn procesar(&mut self, evento: EventoAgente) -> Result<EventoMotor, ErrorMotor> {
         let Some(turno) = self.turno else {
             return Ok(EventoMotor::Agente(evento));
         };
         match evento {
             EventoAgente::TextoParcial { ref texto } => {
                 self.bufer_texto.push_str(texto);
+                if self.bufer_texto.len() > MAX_BYTES_BUFER_TEXTO {
+                    self.volcar_bufer_excedido(turno).await?;
+                }
             }
             EventoAgente::MensajeCompleto { ref texto } => {
                 let mut nuevo = texto.clone();
@@ -491,6 +518,9 @@ impl MotorHilo {
                     opciones,
                 };
                 if !self.a_agente.is_empty() {
+                    if self.aprobaciones_en_espera.len() >= self.max_en_espera {
+                        return Ok(self.rechazar_por_exceso(solicitud).await);
+                    }
                     let reenviado = EventoAgente::SolicitudAprobacion {
                         id: solicitud.id.clone(),
                         herramienta: solicitud.herramienta.clone(),
@@ -522,6 +552,52 @@ impl MotorHilo {
             _ => {}
         }
         Ok(EventoMotor::Agente(evento))
+    }
+
+    /// Persiste el texto acumulado que superó `MAX_BYTES_BUFER_TEXTO`.
+    ///
+    /// Si el turno no admite texto ahora (espera una aprobación), falla cerrado:
+    /// interrumpe la sesión (best effort), cierra el turno como fallido y
+    /// devuelve un error.
+    async fn volcar_bufer_excedido(&mut self, turno: TurnoId) -> Result<(), ErrorMotor> {
+        con_almacen(&self.almacen, |a| {
+            volcar_texto(a, turno, &mut self.bufer_texto)
+        })?;
+        if self.bufer_texto.len() <= MAX_BYTES_BUFER_TEXTO {
+            return Ok(());
+        }
+        let bytes = self.bufer_texto.len();
+        if let EstadoSesion::Activa(sesion) = &mut self.sesion {
+            let _ = sesion.interrumpir_turno().await;
+        }
+        self.cerrar_turno(Cierre::Fallo)?;
+        Err(ErrorMotor::EstadoInvalido(format!(
+            "el texto del asistente sin persistir excede el máximo ({bytes} bytes; máximo {MAX_BYTES_BUFER_TEXTO})"
+        )))
+    }
+
+    /// Deniega (best effort) una solicitud que no cabe en espera y la informa
+    /// como rechazada, sin registrarla.
+    async fn rechazar_por_exceso(&mut self, solicitud: SolicitudEnEspera) -> EventoMotor {
+        let motivo = format!(
+            "demasiadas aprobaciones en espera (máximo {})",
+            self.max_en_espera
+        );
+        if let EstadoSesion::Activa(sesion) = &mut self.sesion {
+            let _ = sesion
+                .responder_aprobacion(
+                    &solicitud.id,
+                    DecisionAgente::Denegar {
+                        mensaje: Some(motivo.clone()),
+                    },
+                )
+                .await;
+        }
+        EventoMotor::Agente(EventoAgente::AprobacionRechazada {
+            herramienta: solicitud.herramienta,
+            descripcion: solicitud.descripcion,
+            motivo,
+        })
     }
 
     /// Registra `PedirAprobacion` y guarda el mapeo entre ambos identificadores.

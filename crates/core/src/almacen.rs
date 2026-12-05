@@ -239,7 +239,8 @@ impl Almacen {
         eventos: Vec<Evento>,
         ahora: Instante,
     ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
-        self.escribir(|_, _| Ok(eventos), ahora)
+        let mut eventos = Some(eventos);
+        self.escribir(1, |_, _, _| Ok(eventos.take().unwrap_or_default()), ahora)
     }
 
     /// `decidir` + `commit`, ambos dentro de la misma transaccion de escritura.
@@ -248,20 +249,36 @@ impl Almacen {
         comando: Comando,
         ahora: Instante,
     ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
+        self.ejecutar_varios(std::slice::from_ref(&comando), ahora)
+    }
+
+    /// Ejecuta `comandos` en orden dentro de una sola transaccion de escritura.
+    ///
+    /// Cada comando se decide sobre el estado que dejan los anteriores. Si
+    /// alguno se rechaza o falla la escritura, no se persiste ninguno.
+    pub fn ejecutar_varios(
+        &mut self,
+        comandos: &[Comando],
+        ahora: Instante,
+    ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
         self.escribir(
-            |tx, estado| {
-                let historico = historico_de(tx, estado, &comando)?;
-                Ok(decidir_con_historico(estado, &historico, &comando, ahora)?)
+            comandos.len(),
+            |i, tx, estado| {
+                let comando = &comandos[i];
+                let historico = historico_de(tx, estado, comando)?;
+                Ok(decidir_con_historico(estado, &historico, comando, ahora)?)
             },
             ahora,
         )
     }
 
     /// Toma el lock de escritura, refresca el estado si otra conexion escribio,
-    /// obtiene los eventos y los persiste con sus proyecciones.
+    /// obtiene los eventos de cada uno de los `pasos` y los persiste con sus
+    /// proyecciones. Cada paso ve el estado y las proyecciones de los anteriores.
     fn escribir(
         &mut self,
-        eventos: impl FnOnce(&Transaction<'_>, &Estado) -> Result<Vec<Evento>, ErrorAlmacen>,
+        pasos: usize,
+        mut eventos: impl FnMut(usize, &Transaction<'_>, &Estado) -> Result<Vec<Evento>, ErrorAlmacen>,
         ahora: Instante,
     ) -> Result<Vec<EventoConfirmado>, ErrorAlmacen> {
         let tx = self
@@ -274,21 +291,32 @@ impl Almacen {
         } else {
             None
         };
-        let eventos = eventos(&tx, recargado.as_ref().unwrap_or(&self.estado))?;
-        let mut confirmados = Vec::with_capacity(eventos.len());
-        for evento in eventos {
-            let json = serde_json::to_string(&evento)?;
-            tx.execute(
-                "INSERT INTO eventos (tipo, json, creado) VALUES (?1, ?2, ?3)",
-                params![evento.tipo(), json, ahora.0],
-            )?;
-            let seq = tx.last_insert_rowid();
-            proyectar(&tx, &evento)?;
-            confirmados.push(EventoConfirmado {
-                seq,
-                creado: ahora,
-                evento,
-            });
+        // Estado intermedio entre pasos: solo se materializa si hay mas de uno.
+        let mut intermedio: Option<Estado> = None;
+        let mut confirmados = Vec::new();
+        for paso in 0..pasos {
+            let base = recargado.as_ref().unwrap_or(&self.estado);
+            let nuevos = eventos(paso, &tx, intermedio.as_ref().unwrap_or(base))?;
+            if paso + 1 < pasos {
+                let estado = intermedio.get_or_insert_with(|| base.clone());
+                for evento in &nuevos {
+                    aplicar(estado, evento);
+                }
+            }
+            for evento in nuevos {
+                let json = serde_json::to_string(&evento)?;
+                tx.execute(
+                    "INSERT INTO eventos (tipo, json, creado) VALUES (?1, ?2, ?3)",
+                    params![evento.tipo(), json, ahora.0],
+                )?;
+                let seq = tx.last_insert_rowid();
+                proyectar(&tx, &evento)?;
+                confirmados.push(EventoConfirmado {
+                    seq,
+                    creado: ahora,
+                    evento,
+                });
+            }
         }
         tx.commit()?;
         if let Some(estado) = recargado.take() {

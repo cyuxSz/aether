@@ -124,6 +124,14 @@ pub enum EventoAgente {
         descripcion: String,
         opciones: OpcionesAprobacion,
     },
+    /// Solicitud de aprobación que la sesión ya rechazó automáticamente.
+    ///
+    /// Es solo informativa: no queda pendiente ni admite respuesta.
+    AprobacionRechazada {
+        herramienta: String,
+        descripcion: String,
+        motivo: String,
+    },
     /// Contadores de consumo de tokens y costo opcional.
     Uso {
         tokens_entrada: Option<u64>,
@@ -188,6 +196,14 @@ impl TraductorClaude {
             EventoClaude::EventoStream(ev) => self.traducir_stream(ev),
             EventoClaude::LimiteTasa(l) => vec![EventoAgente::LimiteTasa(l)],
             EventoClaude::SolicitudAprobacion(sol) => vec![traducir_aprobacion_claude(sol)],
+            EventoClaude::SolicitudAprobacionRechazada { solicitud, motivo } => {
+                let descripcion = descripcion_aprobacion_claude(&solicitud);
+                vec![EventoAgente::AprobacionRechazada {
+                    herramienta: solicitud.tool_name,
+                    descripcion,
+                    motivo,
+                }]
+            }
             EventoClaude::RespuestaControl(r) => match r.error {
                 Some(error) => vec![EventoAgente::Aviso {
                     texto: format!("Error de control ({}): {error}", r.subtype),
@@ -400,14 +416,18 @@ fn titulo_desde_entrada(entrada: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn traducir_aprobacion_claude(sol: SolicitudClaude) -> EventoAgente {
+fn descripcion_aprobacion_claude(sol: &SolicitudClaude) -> String {
     let detalle = sol
         .descripcion
         .as_deref()
         .filter(|d| !d.trim().is_empty())
         .map(str::to_owned)
         .or_else(|| titulo_desde_entrada(&sol.entrada));
-    let descripcion = descripcion_legible(&sol.tool_name, detalle.as_deref());
+    descripcion_legible(&sol.tool_name, detalle.as_deref())
+}
+
+fn traducir_aprobacion_claude(sol: SolicitudClaude) -> EventoAgente {
+    let descripcion = descripcion_aprobacion_claude(&sol);
     EventoAgente::SolicitudAprobacion {
         id: IdAprobacion(IdAprobacionInterno::Claude(sol.request_id)),
         herramienta: sol.tool_name,
@@ -584,6 +604,16 @@ pub fn traducir_acp(evento: EventoAcp) -> Vec<EventoAgente> {
                     permitir_siempre: tiene(TipoOpcionPermiso::AllowAlways),
                     denegar: true,
                 },
+            }]
+        }
+        EventoAcp::SolicitudPermisoRechazada { solicitud, motivo } => {
+            let herramienta = nombre_herramienta_acp(&solicitud.llamada);
+            let descripcion =
+                descripcion_legible(&herramienta, solicitud.llamada.titulo.as_deref());
+            vec![EventoAgente::AprobacionRechazada {
+                herramienta,
+                descripcion,
+                motivo,
             }]
         }
         EventoAcp::PeticionNoSoportada { metodo, .. } => vec![EventoAgente::Aviso {
