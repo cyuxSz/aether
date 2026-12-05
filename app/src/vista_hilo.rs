@@ -291,6 +291,28 @@ impl VistaHilo {
             destino = Some(self.composer.focus_handle(cx));
         }
 
+        // Si "Enviar" tenia el foco y se deshabilita al empezar un turno, pasa a "Cancelar".
+        let mut destino_pausa = None;
+        if self.modelo.tiene_turno_activo() {
+            let en_pausa: Vec<SeguimientoId> = self
+                .modelo
+                .cola_seguimiento()
+                .iter()
+                .filter(|m| m.en_pausa)
+                .map(|m| m.id)
+                .collect();
+            for id in en_pausa {
+                let (enviar, cancelar) = self.focos_cola_de(id, cx);
+                if enviar.is_focused(window) {
+                    destino_pausa = Some(cancelar);
+                    break;
+                }
+            }
+        }
+        if destino_pausa.is_some() {
+            destino = destino_pausa;
+        }
+
         let vigentes: HashSet<SeguimientoId> = self
             .modelo
             .cola_seguimiento()
@@ -409,7 +431,7 @@ impl VistaHilo {
             let etiqueta = match (m.en_pausa, activo) {
                 (false, _) => "En cola",
                 (true, false) => "En pausa · pulsa Enviar para mandarlo",
-                (true, true) => "En pausa · envíalo cuando termine el turno",
+                (true, true) => "En pausa · al terminar el turno",
             };
             let vista_previa = m.contenido.replace(['\n', '\r'], " ");
             let fila = div()
@@ -426,7 +448,8 @@ impl VistaHilo {
                 .text_xs()
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .truncate()
                         .text_color(if m.en_pausa { p.aviso } else { p.secundario })
                         .child(etiqueta),
                 )

@@ -354,6 +354,8 @@ impl Proceso {
     /// Guarda una línea sacada del canal si cabe en los topes de líneas y de
     /// bytes; si no, la descarta. Sus permisos se liberan en ambos casos.
     fn retener(&mut self, e: Entrada) {
+        // La linea adelantada puede exceder el tope como mucho en una linea, ya
+        // acotada por el tamano maximo de linea.
         // La linea adelantada es anterior a cualquiera que llegue ahora: pasa
         // delante para conservar el orden.
         if let Some(a) = self.adelantada.take() {
