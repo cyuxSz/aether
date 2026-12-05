@@ -4,4 +4,4 @@ pub mod error;
 pub mod motor;
 
 pub use error::ErrorMotor;
-pub use motor::{EventoMotor, MotorHilo};
+pub use motor::{EventoMotor, MAX_APROBACIONES_EN_ESPERA, MAX_BYTES_BUFER_TEXTO, MotorHilo};
