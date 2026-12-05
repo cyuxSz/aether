@@ -8,16 +8,18 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aether_core::almacen::Almacen;
 use aether_core::dominio::{EstadoAprobacion, EstadoHilo, EstadoTurno, Instante, Rol};
 use aether_core::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
 use aether_core::orquestador::{Comando, ErrorDecision, Evento};
-use aether_motor::{ErrorMotor, EventoMotor, MotorHilo};
+use aether_motor::{
+    ErrorMotor, EventoMotor, MotorHilo, PLAZO_INACTIVIDAD_DEFECTO, PLAZO_INACTIVIDAD_MINIMO,
+};
 use aether_proveedores::acp::{AgenteAcp, ConfigAcp};
 use aether_proveedores::agente::{
-    ConfigAgente, DecisionAgente, ErrorAgente, EventoAgente, RazonFinTurno,
+    ConfigAgente, DecisionAgente, ErrorAgente, EventoAgente, RazonFinTurno, SesionAgente,
 };
 use aether_proveedores::claude::ConfigClaude;
 use tempfile::NamedTempFile;
@@ -1489,6 +1491,357 @@ async fn fallo_del_almacen_al_cerrar_conserva_el_turno_activo() {
     let res = con_limite(motor.cancelar()).await;
     assert!(matches!(res, Err(ErrorMotor::EstadoInvalido(_))));
     assert_eq!(motor.turno_activo(), Some(turno));
+}
+
+// Cierre por inactividad en el límite de turno y reanudación nativa.
+
+/// Bombea eventos hasta `TurnoFinalizado` y devuelve su estado.
+async fn completar_turno(motor: &mut MotorHilo, turno: TurnoId) -> EstadoTurno {
+    while let Some(ev) = con_limite(motor.siguiente_evento()).await.expect("evento") {
+        if let EventoMotor::TurnoFinalizado {
+            turno: t, estado, ..
+        } = ev
+        {
+            assert_eq!(t, turno);
+            return estado;
+        }
+    }
+    panic!("la sesión terminó sin TurnoFinalizado");
+}
+
+fn contar_mensajes_y_turnos(almacen: &Arc<Mutex<Almacen>>, hilo: HiloId) -> (usize, usize) {
+    let guard = almacen.lock().expect("lock");
+    (
+        guard.mensajes_de_hilo(hilo).expect("mensajes").len(),
+        guard.turnos_de_hilo(hilo).expect("turnos").len(),
+    )
+}
+
+#[test]
+fn plazos_de_inactividad_exportados() {
+    assert_eq!(PLAZO_INACTIVIDAD_MINIMO, Duration::from_secs(10 * 60));
+    assert_eq!(PLAZO_INACTIVIDAD_DEFECTO, Duration::from_secs(15 * 60));
+}
+
+#[tokio::test]
+async fn inactividad_rechaza_plazo_menor_al_minimo() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let t0 = Instant::now();
+    let mut motor = con_limite(MotorHilo::crear_e_iniciar(
+        Arc::clone(&almacen),
+        proyecto,
+        "Plazo corto",
+        "claude",
+        config_claude_reproducir("simple.ndjson"),
+    ))
+    .await
+    .expect("crear motor");
+    assert!(motor.ultima_actividad() >= t0);
+    assert!(motor.sesion_activa());
+
+    let r = con_limite(motor.cerrar_si_inactivo_en(
+        t0 + Duration::from_secs(3600),
+        Duration::from_secs(9 * 60 + 59),
+    ))
+    .await;
+    assert!(matches!(r, Err(ErrorMotor::EstadoInvalido(_))), "{r:?}");
+    assert!(motor.sesion_activa());
+
+    let r = con_limite(motor.cerrar_si_inactivo(Some(Duration::from_secs(60)))).await;
+    assert!(matches!(r, Err(ErrorMotor::EstadoInvalido(_))), "{r:?}");
+    assert!(motor.sesion_activa());
+
+    let _ = con_limite(motor.cancelar()).await;
+}
+
+#[tokio::test]
+async fn inactividad_nunca_cierra_en_mitad_de_turno_ni_con_aprobacion_pendiente() {
+    // Turno activo.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Turno activo", "claude");
+        let t0 = Instant::now();
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_claude_terco(Duration::from_millis(300)),
+        ))
+        .await
+        .expect("iniciar");
+        con_limite(motor.enviar_mensaje("hola"))
+            .await
+            .expect("enviar");
+        loop {
+            let ev = con_limite(motor.siguiente_evento())
+                .await
+                .expect("evento")
+                .expect("debe llegar SesionLista");
+            if matches!(ev, EventoMotor::Agente(EventoAgente::SesionLista { .. })) {
+                break;
+            }
+        }
+        let r = con_limite(
+            motor.cerrar_si_inactivo_en(t0 + Duration::from_secs(3600), PLAZO_INACTIVIDAD_DEFECTO),
+        )
+        .await;
+        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert!(motor.sesion_activa());
+        assert!(motor.turno_activo().is_some());
+        let _ = con_limite(motor.cancelar()).await.expect("cancelar");
+    }
+
+    // Aprobación pendiente.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Aprobación pendiente", "claude");
+        let t0 = Instant::now();
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_claude_reproducir("aprobacion-allow.log"),
+        ))
+        .await
+        .expect("iniciar");
+        con_limite(motor.enviar_mensaje("crea allow.txt"))
+            .await
+            .expect("enviar");
+        loop {
+            let ev = con_limite(motor.siguiente_evento())
+                .await
+                .expect("evento")
+                .expect("debe llegar la aprobación");
+            if matches!(ev, EventoMotor::AprobacionSolicitada { .. }) {
+                break;
+            }
+        }
+        let r = con_limite(
+            motor.cerrar_si_inactivo_en(t0 + Duration::from_secs(3600), PLAZO_INACTIVIDAD_DEFECTO),
+        )
+        .await;
+        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert!(motor.sesion_activa());
+        assert_eq!(motor.aprobaciones_pendientes(), 1);
+        let _ = con_limite(motor.cancelar()).await.expect("cancelar");
+    }
+}
+
+#[tokio::test]
+async fn inactividad_no_cierra_antes_del_plazo_y_actualiza_ultima_actividad() {
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let mut motor = con_limite(MotorHilo::crear_e_iniciar(
+        Arc::clone(&almacen),
+        proyecto,
+        "Inactividad",
+        "claude",
+        config_claude_reproducir("simple.ndjson"),
+    ))
+    .await
+    .expect("crear motor");
+    let inicial = motor.ultima_actividad();
+
+    let turno = con_limite(motor.enviar_mensaje("responde listo"))
+        .await
+        .expect("enviar");
+    assert_eq!(
+        completar_turno(&mut motor, turno).await,
+        EstadoTurno::Completado
+    );
+    let ultima = motor.ultima_actividad();
+    assert!(ultima >= inicial);
+    #[cfg(windows)]
+    assert!(motor.memoria().is_some());
+
+    let r = con_limite(motor.cerrar_si_inactivo_en(
+        ultima + Duration::from_secs(14 * 60),
+        PLAZO_INACTIVIDAD_DEFECTO,
+    ))
+    .await;
+    assert!(matches!(r, Ok(None)), "{r:?}");
+    assert!(motor.sesion_activa());
+
+    let r = con_limite(motor.cerrar_si_inactivo_en(
+        ultima + PLAZO_INACTIVIDAD_DEFECTO,
+        PLAZO_INACTIVIDAD_DEFECTO,
+    ))
+    .await;
+    assert!(matches!(r, Ok(Some(_))), "{r:?}");
+    assert!(!motor.sesion_activa());
+    assert!(motor.memoria().is_none());
+
+    let r = con_limite(motor.cerrar_si_inactivo_en(
+        ultima + PLAZO_INACTIVIDAD_DEFECTO,
+        PLAZO_INACTIVIDAD_DEFECTO,
+    ))
+    .await;
+    assert!(matches!(r, Ok(None)), "{r:?}");
+    assert!(!motor.sesion_activa());
+
+    let r = con_limite(motor.cerrar()).await;
+    assert!(matches!(r, Err(ErrorMotor::EstadoInvalido(_))), "{r:?}");
+    let r = con_limite(motor.cancelar()).await;
+    assert!(matches!(r, Err(ErrorMotor::EstadoInvalido(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn e2e_claude_cierra_por_inactividad_y_reanuda_con_resume() {
+    let dir = tempfile::tempdir().expect("directorio temporal");
+    let registro = dir.path().join("args.ndjson");
+    let mut cfg = ConfigClaude {
+        programa: bin_claude().into_os_string(),
+        ..ConfigClaude::default()
+    };
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_MODO"),
+        OsString::from("reproducir"),
+    ));
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_FIXTURE"),
+        ruta_fixture_claude("simple.ndjson").into_os_string(),
+    ));
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_REGISTRO_ARGS"),
+        registro.clone().into_os_string(),
+    ));
+
+    let (almacen, proyecto) = preparar_almacen_con_proyecto();
+    let mut motor = con_limite(MotorHilo::crear_e_iniciar(
+        Arc::clone(&almacen),
+        proyecto,
+        "Reanudar",
+        "claude",
+        ConfigAgente::Claude(cfg),
+    ))
+    .await
+    .expect("crear motor");
+    let hilo = motor.hilo_id();
+    let sid = "00000000-0000-4000-8000-000000000003";
+
+    let turno1 = con_limite(motor.enviar_mensaje("responde listo"))
+        .await
+        .expect("enviar turno 1");
+    assert_eq!(
+        completar_turno(&mut motor, turno1).await,
+        EstadoTurno::Completado
+    );
+    assert_eq!(motor.session_id(), Some(sid));
+
+    let r = con_limite(motor.cerrar_si_inactivo_en(
+        motor.ultima_actividad() + PLAZO_INACTIVIDAD_DEFECTO,
+        PLAZO_INACTIVIDAD_DEFECTO,
+    ))
+    .await;
+    assert!(matches!(r, Ok(Some(_))), "{r:?}");
+    assert!(!motor.sesion_activa());
+    assert_eq!(motor.session_id(), Some(sid));
+    assert!(matches!(
+        con_limite(motor.siguiente_evento()).await,
+        Ok(None)
+    ));
+
+    let r = con_limite(motor.enviar_mensaje("   ")).await;
+    assert!(
+        matches!(
+            r,
+            Err(ErrorMotor::Decision(ErrorDecision::ContenidoVacio { .. }))
+        ),
+        "{r:?}"
+    );
+    assert!(!motor.sesion_activa());
+    assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), (2, 1));
+
+    let antes = motor.ultima_actividad();
+    let turno2 = con_limite(motor.enviar_mensaje("responde listo"))
+        .await
+        .expect("enviar turno 2");
+    assert!(motor.sesion_activa());
+    assert!(motor.ultima_actividad() >= antes);
+    assert_eq!(
+        completar_turno(&mut motor, turno2).await,
+        EstadoTurno::Completado
+    );
+    assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), (4, 2));
+    assert_eq!(motor.session_id(), Some(sid));
+    let _ = con_limite(motor.cerrar()).await.expect("cerrar");
+
+    let texto = std::fs::read_to_string(&registro).expect("leer registro de argumentos");
+    let invocaciones: Vec<Vec<String>> = texto
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).expect("línea JSON");
+            serde_json::from_value(v["args"].clone()).expect("lista de argumentos")
+        })
+        .collect();
+    assert_eq!(invocaciones.len(), 2, "{invocaciones:?}");
+    assert!(!invocaciones[0].iter().any(|a| a == "--resume"));
+    assert!(
+        invocaciones[1]
+            .windows(2)
+            .any(|w| w[0] == "--resume" && w[1] == sid),
+        "{:?}",
+        invocaciones[1]
+    );
+}
+
+#[tokio::test]
+async fn e2e_acp_y_desde_sesion_cierran_por_inactividad_sin_reanudacion_nativa() {
+    // ACP sin reanudación nativa.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "ACP inactivo", "opencode");
+        let mut motor = con_limite(MotorHilo::iniciar(
+            Arc::clone(&almacen),
+            hilo,
+            config_acp_reproducir(AgenteAcp::OpenCode, "opencode-simple.log"),
+        ))
+        .await
+        .expect("iniciar");
+        let turno = con_limite(motor.enviar_mensaje("responde solo: listo"))
+            .await
+            .expect("enviar");
+        assert_eq!(
+            completar_turno(&mut motor, turno).await,
+            EstadoTurno::Completado
+        );
+        let r = con_limite(motor.cerrar_si_inactivo_en(
+            motor.ultima_actividad() + PLAZO_INACTIVIDAD_DEFECTO,
+            PLAZO_INACTIVIDAD_DEFECTO,
+        ))
+        .await;
+        assert!(matches!(r, Ok(Some(_))), "{r:?}");
+        assert!(!motor.sesion_activa());
+        let antes = contar_mensajes_y_turnos(&almacen, hilo);
+
+        let r = con_limite(motor.enviar_mensaje("hola")).await;
+        assert!(matches!(r, Err(ErrorMotor::EstadoInvalido(_))), "{r:?}");
+        assert!(!motor.sesion_activa());
+        assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), antes);
+    }
+
+    // Sesión vinculada sin configuración base.
+    {
+        let (almacen, proyecto) = preparar_almacen_con_proyecto();
+        let hilo = crear_hilo_en_almacen(&almacen, proyecto, "Desde sesión", "claude");
+        let sesion = con_limite(SesionAgente::iniciar(config_claude_reproducir(
+            "simple.ndjson",
+        )))
+        .await
+        .expect("iniciar sesión");
+        let mut motor =
+            MotorHilo::desde_sesion(Arc::clone(&almacen), hilo, sesion).expect("vincular");
+        let r = con_limite(motor.cerrar_si_inactivo_en(
+            motor.ultima_actividad() + PLAZO_INACTIVIDAD_DEFECTO,
+            PLAZO_INACTIVIDAD_DEFECTO,
+        ))
+        .await;
+        assert!(matches!(r, Ok(Some(_))), "{r:?}");
+        assert!(!motor.sesion_activa());
+
+        let r = con_limite(motor.enviar_mensaje("hola")).await;
+        assert!(matches!(r, Err(ErrorMotor::EstadoInvalido(_))), "{r:?}");
+        assert!(!motor.sesion_activa());
+        assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), (0, 0));
+    }
 }
 
 // Solicitudes rechazadas automáticamente, topes de espera y de texto.

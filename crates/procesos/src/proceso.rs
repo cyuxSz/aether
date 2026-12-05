@@ -42,6 +42,25 @@ impl Terminacion {
     }
 }
 
+/// Memoria del proceso hijo directo, en bytes.
+///
+/// `working_set_bytes` es la memoria física residente y `privada_bytes` el
+/// commit privado. No incluye a los nietos (p. ej. `node.exe` lanzado por un
+/// envoltorio `.cmd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoriaProceso {
+    pub working_set_bytes: u64,
+    pub privada_bytes: u64,
+}
+
+/// Handle del hijo mientras no se haya cosechado; `None` en cuanto termina.
+///
+/// La tarea de espera lo invalida bajo el mutex antes de soltar el `Child`
+/// (que cierra el handle), de modo que una consulta nunca usa un handle
+/// cerrado o reutilizado por el SO.
+#[cfg(windows)]
+type HandleVivo = Arc<Mutex<Option<isize>>>;
+
 const TOPE_EOF: Duration = Duration::from_secs(1);
 
 /// Los permisos del presupuesto de bytes se cuentan en bloques de 1 KiB.
@@ -71,6 +90,8 @@ pub struct Proceso {
     arbol: Arbol,
     lectores: Vec<JoinHandle<()>>,
     plazo_amable: Duration,
+    #[cfg(windows)]
+    handle_vivo: HandleVivo,
 }
 
 /// Lanza el proceso. Debe llamarse dentro de un runtime tokio.
@@ -126,10 +147,20 @@ pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
     let forzada = Arc::new(AtomicBool::new(false));
     let (tx_term, term) = watch::channel(None);
     let f = Arc::clone(&forzada);
+    #[cfg(windows)]
+    let handle_vivo: HandleVivo = Arc::new(Mutex::new(hijo.raw_handle().map(|h| h as isize)));
+    #[cfg(windows)]
+    let handle_espera = Arc::clone(&handle_vivo);
     tokio::spawn(async move {
         let estado = hijo.wait().await;
         // Hijo cosechado: mata ya a los residuales (Unix) con ventana mínima.
         vigia.hijo_cosechado();
+        #[cfg(windows)]
+        {
+            *handle_espera.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        // El handle del hijo se cierra antes de publicar la terminación.
+        drop(hijo);
         let t = Terminacion {
             codigo: estado.as_ref().ok().and_then(|s| s.code()),
             senal: estado.as_ref().ok().and_then(senal),
@@ -152,6 +183,8 @@ pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
         arbol,
         lectores,
         plazo_amable: spec.plazo_amable,
+        #[cfg(windows)]
+        handle_vivo,
     })
 }
 
@@ -310,6 +343,26 @@ impl Proceso {
             return Some(l);
         }
         self.lineas.recv().await.map(|e| e.linea)
+    }
+
+    /// Memoria actual del hijo directo; `None` si ya terminó o fuera de Windows.
+    #[cfg(windows)]
+    pub fn memoria(&self) -> Option<MemoriaProceso> {
+        let guard = self.handle_vivo.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = (*guard)?;
+        // La consulta ocurre con el guard tomado: la tarea de espera no puede
+        // soltar el `Child` (y cerrar el handle) mientras tanto.
+        let c = win32job::utils::get_process_memory_info(handle).ok()?;
+        Some(MemoriaProceso {
+            working_set_bytes: c.working_set_size as u64,
+            privada_bytes: c.private_usage as u64,
+        })
+    }
+
+    /// Memoria actual del hijo directo; `None` si ya terminó o fuera de Windows.
+    #[cfg(not(windows))]
+    pub fn memoria(&self) -> Option<MemoriaProceso> {
+        None
     }
 
     pub fn stderr_reciente(&self) -> String {

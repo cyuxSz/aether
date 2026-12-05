@@ -2,6 +2,18 @@
 //!
 //! Fail-closed: si no se puede garantizar el kill del árbol, `asignar`
 //! devuelve error y el llamador debe matar al hijo recién creado.
+//!
+//! Límites de memoria: no se imponen topes duros al árbol.
+//! - Unix: no se aplica `RLIMIT_AS`. V8/Node reserva grandes rangos de memoria
+//!   virtual que nunca llega a usar, y un tope de espacio de direcciones lo
+//!   haría fallar al arrancar aunque la memoria real consumida fuera pequeña.
+//! - Windows: `win32job` 2.1 solo expone el recorte blando del working set; los
+//!   límites duros de commit del Job Object (`JOB_OBJECT_LIMIT_JOB_MEMORY` y
+//!   `JOB_OBJECT_LIMIT_PROCESS_MEMORY`) y su notificación requerirían llamadas
+//!   directas a la API de Win32 con código `unsafe`, que este workspace prohíbe.
+//!
+//! El consumo del hijo se puede observar con `Proceso::memoria` y el heap de V8
+//! se acota desde los adaptadores con `NODE_OPTIONS=--max-old-space-size`.
 
 use std::io;
 
