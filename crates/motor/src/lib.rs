@@ -4,4 +4,4 @@ pub mod error;
 pub mod motor;
 
 pub use error::ErrorMotor;
-pub use motor::{EventoMotor, MotorHilo};
+pub use motor::{EventoMotor, MotorHilo, PLAZO_INACTIVIDAD_DEFECTO, PLAZO_INACTIVIDAD_MINIMO};

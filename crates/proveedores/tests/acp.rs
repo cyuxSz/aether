@@ -2085,3 +2085,61 @@ fn mensaje_de_error_rpc_se_sanea() {
         otro => panic!("se esperaba RespuestaError, llegó {otro:?}"),
     }
 }
+
+// Tope opcional del heap de V8 mediante NODE_OPTIONS.
+
+#[test]
+fn max_old_space_mb_cero_se_rechaza() {
+    let mut cfg = ConfigAcp::opencode();
+    cfg.max_old_space_mb = Some(0);
+    assert!(matches!(
+        construir_spec(&cfg),
+        Err(ErrorAcp::ConfiguracionInvalida(_))
+    ));
+}
+
+/// Lanza `acp_prueba` en modo `eco_env` y devuelve el `NODE_OPTIONS` que recibió el hijo.
+async fn node_options_recibido_acp(
+    max_old_space_mb: Option<u32>,
+    previo: Option<(&str, &str)>,
+) -> Value {
+    let mut cfg = config_prueba(AgenteAcp::OpenCode, "eco_env");
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_VARS"),
+        OsString::from("NODE_OPTIONS"),
+    ));
+    if let Some((clave, valor)) = previo {
+        cfg.env.push((OsString::from(clave), OsString::from(valor)));
+    }
+    cfg.max_old_space_mb = max_old_space_mb;
+    let mut sesion = con_limite(SesionAcp::iniciar(cfg))
+        .await
+        .expect("iniciar sesión");
+    let ev = con_limite(sesion.siguiente_evento())
+        .await
+        .expect("decodificar")
+        .expect("evento eco_env");
+    let valor = match ev {
+        EventoAcp::Desconocido(v) => {
+            assert_eq!(v["method"], "prueba/env");
+            v["params"]["vars"]["NODE_OPTIONS"].clone()
+        }
+        otro => panic!("se esperaba Desconocido(prueba/env), llegó {otro:?}"),
+    };
+    let _ = con_limite(sesion.cerrar()).await.expect("cerrar");
+    valor
+}
+
+#[tokio::test]
+async fn e2e_acp_node_options_opcional_y_preserva_valor_existente() {
+    assert_eq!(node_options_recibido_acp(None, None).await, Value::Null);
+    assert_eq!(
+        node_options_recibido_acp(Some(aether_proveedores::MAX_OLD_SPACE_MB_RECOMENDADO), None)
+            .await,
+        json!("--max-old-space-size=2048")
+    );
+    assert_eq!(
+        node_options_recibido_acp(Some(2048), Some(("NODE_OPTIONS", "--enable-source-maps"))).await,
+        json!("--enable-source-maps --max-old-space-size=2048")
+    );
+}
