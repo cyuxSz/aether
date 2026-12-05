@@ -19,3 +19,6 @@ path = "src/main.rs"
 [dependencies]
 aether-core = { path = "../crates/core" }
 gpui.workspace = true
+aether-motor = { path = "../crates/motor" }
+aether-proveedores = { path = "../crates/proveedores" }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
