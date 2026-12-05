@@ -98,6 +98,17 @@ impl Repo {
         git(&self.raiz, &a)?;
         Ok(())
     }
+
+    /// Borra la rama local `rama` aunque no esté fusionada. Falla si algún worktree
+    /// la tiene en uso.
+    ///
+    /// Atención: los commits que solo estén en esa rama dejan de ser alcanzables; el
+    /// llamador debe usarlo solo con ramas que creó él mismo.
+    pub fn eliminar_rama(&self, rama: &str) -> Result<(), GitError> {
+        validar_rama(rama)?;
+        git(&self.raiz, &args!["branch", "-D", "--", rama])?;
+        Ok(())
+    }
 }
 
 /// Parsea `worktree list --porcelain -z`: campos terminados en NUL, registros separados

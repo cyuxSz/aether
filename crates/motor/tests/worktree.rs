@@ -893,6 +893,193 @@ async fn fallo_del_checkpoint_en_el_primer_mensaje_no_lanza_el_agente() {
     assert_eq!(cantidad_worktrees(&repo), 1);
 }
 
+// ---------- fallos de git y worktrees persistidos ----------
+
+fn crear_hilo(almacen: &Arc<Mutex<Almacen>>, proyecto: ProyectoId) -> HiloId {
+    let hilo = HiloId::nuevo();
+    almacen
+        .lock()
+        .expect("lock")
+        .ejecutar(
+            Comando::CrearHilo {
+                id: hilo,
+                proyecto,
+                titulo: "Hilo".to_owned(),
+                proveedor: "claude".to_owned(),
+            },
+            Instante(2),
+        )
+        .expect("crear hilo");
+    hilo
+}
+
+fn asignar_worktree(almacen: &Arc<Mutex<Almacen>>, hilo: HiloId, ruta: &str, rama: &str) {
+    almacen
+        .lock()
+        .expect("lock")
+        .ejecutar(
+            Comando::AsignarWorktree {
+                hilo,
+                ruta: ruta.to_owned(),
+                rama: rama.to_owned(),
+            },
+            Instante(3),
+        )
+        .expect("asignar worktree");
+}
+
+#[tokio::test]
+async fn repo_roto_falla_cerrado_y_no_corre_en_el_checkout() {
+    let (tmp, repo) = repo_con_fixture("");
+    // Si el agente arrancara en el checkout del usuario, el turno funcionaría.
+    fs::write(repo.join("fixture.ndjson"), fixture_simple()).expect("restaurar fixture");
+    let config = repo.join(".git").join("config");
+    let mut texto = fs::read_to_string(&config).expect("leer config");
+    texto.push_str("\n[core\nroto\n");
+    fs::write(&config, texto).expect("romper config");
+    let base = tmp.path().join("worktrees");
+    let (almacen, proyecto) = almacen_con_proyecto(&repo);
+
+    let mut motor = MotorHilo::crear_con_worktree(
+        Arc::clone(&almacen),
+        proyecto,
+        "Hilo",
+        "claude",
+        config_claude_relativa(false),
+        opciones(&base),
+    )
+    .expect("crear motor con worktree");
+    let hilo = motor.hilo_id();
+    let r = con_limite(motor.enviar_mensaje("responde listo")).await;
+    assert!(matches!(r, Err(ErrorMotor::Git(_))), "{r:?}");
+    assert!(!motor.sesion_activa(), "el agente no debe lanzarse");
+    assert!(motor.turno_activo().is_none());
+    assert!(motor.worktree().is_none());
+    assert!(worktree_de(&almacen, hilo).is_none());
+    assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), (0, 0));
+    assert!(!base.exists());
+}
+
+#[tokio::test]
+async fn fallo_al_persistir_quita_el_worktree_y_la_rama_creados() {
+    let (tmp, repo) = repo_con_fixture("");
+    let base = tmp.path().join("worktrees");
+    let (almacen, proyecto) = almacen_con_proyecto(&repo);
+    let hilo = crear_hilo(&almacen, proyecto);
+    let mut motor = MotorHilo::preparar_con_worktree(
+        Arc::clone(&almacen),
+        hilo,
+        config_claude_relativa(false),
+        opciones(&base),
+    )
+    .expect("preparar motor con worktree");
+    // Otro proceso persiste un worktree distinto para el hilo antes del envío.
+    let otra = canonica(tmp.path())
+        .join("otro")
+        .to_string_lossy()
+        .into_owned();
+    asignar_worktree(&almacen, hilo, &otra, "aether/otro");
+
+    let r = con_limite(motor.enviar_mensaje("responde listo")).await;
+    assert!(
+        matches!(
+            r,
+            Err(ErrorMotor::Decision(ErrorDecision::WorktreeYaAsignado(h))) if h == hilo
+        ),
+        "{r:?}"
+    );
+    assert!(!motor.sesion_activa());
+    assert_eq!(cantidad_worktrees(&repo), 1);
+    assert!(!Path::new(&ruta_esperada(&base, hilo)).exists());
+    assert_eq!(
+        git(&repo, &["branch", "--list", &rama_esperada(hilo)]),
+        "",
+        "la rama creada debe borrarse"
+    );
+    assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), (0, 0));
+}
+
+#[tokio::test]
+async fn worktree_persistido_por_otro_motor_se_adopta_sin_borrarlo() {
+    let (tmp, repo) = repo_con_fixture("");
+    let base = tmp.path().join("worktrees");
+    fs::create_dir_all(&base).expect("crear base");
+    let (almacen, proyecto) = almacen_con_proyecto(&repo);
+    let hilo = crear_hilo(&almacen, proyecto);
+    let mut motor = MotorHilo::preparar_con_worktree(
+        Arc::clone(&almacen),
+        hilo,
+        config_claude_relativa(false),
+        opciones(&base),
+    )
+    .expect("preparar motor con worktree");
+    // Otro motor del mismo hilo persistió ya el worktree canónico.
+    let ruta = ruta_esperada(&base, hilo);
+    let rama = rama_esperada(hilo);
+    asignar_worktree(&almacen, hilo, &ruta, &rama);
+
+    turno_completo(&mut motor).await;
+    let esperado = WorktreeHilo { hilo, ruta, rama };
+    assert_eq!(motor.worktree(), Some(&esperado));
+    assert_eq!(worktree_de(&almacen, hilo), Some(esperado.clone()));
+    assert!(Path::new(&esperado.ruta).exists());
+    assert_eq!(cantidad_worktrees(&repo), 2);
+    let _ = con_limite(motor.cerrar()).await.expect("cerrar");
+}
+
+/// Prepara un hilo cuyo worktree persistido apunta a `ruta` y comprueba que el
+/// primer mensaje falla con un error de git sin checkpoint ni agente.
+async fn worktree_persistido_rechazado(repo: &Path, base: &Path, ruta: &Path) {
+    let (almacen, proyecto) = almacen_con_proyecto(repo);
+    let hilo = crear_hilo(&almacen, proyecto);
+    let ruta = canonica(ruta).to_string_lossy().into_owned();
+    asignar_worktree(&almacen, hilo, &ruta, &rama_esperada(hilo));
+
+    let mut motor = MotorHilo::preparar_con_worktree(
+        Arc::clone(&almacen),
+        hilo,
+        config_claude_relativa(false),
+        opciones(base),
+    )
+    .expect("preparar motor con worktree");
+    let r = con_limite(motor.enviar_mensaje("responde listo")).await;
+    assert!(matches!(r, Err(ErrorMotor::Git(_))), "{ruta}: {r:?}");
+    assert!(!motor.sesion_activa(), "{ruta}: el agente no debe lanzarse");
+    assert!(motor.turno_activo().is_none());
+    assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), (0, 0));
+    assert!(
+        almacen
+            .lock()
+            .expect("lock")
+            .checkpoints_de_hilo(hilo)
+            .expect("consulta")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn worktree_persistido_que_no_es_worktree_del_proyecto_se_rechaza() {
+    let (tmp, repo) = repo_con_fixture("");
+    let base = tmp.path().join("worktrees");
+
+    // Carpeta dentro del checkout: git la resuelve al repo del proyecto.
+    let dentro = repo.join("sub");
+    fs::create_dir(&dentro).expect("crear subcarpeta");
+    fs::write(dentro.join("fixture.ndjson"), fixture_simple()).expect("escribir fixture");
+    worktree_persistido_rechazado(&repo, &base, &dentro).await;
+
+    // Repo independiente: es su propia raíz, pero no es worktree del proyecto.
+    let ajeno = tmp.path().join("ajeno");
+    fs::create_dir(&ajeno).expect("crear repo ajeno");
+    git(&ajeno, &["init", "-q", "--initial-branch=main"]);
+    fs::write(ajeno.join("fixture.ndjson"), fixture_simple()).expect("escribir fixture");
+    worktree_persistido_rechazado(&repo, &base, &ajeno).await;
+
+    assert_eq!(git(&repo, &["for-each-ref", "refs/aether"]), "");
+    assert_eq!(git(&ajeno, &["for-each-ref", "refs/aether"]), "");
+    assert_eq!(cantidad_worktrees(&repo), 1);
+}
+
 // ---------- modo normal ----------
 
 #[tokio::test]

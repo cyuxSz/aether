@@ -22,6 +22,27 @@ pub enum ErrorMotor {
     /// Error de una operación git del modo worktree.
     #[error("error de git: {0}")]
     Git(#[from] aether_git::GitError),
+    /// La operación falló y, además, no se pudo deshacer lo que ya había hecho en git.
+    #[error("{error}; además falló la limpieza: {limpieza}")]
+    LimpiezaFallida {
+        /// Error original de la operación.
+        error: Box<ErrorMotor>,
+        /// Error al deshacer los cambios en git.
+        limpieza: aether_git::GitError,
+    },
+}
+
+impl ErrorMotor {
+    /// Combina `self` con el error de limpieza, si lo hubo.
+    pub(crate) fn con_limpieza(self, limpieza: Result<(), aether_git::GitError>) -> Self {
+        match limpieza {
+            Ok(()) => self,
+            Err(limpieza) => Self::LimpiezaFallida {
+                error: Box::new(self),
+                limpieza,
+            },
+        }
+    }
 }
 
 impl From<ErrorAlmacen> for ErrorMotor {

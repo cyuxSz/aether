@@ -343,20 +343,110 @@ fn rechazar_dentro_del_repo(base: &Path, raiz: &Path) -> Result<(), ErrorMotor> 
     Ok(())
 }
 
-/// Crea el directorio base (si no está dentro del repo) y devuelve su forma canónica.
-fn preparar_directorio_base(base: &Path, raiz: &Path) -> Result<PathBuf, ErrorMotor> {
-    if let Some(prevista) = canonica_prevista(base) {
-        rechazar_dentro_del_repo(&prevista, raiz)?;
+/// Resuelve de forma léxica los componentes `.` y `..` de una ruta absoluta.
+fn normalizar_lexica(ruta: &Path) -> Result<PathBuf, ErrorMotor> {
+    let mut limpia = PathBuf::new();
+    for c in ruta.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !limpia.pop() {
+                    return Err(ErrorMotor::EstadoInvalido(format!(
+                        "el directorio base de worktrees sube por encima de la raíz: {}",
+                        ruta.display()
+                    )));
+                }
+            }
+            otro => limpia.push(otro),
+        }
     }
-    std::fs::create_dir_all(base).map_err(|e| {
+    Ok(limpia)
+}
+
+/// Crea el directorio base (si no está dentro del repo) y devuelve su forma canónica.
+///
+/// Nada se crea si no puede comprobarse antes que la base queda fuera del repo.
+fn preparar_directorio_base(base: &Path, raiz: &Path) -> Result<PathBuf, ErrorMotor> {
+    let base = normalizar_lexica(base)?;
+    let prevista = canonica_prevista(&base).ok_or_else(|| {
+        ErrorMotor::EstadoInvalido(format!(
+            "no se pudo resolver el directorio base de worktrees {}",
+            base.display()
+        ))
+    })?;
+    rechazar_dentro_del_repo(&prevista, raiz)?;
+    std::fs::create_dir_all(&base).map_err(|e| {
         ErrorMotor::EstadoInvalido(format!(
             "no se pudo crear el directorio base de worktrees {}: {e}",
             base.display()
         ))
     })?;
-    let canon = canonica(base)?;
+    let canon = canonica(&base)?;
     rechazar_dentro_del_repo(&canon, raiz)?;
     Ok(canon)
+}
+
+/// Error de git del modo worktree que no procede de un comando.
+fn error_git(mensaje: String) -> ErrorMotor {
+    ErrorMotor::Git(GitError::Salida(mensaje))
+}
+
+/// Ruta canónica sin prefijo verbatim; los fallos se informan como errores de git.
+fn canonica_git(ruta: &Path) -> Result<PathBuf, ErrorMotor> {
+    let c = std::fs::canonicalize(ruta).map_err(GitError::Io)?;
+    sin_prefijo_verbatim(&c)
+}
+
+/// Indica si el fallo de `git rev-parse` dice de forma inequívoca que la carpeta
+/// no está dentro de ningún repo git.
+fn no_es_repo(error: &GitError) -> bool {
+    matches!(
+        error,
+        GitError::Comando {
+            codigo: Some(128),
+            stderr,
+            ..
+        } if stderr.contains("not a git repository (or any ")
+    )
+}
+
+/// Abre el worktree del hilo y comprueba que git lo resuelve exactamente a su ruta
+/// (y no a un repo que lo contenga).
+fn abrir_worktree(wt: &WorktreeHilo) -> Result<Repo, ErrorMotor> {
+    let ruta = Path::new(&wt.ruta);
+    let repo = Repo::abrir(ruta)?;
+    if !misma_ruta(&canonica_git(repo.raiz())?, &canonica_git(ruta)?) {
+        return Err(error_git(format!(
+            "la carpeta del worktree {} ya no es la raíz de un worktree (git la resuelve a {})",
+            wt.ruta,
+            repo.raiz().display()
+        )));
+    }
+    Ok(repo)
+}
+
+/// Comprueba que el worktree persistido sea un worktree del repo del proyecto
+/// con la rama asignada.
+fn verificar_worktree_persistido(proyecto: &Repo, wt: &WorktreeHilo) -> Result<(), ErrorMotor> {
+    abrir_worktree(wt)?;
+    let ruta = canonica_git(Path::new(&wt.ruta))?;
+    let listado = proyecto.listar_worktrees()?.into_iter().any(|w| {
+        w.rama.as_deref() == Some(wt.rama.as_str())
+            && canonica_git(&w.ruta).is_ok_and(|c| misma_ruta(&c, &ruta))
+    });
+    if !listado {
+        return Err(error_git(format!(
+            "{} no figura como worktree de la rama {} en el repo del proyecto",
+            wt.ruta, wt.rama
+        )));
+    }
+    Ok(())
+}
+
+/// Deshace un worktree recién creado por este motor: lo quita y borra su rama.
+fn deshacer_worktree(repo: &Repo, ruta: &Path, rama: &str) -> Result<(), GitError> {
+    repo.eliminar_worktree(ruta, false)?;
+    repo.eliminar_rama(rama)
 }
 
 /// Subcarpeta del proyecto relativa a la raíz de su repo.
@@ -647,12 +737,30 @@ impl MotorHilo {
             })?),
             EstadoSesion::PausadaPorInactividad => Some(self.config_reanudar()?),
         };
+        // Justo antes de crear la ref: si ya hay un turno activo no se crea nada.
+        self.validar_envio(&contenido)?;
         let checkpoint = match self.worktree() {
-            Some(wt) => Some(Repo::abrir(&wt.ruta)?.guardar_checkpoint(&hilo.to_string())?),
+            Some(wt) => {
+                let repo = abrir_worktree(wt)?;
+                let cp = repo.guardar_checkpoint(&hilo.to_string())?;
+                Some((repo, cp))
+            }
             None => None,
         };
+        // Si el turno no llega a registrarse, la ref recién creada se borra.
+        let descartar_checkpoint =
+            |checkpoint: &Option<(Repo, aether_git::Checkpoint)>| match checkpoint {
+                Some((repo, cp)) => repo.eliminar_checkpoint(cp),
+                None => Ok(()),
+            };
         let mut nueva = match lanzar {
-            Some(config) => Some(SesionAgente::iniciar(config).await?),
+            Some(config) => match SesionAgente::iniciar(config).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let e = ErrorMotor::from(e);
+                    return Err(e.con_limpieza(descartar_checkpoint(&checkpoint)));
+                }
+            },
             None => None,
         };
 
@@ -665,12 +773,12 @@ impl MotorHilo {
             },
             Comando::IniciarTurno { id: turno, hilo },
         ];
-        if let Some(cp) = checkpoint {
+        if let Some((_, cp)) = &checkpoint {
             comandos.push(Comando::RegistrarCheckpoint {
                 turno,
                 numero: cp.numero,
-                referencia: cp.referencia,
-                commit: cp.commit,
+                referencia: cp.referencia.clone(),
+                commit: cp.commit.clone(),
             });
         }
         let turno_local = self.turno.is_some();
@@ -686,7 +794,7 @@ impl MotorHilo {
             if let Some(sesion) = nueva.as_mut() {
                 let _ = sesion.cancelar().await;
             }
-            return Err(e);
+            return Err(e.con_limpieza(descartar_checkpoint(&checkpoint)));
         }
         if let Some(sesion) = nueva {
             self.sesion = EstadoSesion::Activa(Box::new(sesion));
@@ -749,11 +857,14 @@ impl MotorHilo {
             Some(wt) => {
                 let repo = Repo::abrir(&ruta_proyecto)?;
                 let (_, rel) = subcarpeta_del_proyecto(&repo, &ruta_proyecto)?;
+                verificar_worktree_persistido(&repo, wt)?;
                 (Some(wt.clone()), Path::new(&wt.ruta).join(rel))
             }
             None => match Repo::abrir(&ruta_proyecto) {
                 // Git respondió que no es un repo: el agente corre en la carpeta.
-                Err(GitError::Comando { .. }) => (None, ruta_proyecto),
+                // Cualquier otro fallo (repo corrupto, `safe.directory`, lock) se
+                // devuelve para no perder el aislamiento sin avisar.
+                Err(e) if no_es_repo(&e) => (None, ruta_proyecto),
                 Err(e) => return Err(e.into()),
                 Ok(repo) => {
                     let base = modo.directorio_base.clone();
@@ -814,10 +925,24 @@ impl MotorHilo {
             Ok(())
         });
         if let Err(e) = asignado {
-            if !existente {
-                let _ = repo.eliminar_worktree(&ruta, false);
+            // Otro motor del mismo hilo pudo persistir este mismo worktree: se
+            // adopta en vez de borrarlo.
+            if matches!(
+                e,
+                ErrorMotor::Decision(ErrorDecision::WorktreeYaAsignado(_))
+            ) {
+                let persistido = con_almacen(&self.almacen, |a| Ok(a.worktree_de_hilo(hilo)?))?;
+                if let Some(wt) = persistido
+                    && misma_ruta(Path::new(&wt.ruta), &ruta)
+                    && wt.rama == rama
+                {
+                    return Ok((wt, ruta.join(rel)));
+                }
             }
-            return Err(e);
+            if existente {
+                return Err(e);
+            }
+            return Err(e.con_limpieza(deshacer_worktree(repo, &ruta, &rama)));
         }
         let dir_trabajo = ruta.join(rel);
         Ok((
@@ -1335,6 +1460,15 @@ mod pruebas {
         assert_eq!(relativa_a(Path::new("/a"), raiz), None);
         assert!(misma_ruta(Path::new("/a/b/"), raiz));
         assert!(!misma_ruta(Path::new("/a/b/c"), raiz));
+    }
+
+    #[test]
+    fn normalizar_lexica_resuelve_punto_y_punto_punto() {
+        let raiz = std::env::temp_dir();
+        let ruta = raiz.join("x").join("..").join(".").join("wt");
+        assert_eq!(normalizar_lexica(&ruta).unwrap(), raiz.join("wt"));
+        let raiz_fs: PathBuf = raiz.ancestors().last().unwrap().to_path_buf();
+        assert!(normalizar_lexica(&raiz_fs.join("..")).is_err());
     }
 
     #[cfg(windows)]
