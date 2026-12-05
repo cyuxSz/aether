@@ -1,6 +1,10 @@
 //! Operaciones git del harness por hilo: worktrees, diff, checkpoints en refs ocultas y
 //! commit/push/PR, con el CLI `git`/`gh` del sistema.
 //!
+//! Aether no ejecuta los hooks del repositorio: toda invocación de git desactiva `.git/hooks`
+//! y cualquier `core.hooksPath` configurado, y `commit`/`push` llevan además `--no-verify`.
+//! Un hook plantado en el repo (por ejemplo, por un agente) no corre sin aprobación.
+//!
 //! Requiere git >= 2.36 (`git worktree list --porcelain -z`).
 
 mod checkpoint;

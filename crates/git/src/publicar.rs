@@ -51,7 +51,10 @@ impl Repo {
         .ok()
         .map(|s| s.trim().to_string());
         git(&self.raiz, &args!["add", "-A"])?;
-        git(&self.raiz, &args!["commit", format!("--message={mensaje}")])?;
+        git(
+            &self.raiz,
+            &args!["commit", "--no-verify", format!("--message={mensaje}")],
+        )?;
         let linea = git(
             &self.raiz,
             &args!["rev-list", "--parents", "-n", "1", "HEAD"],
@@ -77,7 +80,14 @@ impl Repo {
         let refspec = format!("refs/heads/{rama}:refs/heads/{rama}");
         git(
             &self.raiz,
-            &args!["push", "--set-upstream", "--", remoto, refspec],
+            &args![
+                "push",
+                "--no-verify",
+                "--set-upstream",
+                "--",
+                remoto,
+                refspec
+            ],
         )?;
         Ok(())
     }

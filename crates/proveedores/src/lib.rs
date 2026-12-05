@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod agente;
 pub mod claude;
+mod saneo;
 
 /// Capacidades declaradas por un proveedor de agentes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

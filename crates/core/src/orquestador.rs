@@ -190,6 +190,16 @@ pub struct Estado {
 }
 
 impl Estado {
+    /// Todos los proyectos, en orden de id.
+    pub fn proyectos(&self) -> impl Iterator<Item = &Proyecto> {
+        self.proyectos.values()
+    }
+
+    /// Todos los hilos, en orden de id.
+    pub fn hilos(&self) -> impl Iterator<Item = &Hilo> {
+        self.hilos.values()
+    }
+
     /// Cantidad de entidades retenidas actualmente en memoria.
     pub fn tamano(&self) -> TamanoEstado {
         TamanoEstado {

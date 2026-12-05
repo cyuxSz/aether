@@ -12,8 +12,9 @@ use crate::{EstadoEnvio, ModoEnvio};
 
 use super::ErrorClaude;
 use super::protocolo::{
-    DecisionAprobacion, EventoClaude, codificar_inicializacion, codificar_interrupcion,
-    codificar_mensaje_usuario, codificar_respuesta_aprobacion, decodificar_valor,
+    DecisionAprobacion, EventoClaude, SolicitudAprobacion, codificar_inicializacion,
+    codificar_interrupcion, codificar_mensaje_usuario, codificar_respuesta_aprobacion,
+    decodificar_valor, texto_visible_multilinea,
 };
 
 /// Límite de mensajes encolados localmente en espera del fin de turno.
@@ -267,56 +268,25 @@ impl SesionClaude {
                 )));
             }
         };
-        if !self.terminada {
-            self.procesar(&evento).await?;
+        if self.terminada {
+            return Ok(Some(evento));
         }
-        Ok(Some(evento))
+        self.procesar(evento).await.map(Some)
     }
 
-    /// Actualiza el estado de la sesión a partir de un evento recibido.
-    async fn procesar(&mut self, evento: &EventoClaude) -> Result<(), ErrorClaude> {
-        match evento {
+    /// Actualiza el estado de la sesión a partir de un evento recibido y
+    /// devuelve el evento a entregar.
+    ///
+    /// Una solicitud de aprobación que se deniega automáticamente se entrega
+    /// como `SolicitudAprobacionRechazada`, nunca como pendiente.
+    async fn procesar(&mut self, evento: EventoClaude) -> Result<EventoClaude, ErrorClaude> {
+        let evento = match evento {
+            EventoClaude::SolicitudAprobacion(sol) => return self.procesar_aprobacion(sol).await,
+            otro => otro,
+        };
+        match &evento {
             EventoClaude::SistemaInit(init) => {
                 self.session_id = Some(init.session_id.clone());
-            }
-            EventoClaude::SolicitudAprobacion(sol) => {
-                if self.aprobaciones.contains_key(&sol.request_id) {
-                    return Err(ErrorClaude::Protocolo(format!(
-                        "request_id de aprobación duplicado: {}",
-                        sol.request_id
-                    )));
-                }
-                // Una entrada enorme no se retiene: se deniega de inmediato y el
-                // evento se emite igualmente (sin quedar pendiente de respuesta).
-                let bytes = serde_json::to_vec(&sol.entrada)?.len();
-                if bytes > MAX_BYTES_ENTRADA_APROBACION {
-                    let decision = DecisionAprobacion::Denegar {
-                        mensaje: format!(
-                            "entrada de la herramienta demasiado grande ({bytes} bytes; máximo {MAX_BYTES_ENTRADA_APROBACION})"
-                        ),
-                    };
-                    let respuesta =
-                        codificar_respuesta_aprobacion(&sol.request_id, &decision, None)?;
-                    self.proceso.escribir_json(&respuesta).await?;
-                    return Ok(());
-                }
-                // Sin hueco para registrarla, la solicitud se deniega: de otro
-                // modo el CLI quedaría esperando una respuesta que nadie puede dar.
-                if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
-                    let decision = DecisionAprobacion::Denegar {
-                        mensaje: format!(
-                            "demasiadas aprobaciones pendientes (máximo {MAX_APROBACIONES_PENDIENTES})"
-                        ),
-                    };
-                    let respuesta =
-                        codificar_respuesta_aprobacion(&sol.request_id, &decision, None)?;
-                    self.proceso.escribir_json(&respuesta).await?;
-                    return Err(ErrorClaude::DemasiadasAprobaciones {
-                        maximo: MAX_APROBACIONES_PENDIENTES,
-                    });
-                }
-                self.aprobaciones
-                    .insert(sol.request_id.clone(), sol.entrada.clone());
             }
             EventoClaude::Resultado(res) => {
                 if self.session_id.is_none() {
@@ -347,7 +317,63 @@ impl SesionClaude {
             }
             _ => {}
         }
-        Ok(())
+        Ok(evento)
+    }
+
+    /// Registra una solicitud `can_use_tool` o la deniega de inmediato.
+    async fn procesar_aprobacion(
+        &mut self,
+        sol: SolicitudAprobacion,
+    ) -> Result<EventoClaude, ErrorClaude> {
+        if self.aprobaciones.contains_key(&sol.request_id) {
+            return Err(ErrorClaude::Protocolo(format!(
+                "request_id de aprobación duplicado: {}",
+                sol.request_id
+            )));
+        }
+        // Fuera de turno, con el turno interrumpido o con una entrada enorme, la
+        // solicitud no se retiene: se deniega de inmediato y se entrega como
+        // rechazada (sin quedar pendiente de respuesta).
+        let motivo = if !self.turno_activo || self.turno_interrumpido {
+            Some("solicitud de aprobación fuera de turno".to_owned())
+        } else {
+            let bytes = serde_json::to_vec(&sol.entrada)?.len();
+            (bytes > MAX_BYTES_ENTRADA_APROBACION).then(|| {
+                format!(
+                    "entrada de la herramienta demasiado grande ({bytes} bytes; máximo {MAX_BYTES_ENTRADA_APROBACION})"
+                )
+            })
+        };
+        if let Some(motivo) = motivo {
+            let decision = DecisionAprobacion::Denegar {
+                mensaje: motivo.clone(),
+            };
+            let respuesta = codificar_respuesta_aprobacion(&sol.request_id, &decision, None)?;
+            self.proceso.escribir_json(&respuesta).await?;
+            return Ok(EventoClaude::SolicitudAprobacionRechazada {
+                solicitud: sol,
+                motivo,
+            });
+        }
+        // Sin hueco para registrarla, la solicitud se deniega: de otro modo el
+        // CLI quedaría esperando una respuesta que nadie puede dar.
+        if self.aprobaciones.len() >= MAX_APROBACIONES_PENDIENTES {
+            let decision = DecisionAprobacion::Denegar {
+                mensaje: format!(
+                    "demasiadas aprobaciones pendientes (máximo {MAX_APROBACIONES_PENDIENTES})"
+                ),
+            };
+            let respuesta = codificar_respuesta_aprobacion(&sol.request_id, &decision, None)?;
+            // Best effort: si la escritura falla, el error que importa sigue
+            // siendo el exceso de solicitudes.
+            let _ = self.proceso.escribir_json(&respuesta).await;
+            return Err(ErrorClaude::DemasiadasAprobaciones {
+                maximo: MAX_APROBACIONES_PENDIENTES,
+            });
+        }
+        self.aprobaciones
+            .insert(sol.request_id.clone(), sol.entrada.clone());
+        Ok(EventoClaude::SolicitudAprobacion(sol))
     }
 
     /// Responde a una solicitud de aprobación (`can_use_tool`) pendiente.
@@ -378,10 +404,28 @@ impl SesionClaude {
         }
         let request_id = nuevo_request_id("int");
         let solicitud = codificar_interrupcion(&request_id)?;
-        self.proceso.escribir_json(&solicitud).await?;
+        let escrito = self.proceso.escribir_json(&solicitud).await;
+        // Las aprobaciones del turno interrumpido ya no se pueden responder:
+        // se deniegan (best effort) para que el CLI no quede esperándolas.
+        self.denegar_pendientes("turno interrumpido").await;
+        escrito?;
         self.cola_seguimiento.clear();
         self.turno_interrumpido = true;
         Ok(request_id)
+    }
+
+    /// Deniega y descarta todas las aprobaciones pendientes; los errores de
+    /// escritura se ignoran.
+    async fn denegar_pendientes(&mut self, motivo: &str) {
+        let pendientes: Vec<String> = self.aprobaciones.drain().map(|(id, _)| id).collect();
+        for request_id in pendientes {
+            let decision = DecisionAprobacion::Denegar {
+                mensaje: motivo.to_owned(),
+            };
+            if let Ok(respuesta) = codificar_respuesta_aprobacion(&request_id, &decision, None) {
+                let _ = self.proceso.escribir_json(&respuesta).await;
+            }
+        }
     }
 
     /// Cancela toda la sesión matando el árbol de procesos.
@@ -417,9 +461,10 @@ impl SesionClaude {
         self.aprobaciones.len()
     }
 
-    /// Últimos bytes registrados en stderr del subproceso.
+    /// Últimos bytes registrados en stderr del subproceso, saneados: sin secuencias de
+    /// terminal ni caracteres de control o de formato invisibles, salvo `\n` y `\t`.
     pub fn stderr_reciente(&self) -> String {
-        self.proceso.stderr_reciente()
+        texto_visible_multilinea(&self.proceso.stderr_reciente())
     }
 
     /// Terminación del subproceso si ya terminó; `None` si sigue en marcha.

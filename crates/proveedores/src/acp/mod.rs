@@ -45,7 +45,7 @@ pub enum ErrorAcp {
         metodo: String,
         codigo: i64,
         mensaje: String,
-        datos: Option<Value>,
+        datos: Option<Box<Value>>,
     },
     #[error("el agente no respondió a {metodo} dentro del plazo")]
     PlazoAgotado { metodo: String },

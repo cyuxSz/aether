@@ -272,6 +272,83 @@ fn comando_invalido_devuelve_error_de_decision_y_no_escribe() {
     assert_eq!(almacen.eventos_desde(0).unwrap().len(), n_eventos);
 }
 
+#[test]
+fn ejecutar_varios_revierte_todo_si_falla_un_comando() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let ids = poblar(&mut almacen);
+    let n_eventos = almacen.eventos_desde(0).unwrap().len();
+    let n_mensajes = almacen.mensajes_de_hilo(ids.hilo).unwrap().len();
+    let e = almacen
+        .ejecutar_varios(
+            &[
+                Comando::EnviarMensajeUsuario {
+                    id: MensajeId::nuevo(),
+                    hilo: ids.hilo,
+                    contenido: "otro".into(),
+                },
+                Comando::IniciarTurno {
+                    id: TurnoId::nuevo(),
+                    hilo: ids.hilo,
+                },
+            ],
+            T2,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            ErrorAlmacen::Decision(ErrorDecision::TurnoActivoEnHilo { .. })
+        ),
+        "{e:?}"
+    );
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), n_eventos);
+    assert_eq!(
+        almacen.mensajes_de_hilo(ids.hilo).unwrap().len(),
+        n_mensajes
+    );
+}
+
+#[test]
+fn ejecutar_varios_aplica_en_orden_sobre_el_estado_intermedio() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    let turno = TurnoId::nuevo();
+    let confirmados = almacen
+        .ejecutar_varios(
+            &[
+                Comando::CrearProyecto {
+                    id: proyecto,
+                    nombre: "aether".into(),
+                    ruta: "C:/proyectos/aether".into(),
+                },
+                Comando::CrearHilo {
+                    id: hilo,
+                    proyecto,
+                    titulo: "hilo".into(),
+                    proveedor: "claude".into(),
+                },
+                Comando::EnviarMensajeUsuario {
+                    id: MensajeId::nuevo(),
+                    hilo,
+                    contenido: "hola".into(),
+                },
+                Comando::IniciarTurno { id: turno, hilo },
+                Comando::TerminarTurno { turno, exito: true },
+            ],
+            T0,
+        )
+        .expect("comandos validos");
+    assert_eq!(confirmados.len(), 5);
+    assert!(confirmados.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(almacen.mensajes_de_hilo(hilo).unwrap().len(), 1);
+    assert!(almacen.estado().turno_activo(hilo).is_none());
+    let turnos = almacen.turnos_de_hilo(hilo).unwrap();
+    assert_eq!(turnos.len(), 1);
+    assert_eq!(turnos[0].estado, EstadoTurno::Completado);
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), 5);
+}
+
 // ---------- consultas ----------
 
 #[test]
