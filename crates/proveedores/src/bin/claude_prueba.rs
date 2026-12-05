@@ -17,7 +17,18 @@
 //! - `tormenta_aprobaciones`: emite `AETHER_PRUEBA_CANTIDAD` solicitudes `can_use_tool`.
 //!   Si `AETHER_PRUEBA_ESPERA_DENY` es un `request_id`, lee una respuesta, comprueba que
 //!   deniega ese identificador y emite un `result` con texto `<behavior>:<request_id>`.
+//! - `aprobacion_fuera_de_turno`: tras `initialize` y sin mensaje de usuario emite un
+//!   `can_use_tool` (`req-fuera`), lee la respuesta y la informa en un evento
+//!   `prueba_respuesta` con `request_id` y `behavior`.
+//! - `aprobaciones_e_interrupcion`: tras `user` emite `req-a` y `req-b`, lee tres
+//!   mensajes (la interrupción y una respuesta por solicitud), emite `req-tarde`, lee
+//!   su respuesta y lo informa todo en un evento `prueba_respuestas` antes de un
+//!   `result` de error.
+//! - `texto_parcial_enorme`: tras `user` emite `AETHER_PRUEBA_CANTIDAD` deltas de texto
+//!   de 1 MiB cada uno y un `result` de éxito.
 //! - `result_enorme`: lee `initialize` y `user`, emite una línea de 17 MiB y espera EOF.
+//! - `stderr_sucio`: lee `initialize`, escribe en stderr texto con secuencias de terminal
+//!   y caracteres de control o bidi, y espera EOF.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -255,6 +266,100 @@ fn main() {
             }
             esperar_eof(&mut lector);
         }
+        "aprobacion_fuera_de_turno" => {
+            validar_flags(&args);
+            let _ = leer_initialize(&mut lector);
+            emitir_can_use_tool(&mut salida, "req-fuera");
+            let respuesta = leer_linea_json(&mut lector);
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "prueba_respuesta",
+                    "request_id": respuesta.pointer("/response/request_id").cloned().unwrap_or(Value::Null),
+                    "behavior": respuesta.pointer("/response/response/behavior").cloned().unwrap_or(Value::Null),
+                }),
+            );
+            esperar_eof(&mut lector);
+        }
+        "aprobaciones_e_interrupcion" => {
+            validar_flags(&args);
+            let _ = leer_initialize(&mut lector);
+            let _ = leer_usuario(&mut lector);
+            emitir_can_use_tool(&mut salida, "req-a");
+            emitir_can_use_tool(&mut salida, "req-b");
+            let mut interrumpido = false;
+            let mut respuestas: Vec<String> = Vec::new();
+            for _ in 0..3 {
+                let v = leer_linea_json(&mut lector);
+                match v.get("type").and_then(Value::as_str) {
+                    Some("control_request")
+                        if v.pointer("/request/subtype").and_then(Value::as_str)
+                            == Some("interrupt") =>
+                    {
+                        interrumpido = true;
+                    }
+                    Some("control_response") => respuestas.push(resumen_respuesta(&v)),
+                    _ => respuestas.push(format!("inesperado:{v}")),
+                }
+            }
+            emitir_can_use_tool(&mut salida, "req-tarde");
+            let tarde = resumen_respuesta(&leer_linea_json(&mut lector));
+            respuestas.sort();
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "prueba_respuestas",
+                    "interrumpido": interrumpido,
+                    "respuestas": respuestas,
+                    "tarde": tarde,
+                }),
+            );
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": true,
+                    "session_id": "00000000-0000-4000-8000-000000000001"
+                }),
+            );
+            esperar_eof(&mut lector);
+        }
+        "texto_parcial_enorme" => {
+            validar_flags(&args);
+            let _ = leer_initialize(&mut lector);
+            let _ = leer_usuario(&mut lector);
+            let cantidad: usize = std::env::var("AETHER_PRUEBA_CANTIDAD")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(9);
+            let trozo = "x".repeat(1024 * 1024);
+            for _ in 0..cantidad {
+                escribir_json(
+                    &mut salida,
+                    &json!({
+                        "type": "stream_event",
+                        "event": {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "text_delta", "text": trozo}
+                        },
+                        "session_id": "00000000-0000-4000-8000-000000000001"
+                    }),
+                );
+            }
+            escribir_json(
+                &mut salida,
+                &json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "result": "ok",
+                    "session_id": "00000000-0000-4000-8000-000000000001"
+                }),
+            );
+            esperar_eof(&mut lector);
+        }
         "result_enorme" => {
             validar_flags(&args);
             let _ = leer_initialize(&mut lector);
@@ -265,6 +370,16 @@ fn main() {
                 "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{relleno}\"}}"
             );
             let _ = salida.flush();
+            esperar_eof(&mut lector);
+        }
+        "stderr_sucio" => {
+            let _ = leer_initialize(&mut lector);
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(
+                b"\x1b[31mrojo\x1b[0m\taviso\r\n\x07x\xe2\x80\xaey\n\x1b]0;titulo\x07fin\n",
+            );
+            let _ = err.flush();
+            drop(err);
             esperar_eof(&mut lector);
         }
         "reproducir" => {
@@ -521,6 +636,34 @@ fn sustituir_request_id(evento: &mut Value, mapa_ids: &HashMap<String, String>) 
     {
         *slot = Value::String(real.clone());
     }
+}
+
+fn emitir_can_use_tool(salida: &mut impl Write, request_id: &str) {
+    escribir_json(
+        salida,
+        &json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Write",
+                "input": {"file_path": "C:\\repo\\x.txt", "content": "x"}
+            }
+        }),
+    );
+}
+
+/// `<request_id>:<behavior>` de un `control_response`.
+fn resumen_respuesta(v: &Value) -> String {
+    let rid = v
+        .pointer("/response/request_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let comportamiento = v
+        .pointer("/response/response/behavior")
+        .and_then(Value::as_str)
+        .unwrap_or("ninguno");
+    format!("{rid}:{comportamiento}")
 }
 
 fn escribir_json(salida: &mut impl Write, v: &Value) {

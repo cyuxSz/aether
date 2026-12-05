@@ -19,6 +19,12 @@ pub enum EventoClaude {
     EventoStream(EventoStream),
     LimiteTasa(LimiteTasa),
     SolicitudAprobacion(SolicitudAprobacion),
+    /// Solicitud `can_use_tool` que la sesión denegó automáticamente sin
+    /// retenerla (fuera de turno, entrada enorme...). No admite respuesta.
+    SolicitudAprobacionRechazada {
+        solicitud: SolicitudAprobacion,
+        motivo: String,
+    },
     RespuestaControl(RespuestaControl),
     Resultado(ResultadoTurno),
     /// Mensaje JSON cuyo tipo o subtipo no está modelado; conserva el valor crudo.
@@ -337,8 +343,9 @@ const MAX_LONGITUD_IDENTIFICADOR: usize = 256;
 
 /// Caracteres de formato invisibles o de dirección bidi que no deben aparecer
 /// en identificadores: U+00AD, U+061C, U+200B..U+200F, U+2028..U+202E,
-/// U+2060..U+206F, U+FEFF, U+180E, U+FFF9..U+FFFB y los caracteres de
-/// etiqueta U+E0000..U+E007F.
+/// U+2060..U+206F, U+FEFF, U+180E, U+FFF9..U+FFFB, los caracteres de
+/// etiqueta U+E0000..U+E007F y los selectores de variación U+FE00..U+FE0F y
+/// U+E0100..U+E01EF.
 fn es_formato_invisible(c: char) -> bool {
     matches!(
         c,
@@ -351,7 +358,15 @@ fn es_formato_invisible(c: char) -> bool {
             | '\u{180E}'
             | '\u{FFF9}'..='\u{FFFB}'
             | '\u{E0000}'..='\u{E007F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
+}
+
+/// Sanea texto multilínea del subproceso (p. ej. su stderr): sin secuencias de terminal ni
+/// caracteres de control o de formato invisibles, salvo `\n` y `\t`.
+pub(crate) fn texto_visible_multilinea(valor: &str) -> String {
+    crate::saneo::texto_visible_multilinea(valor, |c| c.is_control() || es_formato_invisible(c))
 }
 
 /// Motivo por el que un identificador no es aceptable, si no lo es: demasiado

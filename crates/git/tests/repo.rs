@@ -470,6 +470,83 @@ fn commit_y_push_de_la_rama_del_hilo() {
     );
 }
 
+/// Escribe en `dir` hooks `pre-commit`, `post-commit`, `pre-push` y `post-checkout` que crean
+/// un archivo marcador `marca-<hook>` en `marcas`.
+fn plantar_hooks(dir: &Path, marcas: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let marcas = marcas.to_string_lossy().replace('\\', "/");
+    for hook in ["pre-commit", "post-commit", "pre-push", "post-checkout"] {
+        let ruta = dir.join(hook);
+        let guion = format!("#!/bin/sh\necho x > '{marcas}/marca-{hook}'\n");
+        fs::write(&ruta, guion).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ruta, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+fn marcas_presentes(marcas: &Path) -> Vec<String> {
+    fs::read_dir(marcas)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn commit_push_y_worktree_no_ejecutan_hooks_del_repo() {
+    let (tmp, raiz) = repo_temporal();
+    let marcas = tmp.path().join("marcas");
+    fs::create_dir(&marcas).unwrap();
+    let remoto = tmp.path().join("remoto.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", remoto.to_str().unwrap()],
+    );
+    git(
+        &raiz,
+        &["remote", "add", "origen", remoto.to_str().unwrap()],
+    );
+    plantar_hooks(&raiz.join(".git").join("hooks"), &marcas);
+
+    // Control: git sin las protecciones del crate sí ejecuta los hooks plantados.
+    fs::write(raiz.join("control.txt"), "x").unwrap();
+    git(&raiz, &["add", "-A"]);
+    git(&raiz, &["commit", "-q", "-m", "control"]);
+    assert!(
+        !marcas_presentes(&marcas).is_empty(),
+        "el control debía ejecutar hooks"
+    );
+    for e in fs::read_dir(&marcas).unwrap() {
+        fs::remove_file(e.unwrap().path()).unwrap();
+    }
+
+    let repo = Repo::abrir(&raiz).unwrap();
+    let ruta = tmp.path().join("wt-hooks");
+    repo.crear_worktree("hilo/hooks", "main", &ruta).unwrap();
+    let wt = Repo::abrir(&ruta).unwrap();
+    fs::write(ruta.join("a.txt"), "cambio").unwrap();
+    wt.commit_todo("cambio con hooks").unwrap();
+    wt.push("origen", "hilo/hooks").unwrap();
+    assert_eq!(marcas_presentes(&marcas), Vec::<String>::new());
+
+    // Un `core.hooksPath` configurado en el repo tampoco se usa.
+    let propios = tmp.path().join("hooks-propios");
+    plantar_hooks(&propios, &marcas);
+    git(
+        &raiz,
+        &["config", "core.hooksPath", propios.to_str().unwrap()],
+    );
+    let ruta2 = tmp.path().join("wt-hooks-2");
+    repo.crear_worktree("hilo/hooks-2", "main", &ruta2).unwrap();
+    let wt2 = Repo::abrir(&ruta2).unwrap();
+    fs::write(ruta2.join("a.txt"), "otro").unwrap();
+    wt2.commit_todo("otro cambio").unwrap();
+    wt2.push("origen", "hilo/hooks-2").unwrap();
+    assert_eq!(marcas_presentes(&marcas), Vec::<String>::new());
+}
+
 #[test]
 fn commit_y_push_rechazan_entradas_invalidas() {
     let (_tmp, raiz) = repo_temporal();

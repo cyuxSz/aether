@@ -1536,3 +1536,68 @@ async fn e2e_acp_interrupcion_turno() {
             .exito()
     );
 }
+
+#[tokio::test]
+async fn e2e_solicitudes_rechazadas_no_se_emiten_como_pendientes() {
+    // Claude: solicitud fuera de turno.
+    let mut cfg = ConfigClaude {
+        programa: OsString::from(BIN_CLAUDE),
+        ..ConfigClaude::default()
+    };
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_MODO"),
+        OsString::from("aprobacion_fuera_de_turno"),
+    ));
+    let mut sesion = con_limite(SesionAgente::iniciar(ConfigAgente::Claude(cfg)))
+        .await
+        .expect("iniciar claude");
+    match con_limite(sesion.siguiente_evento()).await.expect("evento") {
+        Some(EventoAgente::AprobacionRechazada {
+            herramienta,
+            motivo,
+            ..
+        }) => {
+            assert_eq!(herramienta, "Write");
+            assert!(motivo.contains("fuera de turno"), "{motivo}");
+        }
+        otro => panic!("se esperaba AprobacionRechazada, llegó {otro:?}"),
+    }
+    assert_eq!(sesion.aprobaciones_pendientes(), 0);
+    let _ = con_limite(sesion.cancelar()).await;
+
+    // ACP: solicitud fuera de turno y solicitud de otra sesión.
+    let mut sesion = con_limite(SesionAgente::iniciar(config_acp_modo(
+        AgenteAcp::Antigravity,
+        "permiso_invalido",
+    )))
+    .await
+    .expect("iniciar acp");
+    let mut rechazadas = 0;
+    let mut enviado = false;
+    loop {
+        let ev = con_limite(sesion.siguiente_evento())
+            .await
+            .expect("evento")
+            .expect("la sesión sigue abierta");
+        match ev {
+            EventoAgente::SesionLista { .. } | EventoAgente::Uso { .. } => {}
+            EventoAgente::AprobacionRechazada { .. } => {
+                rechazadas += 1;
+                assert_eq!(sesion.aprobaciones_pendientes(), 0);
+                if !enviado {
+                    enviado = true;
+                    con_limite(sesion.enviar_mensaje("hola", ModoEnvio::Seguir))
+                        .await
+                        .expect("enviar");
+                }
+            }
+            EventoAgente::FinTurno { razon, .. } => {
+                assert_eq!(razon, RazonFinTurno::Completado);
+                break;
+            }
+            otro => panic!("evento inesperado: {otro:?}"),
+        }
+    }
+    assert_eq!(rechazadas, 2);
+    let _ = con_limite(sesion.cerrar()).await;
+}
