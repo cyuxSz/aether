@@ -5,6 +5,8 @@
 //!   comprueba las líneas `<< ` recibidas por stdin y emite las líneas `>> ` por stdout.
 //!   Si `AETHER_PRUEBA_SEGUIMIENTO=1`, tras el primer turno espera un segundo mensaje
 //!   `user` por stdin y responde con un asistente y un resultado.
+//!   Si `AETHER_PRUEBA_REGISTRO_ARGS` apunta a una ruta, agrega en ella una línea
+//!   `{"args":[...]}` con los argumentos recibidos en cada invocación.
 //! - `eco_args`: lee `initialize`, emite los argumentos recibidos y sale con 0.
 //! - `eco_env`: lee `initialize`, emite los valores de `AETHER_PRUEBA_VARS` y sale con 0.
 //! - `terco`: valida flags, lee `initialize` y `user`, emite `system/init` y duerme.
@@ -383,6 +385,7 @@ fn main() {
             esperar_eof(&mut lector);
         }
         "reproducir" => {
+            registrar_args(&args);
             validar_flags(&args);
             reproducir_fixture(&mut lector, &mut salida);
         }
@@ -391,6 +394,19 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+fn registrar_args(args: &[String]) {
+    let Some(ruta) = std::env::var_os("AETHER_PRUEBA_REGISTRO_ARGS") else {
+        return;
+    };
+    let mut archivo = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ruta)
+        .expect("abrir registro de argumentos");
+    let linea = json!({ "args": args }).to_string();
+    writeln!(archivo, "{linea}").expect("escribir registro de argumentos");
 }
 
 fn validar_flags(args: &[String]) {
