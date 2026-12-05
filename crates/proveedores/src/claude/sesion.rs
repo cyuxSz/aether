@@ -62,7 +62,21 @@ impl Default for ConfigClaude {
 /// Longitud máxima en bytes de `modelo` y `reanudar`.
 const MAX_LONGITUD_VALOR: usize = 128;
 
+/// Reglas de permisos pasadas con `--settings`: las herramientas que modifican
+/// archivos o ejecutan comandos siempre preguntan al host.
+///
+/// Las reglas `ask` prevalecen sobre las `allow` de cualquier otro origen
+/// (`~/.claude/settings.json`, `.claude/settings.json`,
+/// `.claude/settings.local.json` del proyecto o de una carpeta padre) y sobre
+/// un hook `PreToolUse` que devuelva `allow`. Sin ellas, una regla `allow`
+/// heredada hace que el CLI ejecute la herramienta sin emitir `can_use_tool`.
+const AJUSTES_PERMISOS: &str =
+    r#"{"permissions":{"ask":["Write","Edit","NotebookEdit","Bash","PowerShell"]}}"#;
+
 /// Flags fijos del CLI: E/S NDJSON y aprobaciones delegadas al host por stdio.
+///
+/// `manual` es el nombre documentado del modo que pregunta antes de editar o
+/// ejecutar (el CLI acepta `default` como alias, pero ya no figura en `--help`).
 const ARGUMENTOS_BASE: &[&str] = &[
     "-p",
     "--input-format",
@@ -71,11 +85,13 @@ const ARGUMENTOS_BASE: &[&str] = &[
     "stream-json",
     "--verbose",
     "--permission-mode",
-    "default",
+    "manual",
     "--permission-prompts",
     "host",
     "--permission-prompt-tool",
     "stdio",
+    "--settings",
+    AJUSTES_PERMISOS,
 ];
 
 fn validar_valor(
