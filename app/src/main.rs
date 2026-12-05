@@ -6,7 +6,7 @@ mod vista_hilo;
 
 use std::sync::{Arc, Mutex};
 
-use aether_app::instancia::{recuperar_si_candado, tomar_candado};
+use aether_app::instancia::registrar_instancia;
 use aether_app::modelo_barra::ModeloBarra;
 use aether_app::rutas::{crear_directorio, ruta_almacen};
 use aether_core::almacen::Almacen;
@@ -26,16 +26,12 @@ use vista::{
 };
 use vista_hilo::{Denegar, Escapar, Permitir, Pulsar};
 
-/// Abre el almacen del usuario y arma el modelo de la barra, o el texto del error.
-///
-/// Devuelve tambien el candado de instancia, que debe vivir mientras corra la app.
-fn cargar() -> (Contenido, Option<std::fs::File>) {
-    let mut candado = None;
-    let contenido = cargar_con(&mut candado);
-    (contenido, candado)
-}
+/// Candado de instancia: vive todo el proceso (la clausura de `run` se consume
+/// al terminar el arranque).
+static CANDADO: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
-fn cargar_con(candado: &mut Option<std::fs::File>) -> Contenido {
+/// Abre el almacen del usuario y arma el modelo de la barra, o el texto del error.
+fn cargar() -> Contenido {
     let Some(ruta) = ruta_almacen(|nombre| std::env::var_os(nombre)) else {
         return Contenido::Error("No se pudo ubicar el directorio de datos del usuario.".into());
     };
@@ -51,16 +47,23 @@ fn cargar_con(candado: &mut Option<std::fs::File>) -> Contenido {
     // Los turnos que quedaron activos tras un cierre inesperado ya no tienen
     // agente detras: se cierran como interrumpidos para liberar sus hilos.
     // Solo si no hay otra instancia viva sobre la misma base de datos.
-    *candado = tomar_candado(&ruta);
-    if let Err(e) = recuperar_si_candado(candado, || {
+    let registro = registrar_instancia(&ruta, || {
         almacen
             .recuperar_turnos_colgados(Instante::ahora())
             .map(drop)
-    }) {
-        return Contenido::Error(format!(
-            "No se pudieron recuperar los turnos de {}: {e}",
-            ruta.display()
-        ));
+    });
+    match registro {
+        Ok((candado, _)) => {
+            if let Some(f) = candado {
+                let _ = CANDADO.set(f);
+            }
+        }
+        Err(e) => {
+            return Contenido::Error(format!(
+                "No se pudieron recuperar los turnos de {}: {e}",
+                ruta.display()
+            ));
+        }
     }
     Contenido::Modelo {
         barra: ModeloBarra::desde_estado(almacen.estado()),
@@ -69,9 +72,8 @@ fn cargar_con(candado: &mut Option<std::fs::File>) -> Contenido {
 }
 
 fn main() {
-    let (contenido, _candado) = cargar();
+    let contenido = cargar();
     Application::new().run(move |cx: &mut App| {
-        let _candado = &_candado;
         cx.bind_keys([
             KeyBinding::new("up", Arriba, Some("Barra")),
             KeyBinding::new("down", Abajo, Some("Barra")),
