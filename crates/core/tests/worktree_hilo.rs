@@ -82,11 +82,15 @@ fn asignar(hilo: HiloId) -> Comando {
     }
 }
 
-fn registrar(turno: TurnoId, numero: u32, commit: &str) -> Comando {
+fn referencia(hilo: HiloId, numero: u32) -> String {
+    format!("refs/aether/checkpoints/{hilo}/{numero}")
+}
+
+fn registrar(hilo: HiloId, turno: TurnoId, numero: u32, commit: &str) -> Comando {
     Comando::RegistrarCheckpoint {
         turno,
         numero,
-        referencia: format!("refs/aether/checkpoints/hilo-1/{numero}"),
+        referencia: referencia(hilo, numero),
         commit: commit.into(),
     }
 }
@@ -108,7 +112,7 @@ fn iniciar_turno_con_checkpoint(
                     contenido: "cambia algo".into(),
                 },
                 Comando::IniciarTurno { id: turno, hilo },
-                registrar(turno, numero, commit),
+                registrar(hilo, turno, numero, commit),
             ],
             T1,
         )
@@ -332,6 +336,71 @@ fn asignar_worktree_invalido_se_rechaza_sin_escribir() {
 }
 
 #[test]
+fn asignar_worktree_con_ruta_o_rama_peligrosa_se_rechaza() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let rutas = [
+        "relativa/wt",
+        "wt",
+        "/datos/../etc",
+        "/datos/./wt",
+        "/datos/wt\u{0}x",
+    ];
+    for ruta in rutas {
+        let e = decision(almacen.ejecutar(
+            Comando::AsignarWorktree {
+                hilo,
+                ruta: ruta.into(),
+                rama: RAMA_WT.into(),
+            },
+            T1,
+        ));
+        assert_eq!(
+            e,
+            ErrorDecision::WorktreeInvalido { campo: "ruta" },
+            "{ruta:?}"
+        );
+    }
+    let ramas = [
+        "-rama",
+        "a..b",
+        "a b",
+        "a\tb",
+        "a~b",
+        "a^b",
+        "a:b",
+        "a?b",
+        "a*b",
+        "a[b",
+        r"a\b",
+        "a@{b",
+        "rama/",
+        "rama.lock",
+        "/rama",
+        "a//b",
+        "a/.oculta",
+    ];
+    for rama in ramas {
+        let e = decision(almacen.ejecutar(
+            Comando::AsignarWorktree {
+                hilo,
+                ruta: RUTA_WT.into(),
+                rama: rama.into(),
+            },
+            T1,
+        ));
+        assert_eq!(
+            e,
+            ErrorDecision::WorktreeInvalido { campo: "rama" },
+            "{rama:?}"
+        );
+    }
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    assert_eq!(almacen.worktree_de_hilo(hilo).unwrap(), None);
+}
+
+#[test]
 fn segundo_worktree_para_el_mismo_hilo_se_rechaza_y_conserva_el_primero() {
     let bd = BdTemporal::nueva("doble");
     let mut almacen = Almacen::abrir(&bd.0).unwrap();
@@ -384,7 +453,7 @@ fn checkpoint_se_registra_junto_con_el_turno_y_sobrevive_a_reabrir() {
         turno: t1,
         hilo,
         numero: 1,
-        referencia: "refs/aether/checkpoints/hilo-1/1".into(),
+        referencia: referencia(hilo, 1),
         commit: COMMIT_A.into(),
     };
     assert_eq!(
@@ -414,7 +483,7 @@ fn checkpoint_invalido_revierte_tambien_el_mensaje_y_el_turno() {
                 contenido: "hola".into(),
             },
             Comando::IniciarTurno { id: turno, hilo },
-            registrar(turno, 1, "no-es-hex"),
+            registrar(hilo, turno, 1, "no-es-hex"),
         ],
         T1,
     ));
@@ -436,19 +505,20 @@ fn checkpoint_con_datos_invalidos_se_rechaza() {
         .ejecutar(Comando::IniciarTurno { id: turno, hilo }, T1)
         .unwrap();
     let antes = almacen.eventos_desde(0).unwrap().len();
+    let buena = referencia(hilo, 1);
     let casos = [
-        ("refs/aether/checkpoints/hilo-1/1", ""),
-        ("refs/aether/checkpoints/hilo-1/1", "xyz"),
-        ("refs/aether/checkpoints/hilo-1/1", "0123abc"),
-        ("refs/heads/main", COMMIT_A),
-        ("", COMMIT_A),
+        (buena.clone(), ""),
+        (buena.clone(), "xyz"),
+        (buena, "0123abc"),
+        ("refs/heads/main".to_string(), COMMIT_A),
+        (String::new(), COMMIT_A),
     ];
     for (referencia, commit) in casos {
         let e = decision(almacen.ejecutar(
             Comando::RegistrarCheckpoint {
                 turno,
                 numero: 1,
-                referencia: referencia.into(),
+                referencia: referencia.clone(),
                 commit: commit.into(),
             },
             T1,
@@ -463,11 +533,50 @@ fn checkpoint_con_datos_invalidos_se_rechaza() {
 }
 
 #[test]
+fn checkpoint_con_referencia_ajena_o_traversal_se_rechaza() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let turno = TurnoId::nuevo();
+    almacen
+        .ejecutar(Comando::IniciarTurno { id: turno, hilo }, T1)
+        .unwrap();
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let casos = [
+        (referencia(HiloId::nuevo(), 1), 1),
+        (referencia(hilo, 2), 1),
+        (format!("refs/aether/checkpoints/{hilo}/../1"), 1),
+        (format!("refs/aether/checkpoints/../{hilo}/1"), 1),
+    ];
+    for (referencia, numero) in casos {
+        let e = decision(almacen.ejecutar(
+            Comando::RegistrarCheckpoint {
+                turno,
+                numero,
+                referencia: referencia.clone(),
+                commit: COMMIT_A.into(),
+            },
+            T1,
+        ));
+        assert!(
+            matches!(
+                e,
+                ErrorDecision::CheckpointInvalido {
+                    campo: "referencia"
+                }
+            ),
+            "{referencia:?}: {e:?}"
+        );
+    }
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    assert_eq!(almacen.checkpoint_de_turno(turno).unwrap(), None);
+}
+
+#[test]
 fn checkpoint_de_turno_inexistente_o_terminado_se_rechaza() {
     let mut almacen = Almacen::en_memoria().unwrap();
     let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
 
-    let e = decision(almacen.ejecutar(registrar(TurnoId::nuevo(), 1, COMMIT_A), T1));
+    let e = decision(almacen.ejecutar(registrar(hilo, TurnoId::nuevo(), 1, COMMIT_A), T1));
     assert!(matches!(e, ErrorDecision::TurnoNoExiste(_)), "{e:?}");
 
     let turno = TurnoId::nuevo();
@@ -475,7 +584,7 @@ fn checkpoint_de_turno_inexistente_o_terminado_se_rechaza() {
         .ejecutar(Comando::IniciarTurno { id: turno, hilo }, T1)
         .unwrap();
     terminar(&mut almacen, turno);
-    let e = decision(almacen.ejecutar(registrar(turno, 1, COMMIT_A), T1));
+    let e = decision(almacen.ejecutar(registrar(hilo, turno, 1, COMMIT_A), T1));
     assert_eq!(e, ErrorDecision::TurnoYaTerminado(turno));
     assert_eq!(almacen.checkpoint_de_turno(turno).unwrap(), None);
 }
@@ -486,7 +595,7 @@ fn segundo_checkpoint_del_mismo_turno_se_rechaza() {
     let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
     let turno = iniciar_turno_con_checkpoint(&mut almacen, hilo, 1, COMMIT_A);
     let antes = almacen.eventos_desde(0).unwrap().len();
-    let e = decision(almacen.ejecutar(registrar(turno, 2, COMMIT_B), T1));
+    let e = decision(almacen.ejecutar(registrar(hilo, turno, 2, COMMIT_B), T1));
     assert_eq!(e, ErrorDecision::CheckpointYaRegistrado(turno));
     assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
     assert_eq!(
@@ -532,7 +641,7 @@ fn decidir_produce_los_eventos_nuevos_con_su_tipo_serializado() {
             },
         }]
     );
-    let cp = decidir(&estado, &registrar(turno, 1, COMMIT_A), T1).unwrap();
+    let cp = decidir(&estado, &registrar(hilo, turno, 1, COMMIT_A), T1).unwrap();
     assert_eq!(
         cp,
         vec![Evento::CheckpointRegistrado {
@@ -540,7 +649,7 @@ fn decidir_produce_los_eventos_nuevos_con_su_tipo_serializado() {
                 turno,
                 hilo,
                 numero: 1,
-                referencia: "refs/aether/checkpoints/hilo-1/1".into(),
+                referencia: referencia(hilo, 1),
                 commit: COMMIT_A.into(),
             },
         }]

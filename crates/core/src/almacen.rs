@@ -453,11 +453,19 @@ impl Almacen {
     pub fn turno_activo(&self, hilo: HiloId) -> Result<Option<Turno>, ErrorAlmacen> {
         let mut stmt = self.conn.prepare(
             "SELECT id, hilo, estado, inicio, fin FROM turnos
-             WHERE hilo = ?1 AND estado NOT IN ('completado', 'fallido', 'cancelado')
+             WHERE hilo = ?1 AND estado NOT IN (?2, ?3, ?4)
              ORDER BY rowid LIMIT 1",
         )?;
         let fila = stmt
-            .query_map(params![hilo.to_string()], fila_turno)?
+            .query_map(
+                params![
+                    hilo.to_string(),
+                    EstadoTurno::Completado.como_texto(),
+                    EstadoTurno::Fallido.como_texto(),
+                    EstadoTurno::Cancelado.como_texto(),
+                ],
+                fila_turno,
+            )?
             .next()
             .transpose()?;
         fila.map(turno_desde_fila).transpose()
@@ -535,7 +543,7 @@ impl Almacen {
         let mut stmt = self.conn.prepare(
             "SELECT c.turno, c.hilo, c.numero, c.referencia, c.hash_commit
              FROM checkpoints_turno c JOIN turnos t ON t.id = c.turno
-             WHERE c.hilo = ?1 ORDER BY t.rowid",
+             WHERE c.hilo = ?1 ORDER BY t.inicio, t.rowid, c.rowid",
         )?;
         let filas = stmt
             .query_map(params![hilo.to_string()], fila_checkpoint)?
@@ -710,10 +718,17 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
 
     let mut stmt = conn.prepare(
         "SELECT id, hilo, estado, inicio, fin FROM turnos
-         WHERE estado NOT IN ('completado', 'fallido', 'cancelado')",
+         WHERE estado NOT IN (?1, ?2, ?3)",
     )?;
     let turnos = stmt
-        .query_map([], fila_turno)?
+        .query_map(
+            params![
+                EstadoTurno::Completado.como_texto(),
+                EstadoTurno::Fallido.como_texto(),
+                EstadoTurno::Cancelado.como_texto(),
+            ],
+            fila_turno,
+        )?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .map(turno_desde_fila)
@@ -740,10 +755,17 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
     // Solo los checkpoints de turnos activos: los demas no se consultan al decidir.
     let mut stmt = conn.prepare(
         "SELECT c.turno FROM checkpoints_turno c JOIN turnos t ON t.id = c.turno
-         WHERE t.estado NOT IN ('completado', 'fallido', 'cancelado')",
+         WHERE t.estado NOT IN (?1, ?2, ?3)",
     )?;
     let turnos_con_checkpoint = stmt
-        .query_map([], |f| f.get::<_, String>(0))?
+        .query_map(
+            params![
+                EstadoTurno::Completado.como_texto(),
+                EstadoTurno::Fallido.como_texto(),
+                EstadoTurno::Cancelado.como_texto(),
+            ],
+            |f| f.get::<_, String>(0),
+        )?
         .collect::<Result<Vec<_>, _>>()?
         .iter()
         .map(|t| parsear::<TurnoId>(t))

@@ -161,6 +161,8 @@ pub enum ErrorDecision {
     CheckpointYaRegistrado(TurnoId),
     #[error("el campo `{campo}` del checkpoint no es valido")]
     CheckpointInvalido { campo: &'static str },
+    #[error("el campo `{campo}` del worktree no es valido")]
+    WorktreeInvalido { campo: &'static str },
 }
 
 /// Contadores de entidades retenidas en memoria dentro de `Estado`.
@@ -285,15 +287,46 @@ fn vacio(texto: &str) -> bool {
 /// Prefijo obligatorio de las referencias de checkpoint.
 const PREFIJO_CHECKPOINT: &str = "refs/aether/checkpoints/";
 
-/// Referencia bajo el prefijo de checkpoints, con algo despues y sin
-/// espacios ni caracteres de control.
-fn referencia_valida(referencia: &str) -> bool {
-    referencia
-        .strip_prefix(PREFIJO_CHECKPOINT)
-        .is_some_and(|resto| !resto.is_empty())
-        && !referencia
+/// Referencia exacta esperada para el checkpoint `numero` del hilo.
+fn referencia_esperada(hilo: HiloId, numero: u32) -> String {
+    format!("{PREFIJO_CHECKPOINT}{hilo}/{numero}")
+}
+
+/// Ruta absoluta formada solo por componentes normales (sin `.` ni `..`) y
+/// sin caracteres de control.
+fn ruta_worktree_valida(ruta: &str) -> bool {
+    use std::path::{Component, Path};
+    if ruta.chars().any(char::is_control)
+        || ruta
+            .split(['/', '\\'])
+            .any(|parte| parte == "." || parte == "..")
+    {
+        return false;
+    }
+    let mut componentes = Path::new(ruta).components();
+    let raiz = matches!(
+        componentes.next(),
+        Some(Component::RootDir | Component::Prefix(_))
+    );
+    raiz && componentes.all(|c| matches!(c, Component::Normal(_) | Component::RootDir))
+}
+
+/// Nombre de rama aceptable como referencia de git.
+fn rama_valida(rama: &str) -> bool {
+    !rama.is_empty()
+        && !rama.starts_with(['-', '/', '.'])
+        && !rama.ends_with(['/', '.'])
+        && !rama.ends_with(".lock")
+        && !rama.contains("..")
+        && !rama.contains("@{")
+        && !rama.contains("//")
+        && rama != "@"
+        && !rama
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+            .any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
+        && rama
+            .split('/')
+            .all(|parte| !parte.starts_with('.') && !parte.ends_with(".lock"))
 }
 
 /// Hash de commit: hexadecimal de 40 (SHA-1) o 64 (SHA-256) caracteres.
@@ -540,6 +573,12 @@ pub fn decidir_con_historico(
             if vacio(rama) {
                 return Err(E::NombreVacio { campo: "rama" });
             }
+            if !ruta_worktree_valida(ruta) {
+                return Err(E::WorktreeInvalido { campo: "ruta" });
+            }
+            if !rama_valida(rama) {
+                return Err(E::WorktreeInvalido { campo: "rama" });
+            }
             if estado.hilos_con_worktree.contains(hilo) {
                 return Err(E::WorktreeYaAsignado(*hilo));
             }
@@ -566,7 +605,7 @@ pub fn decidir_con_historico(
             if estado.turnos_con_checkpoint.contains(turno) {
                 return Err(E::CheckpointYaRegistrado(*turno));
             }
-            if !referencia_valida(referencia) {
+            if *referencia != referencia_esperada(t.hilo, *numero) {
                 return Err(E::CheckpointInvalido {
                     campo: "referencia",
                 });
