@@ -108,6 +108,8 @@ pub struct MotorHilo {
     tipo_sesion: &'static str,
     /// Identificador de sesión que el almacén ya tiene guardado para el hilo.
     sesion_guardada: Option<String>,
+    /// Ya se avisó de un fallo al guardar la sesión (se avisa una sola vez).
+    fallo_guardado_avisado: bool,
     ultima_actividad: Instant,
     turno: Option<TurnoId>,
     /// Texto parcial del asistente aún no persistido.
@@ -230,10 +232,8 @@ impl MotorHilo {
     ) -> Self {
         let tipo_sesion = match &config_base {
             Some(config) => tipo_de_config(config),
-            // Sin configuración, el proveedor se reconoce por sus capacidades.
-            None if sesion.capacidades() == aether_proveedores::claude::capacidades() => {
-                TIPO_SESION_CLAUDE
-            }
+            // Sin configuración, el tipo lo da la propia sesión.
+            None if sesion.es_claude() => TIPO_SESION_CLAUDE,
             None => TIPO_SESION_ACP,
         };
         // Lo ya guardado evita reescribir el mismo id; un fallo al leer solo
@@ -251,6 +251,7 @@ impl MotorHilo {
             ultimo_session_id: None,
             tipo_sesion,
             sesion_guardada,
+            fallo_guardado_avisado: false,
             ultima_actividad: Instant::now(),
             turno: None,
             bufer_texto: String::new(),
@@ -279,8 +280,13 @@ impl MotorHilo {
         let guardado = con_almacen(&self.almacen, |a| {
             Ok(a.guardar_sesion_hilo(hilo, tipo, &id, Instante::ahora())?)
         });
-        if guardado.is_ok() {
-            self.sesion_guardada = Some(id);
+        match guardado {
+            Ok(()) => self.sesion_guardada = Some(id),
+            Err(e) if !self.fallo_guardado_avisado => {
+                self.fallo_guardado_avisado = true;
+                eprintln!("no se pudo guardar la sesión del hilo {hilo}: {e}");
+            }
+            Err(_) => {}
         }
     }
 
