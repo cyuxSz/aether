@@ -431,7 +431,7 @@ impl VistaHilo {
             let etiqueta = match (m.en_pausa, activo) {
                 (false, _) => "En cola",
                 (true, false) => "En pausa · pulsa Enviar para mandarlo",
-                (true, true) => "En pausa · al terminar el turno",
+                (true, true) => "En pausa · envíalo cuando termine el turno",
             };
             let vista_previa = m.contenido.replace(['\n', '\r'], " ");
             let fila = div()

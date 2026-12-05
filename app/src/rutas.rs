@@ -42,6 +42,8 @@ pub fn crear_directorio(dir: &Path) -> std::io::Result<()> {
                 match std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
                     Ok(()) => Ok(()),
                     // Sin permisos POSIX (vfat, NTFS, montajes de red), el directorio sigue siendo usable.
+                    // PermissionDenied también aparece si el directorio es de otro usuario; se
+                    // acepta porque la ruta vive en el directorio personal del usuario actual.
                     Err(e)
                         if matches!(
                             e.kind(),
