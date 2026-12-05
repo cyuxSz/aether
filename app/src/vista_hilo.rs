@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use aether_app::formato::{Segmento, partir_bloques_codigo, sanear_texto_agente};
-use aether_app::modelo_hilo::{AprobacionPendiente, ElementoHilo, EstadoVistaTurno, ModeloHilo};
+use aether_app::modelo_hilo::{AprobacionPendiente, DestinoFoco, ElementoHilo, ModeloHilo};
 use aether_app::puente_motor::{NotificacionHilo, OrdenHilo, PuenteMotor};
 use aether_core::dominio::Rol;
 use aether_core::ids::AprobacionId;
@@ -152,15 +152,16 @@ impl VistaHilo {
         self.decidir_pendiente(false, cx);
     }
 
-    fn texto_estado(&self) -> Option<(String, bool)> {
-        let texto = match self.modelo.estado() {
-            EstadoVistaTurno::Inactivo => return self.modelo.aviso().map(|a| (a.to_owned(), true)),
-            EstadoVistaTurno::Iniciando => "Iniciando…".to_owned(),
-            EstadoVistaTurno::Corriendo => "Corriendo…".to_owned(),
-            EstadoVistaTurno::EsperandoAprobacion => "Esperando aprobación".to_owned(),
-            EstadoVistaTurno::Error(e) => return Some((format!("Error: {e}"), true)),
-        };
-        Some((texto, false))
+    /// Si el foco quedo en los botones de una tarjeta que ya no se pinta, lo
+    /// devuelve al composer. Con otra tarjeta pendiente, los mismos botones se
+    /// pintan en ella y el foco se queda alli.
+    fn reubicar_foco(&self, window: &Window, cx: &mut Context<Self>) {
+        let en_tarjeta =
+            self.foco_permitir.is_focused(window) || self.foco_denegar.is_focused(window);
+        if en_tarjeta && self.modelo.destino_foco_aprobacion() == DestinoFoco::Composer {
+            let foco = self.composer.focus_handle(cx);
+            cx.defer_in(window, move |_, window, _| window.focus(&foco));
+        }
     }
 
     fn segmentos(p: &Paleta, contenido: &str) -> Vec<AnyElement> {
@@ -376,9 +377,10 @@ impl VistaHilo {
 }
 
 impl Render for VistaHilo {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reubicar_foco(window, cx);
         let p = self.paleta;
-        let estado = self.texto_estado();
+        let estado = self.modelo.linea_estado();
         let activo = self.modelo.tiene_turno_activo();
         let vacio = self.modelo.elementos_len() == 0;
         div()

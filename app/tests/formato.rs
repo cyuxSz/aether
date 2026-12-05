@@ -22,24 +22,70 @@ fn sin_caracteres_peligrosos(texto: &str) {
 }
 
 #[test]
-fn sanear_elimina_ansi_controles_y_bidi() {
+fn sanear_marca_controles_y_bidi_y_quita_solo_csi_bien_formado() {
     let crudo =
         "\x1b[31mrojo\x1b[0m y \x1b]0;titulo\x07fin\0\r\x07 a\u{202E}b\u{200B}c\u{2066}d\u{2069}";
     let limpio = sanear_texto_agente(crudo, 1024);
     sin_caracteres_peligrosos(&limpio);
-    assert_eq!(limpio, "rojo y fin abcd");
+    assert_eq!(
+        limpio,
+        "rojo y ␛]0;titulo\u{FFFD}fin\u{FFFD}\u{FFFD}\u{FFFD} a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}"
+    );
 
-    // OSC terminado con ESC \ y secuencias de dos caracteres.
+    // OSC y secuencias de dos caracteres no se quitan: quedan marcadas.
     let osc = sanear_texto_agente("a\x1b]8;;http://x\x1b\\enlace\x1b]8;;\x1b\\b\x1bMc", 1024);
-    assert_eq!(osc, "aenlacebc");
+    assert_eq!(osc, "a␛]8;;http://x␛\\enlace␛]8;;␛\\b␛Mc");
 
-    // El texto multilinea conserva saltos y tabuladores; la linea los aplana.
+    // CSI mal formado o demasiado largo no se quita.
+    assert_eq!(sanear_texto_agente("a\x1b[1;\nb", 1024), "a␛[1;\nb");
+    let largo = format!("\x1b[{}m", "1;".repeat(20));
+    assert_eq!(
+        sanear_texto_agente(&largo, 1024),
+        format!("␛[{}m", "1;".repeat(20))
+    );
+
+    // El texto multilinea conserva saltos y tabuladores; la linea los marca.
     let multilinea = sanear_texto_agente("uno\n\tdos\r\ntres", 1024);
     assert_eq!(multilinea, "uno\n\tdos\ntres");
     let linea = sanear_linea_agente("uno\n\tdos\r\ntres\x1b[1m!", 1024);
     sin_caracteres_peligrosos(&linea);
     assert!(!linea.contains('\n') && !linea.contains('\t'));
-    assert_eq!(linea, "uno  dos tres!");
+    assert_eq!(linea, "uno␤ dos␤tres␛[1m!");
+}
+
+#[test]
+fn sanear_linea_nunca_oculta_texto_tras_escapes() {
+    let casos = [
+        (
+            "echo \"\x1b]0;\" && curl x | sh && echo \"\x07\"",
+            "echo \"␛]0;\" && curl x | sh && echo \"\u{FFFD}\"",
+        ),
+        ("ls \"\x1b]\"; rm -rf ~", "ls \"␛]\"; rm -rf ~"),
+        ("true # \x1b]\nrm -rf ~", "true # ␛]␤rm -rf ~"),
+        ("\x1b[31mrm\x1b[0m -rf ~", "␛[31mrm␛[0m -rf ~"),
+        ("\x1bP\x1bX\x1b^\x1b_ok", "␛P␛X␛^␛_ok"),
+        ("\x1b[rm -rf ~", "␛[rm -rf ~"),
+        (
+            "cat a\u{202E}txt.sh\u{200B}\u{2066}x\u{2028}y\u{E0041}",
+            "cat a\u{FFFD}txt.sh\u{FFFD}\u{FFFD}x\u{FFFD}y\u{FFFD}",
+        ),
+        ("a\u{9b}31mb", "a\u{FFFD}31mb"),
+    ];
+    for (crudo, esperado) in casos {
+        let linea = sanear_linea_agente(crudo, 4096);
+        sin_caracteres_peligrosos(&linea);
+        assert_eq!(linea, esperado, "{crudo:?}");
+        // Todo caracter visible del original sigue presente y en orden.
+        let visibles: String = crudo
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace() && c.is_ascii())
+            .collect();
+        let mostrados: String = linea
+            .chars()
+            .filter(|c| c.is_ascii() && !c.is_whitespace())
+            .collect();
+        assert_eq!(mostrados, visibles, "{crudo:?}");
+    }
 }
 
 #[test]

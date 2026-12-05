@@ -68,7 +68,16 @@ fn empujar_texto(segmentos: &mut Vec<Segmento>, texto: &mut String) {
     texto.clear();
 }
 
-/// Caracteres de formato invisibles o de control bidireccional.
+/// Marca visible en lugar de ESC.
+const MARCA_ESC: char = '\u{241B}';
+/// Marca visible en lugar de un salto de linea en texto de una sola linea.
+const MARCA_SALTO: char = '\u{2424}';
+/// Marca visible en lugar de otros controles y del formato invisible.
+const MARCA_CONTROL: char = '\u{FFFD}';
+/// Tope de parametros e intermedios de una secuencia CSI que se puede quitar.
+const MAX_CUERPO_CSI: usize = 32;
+
+/// Caracteres de formato invisibles, separadores de linea o de control bidireccional.
 fn es_formato_invisible(c: char) -> bool {
     matches!(
         c,
@@ -76,50 +85,69 @@ fn es_formato_invisible(c: char) -> bool {
             | '\u{061C}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
+            | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
-/// Quita secuencias de escape ANSI, controles y formato invisible.
+/// Bytes de la secuencia CSI completa y bien formada al inicio de `resto`.
 ///
-/// Con `multilinea` conserva `\n` y `\t`; si no, los convierte en espacios.
+/// Solo acepta `ESC [`, parametros `0x30..=0x3F`, intermedios `0x20..=0x2F` y
+/// un byte final `0x40..=0x7E`; cualquier otra forma devuelve `None`.
+fn largo_csi(resto: &str) -> Option<usize> {
+    let cuerpo = resto.strip_prefix("\x1b[")?.as_bytes();
+    let parametros = cuerpo
+        .iter()
+        .take_while(|b| (0x30..=0x3f).contains(*b))
+        .count();
+    let intermedios = cuerpo[parametros..]
+        .iter()
+        .take_while(|b| (0x20..=0x2f).contains(*b))
+        .count();
+    let largo = parametros + intermedios;
+    if largo > MAX_CUERPO_CSI {
+        return None;
+    }
+    match cuerpo.get(largo) {
+        Some(0x40..=0x7e) => Some(2 + largo + 1),
+        _ => None,
+    }
+}
+
+/// Hace visibles los controles y el formato invisible sin descartar texto.
+///
+/// ESC se muestra como `␛` y el resto de controles y caracteres invisibles
+/// como `\u{FFFD}`; `\r\n` cuenta como un solo salto de linea. Con `multilinea`
+/// conserva `\n` y `\t` y quita solo secuencias CSI completas y bien formadas
+/// (colores, estilos); sin `multilinea` no quita nada, muestra los saltos como
+/// `␤` y los tabuladores como espacios.
 fn limpiar(texto: &str, multilinea: bool) -> String {
     let mut salida = String::with_capacity(texto.len());
-    let mut chars = texto.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => match chars.next() {
-                // CSI: parametros e intermedios hasta el byte final.
-                Some('[') => {
-                    for c in chars.by_ref() {
-                        if ('\x40'..='\x7e').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                // OSC, DCS, SOS, PM, APC: hasta BEL o ESC \.
-                Some(']' | 'P' | 'X' | '^' | '_') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
-            '\n' | '\t' => salida.push(if multilinea { c } else { ' ' }),
-            c if c.is_control() || es_formato_invisible(c) => {}
-            c => salida.push(c),
+    let mut i = 0;
+    while let Some(c) = texto[i..].chars().next() {
+        let resto = &texto[i..];
+        if multilinea
+            && c == '\x1b'
+            && let Some(largo) = largo_csi(resto)
+        {
+            i += largo;
+            continue;
         }
+        i += c.len_utf8();
+        let visible = match c {
+            '\r' if resto[1..].starts_with('\n') => continue,
+            '\n' if multilinea => '\n',
+            '\n' => MARCA_SALTO,
+            '\t' if multilinea => '\t',
+            '\t' => ' ',
+            '\x1b' => MARCA_ESC,
+            c if c.is_control() || es_formato_invisible(c) => MARCA_CONTROL,
+            c => c,
+        };
+        salida.push(visible);
     }
     salida
 }
@@ -147,6 +175,8 @@ fn acotar(mut texto: String, max_bytes: usize) -> String {
 }
 
 /// Texto no confiable en una sola linea (nombres, rutas, comandos, errores).
+///
+/// No elimina ningun caracter: lo que no se puede mostrar queda marcado.
 pub fn sanear_linea_agente(texto: &str, max_bytes: usize) -> String {
     acotar(limpiar(texto, false), max_bytes)
 }

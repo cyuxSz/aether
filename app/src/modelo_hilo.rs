@@ -77,6 +77,15 @@ pub struct AprobacionPendiente {
     pub enviando: bool,
 }
 
+/// Destino del foco de teclado cuando cambian las tarjetas de aprobacion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DestinoFoco {
+    /// Botones de la primera tarjeta pendiente.
+    Tarjeta(AprobacionId),
+    /// Sin tarjetas pendientes, el composer.
+    Composer,
+}
+
 /// Elemento de la lista de la conversacion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ElementoHilo {
@@ -417,6 +426,29 @@ impl ModeloHilo {
     /// Aviso pasajero (por ejemplo, una decision que no se pudo enviar).
     pub fn aviso(&self) -> Option<&str> {
         self.aviso.as_deref()
+    }
+
+    /// Texto de la cabecera y si se muestra como alerta.
+    ///
+    /// Un aviso tiene prioridad sobre el estado del turno, salvo un error.
+    pub fn linea_estado(&self) -> Option<(String, bool)> {
+        let texto = match &self.estado {
+            EstadoVistaTurno::Error(e) => return Some((format!("Error: {e}"), true)),
+            _ if self.aviso.is_some() => return self.aviso.clone().map(|a| (a, true)),
+            EstadoVistaTurno::Inactivo => return None,
+            EstadoVistaTurno::Iniciando => "Iniciando…",
+            EstadoVistaTurno::Corriendo => "Corriendo…",
+            EstadoVistaTurno::EsperandoAprobacion => "Esperando aprobación",
+        };
+        Some((texto.to_owned(), false))
+    }
+
+    /// A donde debe ir el foco que estaba en los botones de una tarjeta.
+    pub fn destino_foco_aprobacion(&self) -> DestinoFoco {
+        self.aprobacion_pendiente()
+            .map_or(DestinoFoco::Composer, |a| {
+                DestinoFoco::Tarjeta(a.aprobacion)
+            })
     }
 
     pub fn elementos_len(&self) -> usize {
