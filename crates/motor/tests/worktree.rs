@@ -506,20 +506,21 @@ async fn proyecto_sin_git_corre_en_su_carpeta_sin_worktree_ni_checkpoints() {
     let turno = turno_completo(&mut motor).await;
     assert!(worktree_de(&almacen, hilo).is_none());
     assert!(motor.worktree().is_none());
-    let guard = almacen.lock().expect("lock");
-    assert!(
-        guard
-            .checkpoint_de_turno(turno)
-            .expect("consulta")
-            .is_none()
-    );
-    assert!(
-        guard
-            .checkpoints_de_hilo(hilo)
-            .expect("consulta")
-            .is_empty()
-    );
-    drop(guard);
+    {
+        let guard = almacen.lock().expect("lock");
+        assert!(
+            guard
+                .checkpoint_de_turno(turno)
+                .expect("consulta")
+                .is_none()
+        );
+        assert!(
+            guard
+                .checkpoints_de_hilo(hilo)
+                .expect("consulta")
+                .is_empty()
+        );
+    }
     assert!(!base.join(hilo.to_string()).exists());
     let _ = con_limite(motor.cerrar()).await.expect("cerrar");
 }
@@ -690,13 +691,15 @@ async fn cada_turno_registra_su_checkpoint_junto_con_el_turno() {
         EstadoTurno::Completado
     );
 
-    let guard = almacen.lock().expect("lock");
-    let cp2 = guard
-        .checkpoint_de_turno(turno2)
-        .expect("consulta")
-        .expect("checkpoint del turno 2");
-    let todos = guard.checkpoints_de_hilo(hilo).expect("consulta");
-    drop(guard);
+    let (cp2, todos) = {
+        let guard = almacen.lock().expect("lock");
+        let cp2 = guard
+            .checkpoint_de_turno(turno2)
+            .expect("consulta")
+            .expect("checkpoint del turno 2");
+        let todos = guard.checkpoints_de_hilo(hilo).expect("consulta");
+        (cp2, todos)
+    };
 
     assert_eq!(todos, vec![cp1.clone(), cp2.clone()]);
     for (cp, turno, numero) in [(&cp1, turno1, 1), (&cp2, turno2, 2)] {

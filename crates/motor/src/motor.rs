@@ -1,13 +1,15 @@
 //! Coordinación entre `SesionAgente` y `Almacen` para un hilo.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aether_core::almacen::Almacen;
-use aether_core::dominio::{EstadoAprobacion, EstadoTurno, Instante};
+use aether_core::dominio::{EstadoAprobacion, EstadoTurno, Instante, WorktreeHilo};
 use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
 use aether_core::orquestador::{Comando, ErrorDecision, decidir};
+use aether_git::{GitError, Repo};
 use aether_procesos::{MemoriaProceso, Terminacion};
 use aether_proveedores::ModoEnvio;
 use aether_proveedores::agente::{
@@ -71,10 +73,41 @@ enum EstadoSesion {
     Activa(Box<SesionAgente>),
     /// El subproceso se cerró por inactividad en el límite de un turno.
     PausadaPorInactividad,
+    /// El subproceso aún no se lanzó; se lanza con el primer mensaje.
+    SinIniciar,
 }
 
 fn error_pausada() -> ErrorMotor {
     ErrorMotor::EstadoInvalido("la sesión está pausada por inactividad".to_owned())
+}
+
+fn error_sin_iniciar() -> ErrorMotor {
+    ErrorMotor::EstadoInvalido("la sesión del agente aún no se inició".to_owned())
+}
+
+/// Error correspondiente a una sesión sin subproceso en marcha.
+fn error_sin_subproceso(sesion: &EstadoSesion) -> ErrorMotor {
+    match sesion {
+        EstadoSesion::SinIniciar => error_sin_iniciar(),
+        _ => error_pausada(),
+    }
+}
+
+/// Opciones del modo worktree: cada hilo trabaja en su propio worktree de git.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpcionesWorktree {
+    /// Carpeta absoluta donde se crean los worktrees de los hilos (fuera del repo).
+    pub directorio_base: PathBuf,
+}
+
+/// Estado del modo worktree de un motor.
+struct ModoWorktree {
+    directorio_base: PathBuf,
+    /// Worktree del hilo, persistido o recién creado.
+    worktree: Option<WorktreeHilo>,
+    /// Directorio de trabajo del agente, una vez resuelto. Si está resuelto y
+    /// no hay worktree, el proyecto no es un repo git.
+    dir_trabajo: Option<PathBuf>,
 }
 
 /// Forma en que se cierra un turno en el almacén.
@@ -110,6 +143,8 @@ pub struct MotorHilo {
     max_en_espera: usize,
     /// Eventos ya procesados que se entregan antes de leer de la sesión.
     salida: VecDeque<EventoMotor>,
+    /// Modo worktree; `None` en el modo normal.
+    modo_worktree: Option<ModoWorktree>,
 }
 
 /// Ejecuta `f` con el almacén bloqueado; el guard no sale de esta función síncrona.
@@ -184,6 +219,168 @@ fn validar_hilo(almacen: &Mutex<Almacen>, hilo: HiloId) -> Result<(), ErrorMotor
     })
 }
 
+/// Comprueba que se pueda crear un hilo con estos datos.
+fn validar_creacion(
+    almacen: &Mutex<Almacen>,
+    proyecto: ProyectoId,
+    titulo: &str,
+    proveedor: &str,
+) -> Result<(), ErrorMotor> {
+    con_almacen(almacen, |a| {
+        if a.estado().proyecto(proyecto).is_none() {
+            return Err(ErrorDecision::ProyectoNoExiste(proyecto).into());
+        }
+        if titulo.trim().is_empty() {
+            return Err(ErrorDecision::NombreVacio { campo: "titulo" }.into());
+        }
+        if proveedor.trim().is_empty() {
+            return Err(ErrorDecision::NombreVacio { campo: "proveedor" }.into());
+        }
+        Ok(())
+    })
+}
+
+/// Comprueba que el directorio base del modo worktree sea absoluto.
+fn validar_directorio_base(opciones: &OpcionesWorktree) -> Result<(), ErrorMotor> {
+    if !opciones.directorio_base.is_absolute() {
+        return Err(ErrorMotor::EstadoInvalido(format!(
+            "el directorio base de worktrees debe ser una ruta absoluta: {}",
+            opciones.directorio_base.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Quita el prefijo verbatim `\\?\X:\` de una ruta de unidad (`X:\`).
+///
+/// Rechaza cualquier otro prefijo (`\\?\UNC\`, rutas UNC o de dispositivo): los
+/// worktrees solo se admiten en rutas de unidad.
+pub(crate) fn sin_prefijo_verbatim(ruta: &Path) -> Result<PathBuf, ErrorMotor> {
+    let mut componentes = ruta.components();
+    let Some(Component::Prefix(prefijo)) = componentes.clone().next() else {
+        return Ok(ruta.to_path_buf());
+    };
+    componentes.next();
+    let unidad = match prefijo.kind() {
+        Prefix::Disk(_) => return Ok(ruta.to_path_buf()),
+        Prefix::VerbatimDisk(letra) => char::from(letra),
+        _ => {
+            return Err(ErrorMotor::EstadoInvalido(format!(
+                "ruta no admitida para worktrees (solo rutas de unidad): {}",
+                ruta.display()
+            )));
+        }
+    };
+    let mut limpia = PathBuf::from(format!("{unidad}:\\"));
+    for c in componentes {
+        if !matches!(c, Component::RootDir) {
+            limpia.push(c);
+        }
+    }
+    Ok(limpia)
+}
+
+/// Igualdad de un componente de ruta; sin distinguir mayúsculas en Windows.
+fn mismo_componente(a: Component<'_>, b: Component<'_>) -> bool {
+    if cfg!(windows) {
+        a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+/// Ruta de `ruta` relativa a `raiz` si está dentro de ella (o es ella misma),
+/// comparando componentes; sin distinguir mayúsculas en Windows.
+pub(crate) fn relativa_a(ruta: &Path, raiz: &Path) -> Option<PathBuf> {
+    let mut resto = ruta.components();
+    for r in raiz.components() {
+        let c = resto.next()?;
+        if !mismo_componente(c, r) {
+            return None;
+        }
+    }
+    Some(resto.collect())
+}
+
+/// Indica si dos rutas designan la misma ubicación tras normalizar separadores
+/// (y mayúsculas en Windows).
+pub(crate) fn misma_ruta(a: &Path, b: &Path) -> bool {
+    relativa_a(a, b).is_some_and(|r| r.as_os_str().is_empty())
+}
+
+/// Ruta canónica sin prefijo verbatim.
+fn canonica(ruta: &Path) -> Result<PathBuf, ErrorMotor> {
+    let c = std::fs::canonicalize(ruta).map_err(|e| {
+        ErrorMotor::EstadoInvalido(format!("no se pudo resolver {}: {e}", ruta.display()))
+    })?;
+    sin_prefijo_verbatim(&c)
+}
+
+/// Forma canónica prevista de `ruta` antes de crearla: la del ancestro más
+/// cercano que existe más el resto. `None` si no puede preverse.
+fn canonica_prevista(ruta: &Path) -> Option<PathBuf> {
+    let existente = ruta.ancestors().find(|a| a.exists())?;
+    let resto = ruta.strip_prefix(existente).ok()?;
+    if !resto
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(canonica(existente).ok()?.join(resto))
+}
+
+/// Rechaza un directorio base situado dentro de la raíz del repo.
+fn rechazar_dentro_del_repo(base: &Path, raiz: &Path) -> Result<(), ErrorMotor> {
+    if relativa_a(base, raiz).is_some() {
+        return Err(ErrorMotor::EstadoInvalido(format!(
+            "el directorio base de worktrees ({}) no puede estar dentro del repositorio ({})",
+            base.display(),
+            raiz.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Crea el directorio base (si no está dentro del repo) y devuelve su forma canónica.
+fn preparar_directorio_base(base: &Path, raiz: &Path) -> Result<PathBuf, ErrorMotor> {
+    if let Some(prevista) = canonica_prevista(base) {
+        rechazar_dentro_del_repo(&prevista, raiz)?;
+    }
+    std::fs::create_dir_all(base).map_err(|e| {
+        ErrorMotor::EstadoInvalido(format!(
+            "no se pudo crear el directorio base de worktrees {}: {e}",
+            base.display()
+        ))
+    })?;
+    let canon = canonica(base)?;
+    rechazar_dentro_del_repo(&canon, raiz)?;
+    Ok(canon)
+}
+
+/// Subcarpeta del proyecto relativa a la raíz de su repo.
+fn subcarpeta_del_proyecto(repo: &Repo, proyecto: &Path) -> Result<(PathBuf, PathBuf), ErrorMotor> {
+    let raiz = canonica(repo.raiz())?;
+    let proyecto = canonica(proyecto)?;
+    let rel = relativa_a(&proyecto, &raiz).ok_or_else(|| {
+        ErrorMotor::EstadoInvalido(format!(
+            "el proyecto {} no está dentro de la raíz de su repositorio {}",
+            proyecto.display(),
+            raiz.display()
+        ))
+    })?;
+    Ok((raiz, rel))
+}
+
+/// Sustituye el directorio de trabajo de la configuración del agente.
+fn fijar_cwd(config: &mut ConfigAgente, cwd: &Path) {
+    match config {
+        ConfigAgente::Claude(c) => c.cwd = Some(cwd.to_path_buf()),
+        ConfigAgente::Acp(c) => c.cwd = Some(cwd.to_path_buf()),
+    }
+}
+
 impl MotorHilo {
     fn nuevo(
         almacen: Arc<Mutex<Almacen>>,
@@ -191,10 +388,26 @@ impl MotorHilo {
         sesion: SesionAgente,
         config_base: Option<ConfigAgente>,
     ) -> Self {
+        Self::con_estado(
+            almacen,
+            hilo,
+            EstadoSesion::Activa(Box::new(sesion)),
+            config_base,
+            None,
+        )
+    }
+
+    fn con_estado(
+        almacen: Arc<Mutex<Almacen>>,
+        hilo: HiloId,
+        sesion: EstadoSesion,
+        config_base: Option<ConfigAgente>,
+        modo_worktree: Option<ModoWorktree>,
+    ) -> Self {
         Self {
             almacen,
             hilo,
-            sesion: EstadoSesion::Activa(Box::new(sesion)),
+            sesion,
             config_base,
             ultimo_session_id: None,
             ultima_actividad: Instant::now(),
@@ -205,6 +418,7 @@ impl MotorHilo {
             aprobaciones_en_espera: VecDeque::new(),
             max_en_espera: MAX_APROBACIONES_EN_ESPERA,
             salida: VecDeque::new(),
+            modo_worktree,
         }
     }
 
@@ -227,18 +441,7 @@ impl MotorHilo {
     ) -> Result<Self, ErrorMotor> {
         let titulo = titulo.into();
         let proveedor = proveedor.into();
-        con_almacen(&almacen, |a| {
-            if a.estado().proyecto(proyecto).is_none() {
-                return Err(ErrorDecision::ProyectoNoExiste(proyecto).into());
-            }
-            if titulo.trim().is_empty() {
-                return Err(ErrorDecision::NombreVacio { campo: "titulo" }.into());
-            }
-            if proveedor.trim().is_empty() {
-                return Err(ErrorDecision::NombreVacio { campo: "proveedor" }.into());
-            }
-            Ok(())
-        })?;
+        validar_creacion(&almacen, proyecto, &titulo, &proveedor)?;
 
         let mut sesion = SesionAgente::iniciar(config.clone()).await?;
         let hilo = HiloId::nuevo();
@@ -277,6 +480,74 @@ impl MotorHilo {
         Ok(Self::nuevo(almacen, hilo, sesion, Some(config)))
     }
 
+    /// Crea un hilo nuevo en modo worktree sin lanzar nada.
+    ///
+    /// El worktree del hilo se crea (o adopta) y el agente se lanza dentro de él
+    /// con el primer mensaje; si el proyecto no es un repo git, el agente corre
+    /// en la carpeta del proyecto sin worktree ni checkpoints.
+    pub fn crear_con_worktree(
+        almacen: Arc<Mutex<Almacen>>,
+        proyecto: ProyectoId,
+        titulo: impl Into<String>,
+        proveedor: impl Into<String>,
+        config: ConfigAgente,
+        opciones: OpcionesWorktree,
+    ) -> Result<Self, ErrorMotor> {
+        let titulo = titulo.into();
+        let proveedor = proveedor.into();
+        validar_directorio_base(&opciones)?;
+        validar_creacion(&almacen, proyecto, &titulo, &proveedor)?;
+        let hilo = HiloId::nuevo();
+        con_almacen(&almacen, |a| {
+            a.ejecutar(
+                Comando::CrearHilo {
+                    id: hilo,
+                    proyecto,
+                    titulo,
+                    proveedor,
+                },
+                Instante::ahora(),
+            )?;
+            Ok(())
+        })?;
+        Ok(Self::con_estado(
+            almacen,
+            hilo,
+            EstadoSesion::SinIniciar,
+            Some(config),
+            Some(ModoWorktree {
+                directorio_base: opciones.directorio_base,
+                worktree: None,
+                dir_trabajo: None,
+            }),
+        ))
+    }
+
+    /// Prepara un motor en modo worktree para un hilo existente sin lanzar nada.
+    ///
+    /// Si el hilo ya tiene worktree persistido, se reutiliza.
+    pub fn preparar_con_worktree(
+        almacen: Arc<Mutex<Almacen>>,
+        hilo: HiloId,
+        config: ConfigAgente,
+        opciones: OpcionesWorktree,
+    ) -> Result<Self, ErrorMotor> {
+        validar_directorio_base(&opciones)?;
+        validar_hilo(&almacen, hilo)?;
+        let worktree = con_almacen(&almacen, |a| Ok(a.worktree_de_hilo(hilo)?))?;
+        Ok(Self::con_estado(
+            almacen,
+            hilo,
+            EstadoSesion::SinIniciar,
+            Some(config),
+            Some(ModoWorktree {
+                directorio_base: opciones.directorio_base,
+                worktree,
+                dir_trabajo: None,
+            }),
+        ))
+    }
+
     /// Vincula una `SesionAgente` ya iniciada a un hilo existente en el almacén.
     pub fn desde_sesion(
         almacen: Arc<Mutex<Almacen>>,
@@ -292,11 +563,18 @@ impl MotorHilo {
     /// Si la sesión está pausada por inactividad, antes la relanza reanudando
     /// la sesión previa cuando el proveedor lo admite (`--resume` en Claude
     /// Code); en otro caso devuelve `ErrorMotor::EstadoInvalido`.
+    ///
+    /// En modo worktree, antes del turno resuelve el directorio de trabajo
+    /// (creando el worktree del hilo en el primer mensaje), guarda un
+    /// checkpoint git y lo registra junto con el mensaje y el turno.
     pub async fn enviar_mensaje(
         &mut self,
         contenido: impl Into<String>,
     ) -> Result<TurnoId, ErrorMotor> {
         let contenido = contenido.into();
+        if self.modo_worktree.is_some() {
+            return self.enviar_mensaje_worktree(contenido).await;
+        }
         if matches!(self.sesion, EstadoSesion::PausadaPorInactividad) {
             self.reanudar(&contenido).await?;
         }
@@ -328,13 +606,21 @@ impl MotorHilo {
             Ok(())
         })?;
         self.turno = Some(turno);
+        self.enviar_a_sesion(turno, contenido).await
+    }
 
+    /// Envía el mensaje del turno ya registrado a la sesión activa.
+    async fn enviar_a_sesion(
+        &mut self,
+        turno: TurnoId,
+        contenido: String,
+    ) -> Result<TurnoId, ErrorMotor> {
         let envio = match &mut self.sesion {
             EstadoSesion::Activa(sesion) => sesion
                 .enviar_mensaje(contenido, ModoEnvio::Seguir)
                 .await
                 .map_err(ErrorMotor::Agente),
-            EstadoSesion::PausadaPorInactividad => Err(error_pausada()),
+            otro => Err(error_sin_subproceso(otro)),
         };
         if let Err(e) = envio {
             // Si el cierre falla, el turno sigue activo y se informa ese error.
@@ -345,16 +631,83 @@ impl MotorHilo {
         Ok(turno)
     }
 
-    /// Relanza la sesión pausada por inactividad reanudando la sesión previa.
+    /// Flujo de `enviar_mensaje` en modo worktree.
     ///
-    /// Valida el hilo y el contenido sin mutar el almacén antes de lanzar el
-    /// subproceso; el lock del almacén nunca se retiene durante el arranque.
-    async fn reanudar(&mut self, contenido: &str) -> Result<(), ErrorMotor> {
+    /// Nada se crea ni se lanza si el mensaje no es válido. Si el checkpoint
+    /// falla no se registra nada ni se lanza el agente. El lock del almacén no
+    /// se retiene durante git ni durante el arranque del subproceso.
+    async fn enviar_mensaje_worktree(&mut self, contenido: String) -> Result<TurnoId, ErrorMotor> {
+        let hilo = self.hilo;
+        self.validar_envio(&contenido)?;
+        self.resolver_directorio()?;
+        let lanzar = match &self.sesion {
+            EstadoSesion::Activa(_) => None,
+            EstadoSesion::SinIniciar => Some(self.config_base.clone().ok_or_else(|| {
+                ErrorMotor::EstadoInvalido("sin configuración para iniciar la sesión".to_owned())
+            })?),
+            EstadoSesion::PausadaPorInactividad => Some(self.config_reanudar()?),
+        };
+        let checkpoint = match self.worktree() {
+            Some(wt) => Some(Repo::abrir(&wt.ruta)?.guardar_checkpoint(&hilo.to_string())?),
+            None => None,
+        };
+        let mut nueva = match lanzar {
+            Some(config) => Some(SesionAgente::iniciar(config).await?),
+            None => None,
+        };
+
+        let turno = TurnoId::nuevo();
+        let mut comandos = vec![
+            Comando::EnviarMensajeUsuario {
+                id: MensajeId::nuevo(),
+                hilo,
+                contenido: contenido.clone(),
+            },
+            Comando::IniciarTurno { id: turno, hilo },
+        ];
+        if let Some(cp) = checkpoint {
+            comandos.push(Comando::RegistrarCheckpoint {
+                turno,
+                numero: cp.numero,
+                referencia: cp.referencia,
+                commit: cp.commit,
+            });
+        }
+        let turno_local = self.turno.is_some();
+        // Mensaje, turno y checkpoint se confirman juntos.
+        let registro = con_almacen(&self.almacen, |a| {
+            if turno_local || a.estado().turno_activo(hilo).is_some() {
+                return Err(ErrorDecision::TurnoActivoEnHilo(hilo).into());
+            }
+            a.ejecutar_varios(&comandos, Instante::ahora())?;
+            Ok(())
+        });
+        if let Err(e) = registro {
+            if let Some(sesion) = nueva.as_mut() {
+                let _ = sesion.cancelar().await;
+            }
+            return Err(e);
+        }
+        if let Some(sesion) = nueva {
+            self.sesion = EstadoSesion::Activa(Box::new(sesion));
+        }
+        self.turno = Some(turno);
+        self.enviar_a_sesion(turno, contenido).await
+    }
+
+    /// Valida sin mutar que el mensaje pueda enviarse ahora.
+    fn validar_envio(&self, contenido: &str) -> Result<(), ErrorMotor> {
         let hilo = self.hilo;
         let turno_local = self.turno.is_some();
+        let sesion_ocupada = self.sesion_ref().is_some_and(|s| s.turno_activo());
         con_almacen(&self.almacen, |a| {
             if turno_local || a.estado().turno_activo(hilo).is_some() {
                 return Err(ErrorDecision::TurnoActivoEnHilo(hilo).into());
+            }
+            if sesion_ocupada {
+                return Err(ErrorMotor::EstadoInvalido(
+                    "la sesión aún no terminó el turno anterior".to_owned(),
+                ));
             }
             decidir(
                 a.estado(),
@@ -366,29 +719,145 @@ impl MotorHilo {
                 Instante::ahora(),
             )?;
             Ok(())
-        })?;
-        let config = match &self.config_base {
-            Some(ConfigAgente::Claude(base)) => {
-                let mut c = base.clone();
-                c.reanudar = self.ultimo_session_id.clone().or(c.reanudar);
-                ConfigAgente::Claude(c)
-            }
-            Some(ConfigAgente::Acp(_)) => {
-                return Err(ErrorMotor::EstadoInvalido(
-                    "el proveedor ACP no admite reanudar la sesión pausada por inactividad"
-                        .to_owned(),
-                ));
-            }
-            None => {
-                return Err(ErrorMotor::EstadoInvalido(
-                    "sin configuración para relanzar la sesión pausada por inactividad".to_owned(),
-                ));
-            }
+        })
+    }
+
+    /// Resuelve una sola vez el directorio de trabajo del modo worktree.
+    ///
+    /// Crea o adopta el worktree canónico del hilo si el proyecto es un repo
+    /// git y fija el `cwd` de la configuración del agente.
+    fn resolver_directorio(&mut self) -> Result<(), ErrorMotor> {
+        let Some(modo) = &self.modo_worktree else {
+            return Ok(());
         };
+        if modo.dir_trabajo.is_some() {
+            return Ok(());
+        }
+        let hilo = self.hilo;
+        let ruta_proyecto = con_almacen(&self.almacen, |a| {
+            let h = a
+                .estado()
+                .hilo(hilo)
+                .ok_or(ErrorDecision::HiloNoExiste(hilo))?;
+            let p = a
+                .estado()
+                .proyecto(h.proyecto)
+                .ok_or(ErrorDecision::ProyectoNoExiste(h.proyecto))?;
+            Ok(PathBuf::from(&p.ruta))
+        })?;
+        let (worktree, dir_trabajo) = match &modo.worktree {
+            Some(wt) => {
+                let repo = Repo::abrir(&ruta_proyecto)?;
+                let (_, rel) = subcarpeta_del_proyecto(&repo, &ruta_proyecto)?;
+                (Some(wt.clone()), Path::new(&wt.ruta).join(rel))
+            }
+            None => match Repo::abrir(&ruta_proyecto) {
+                // Git respondió que no es un repo: el agente corre en la carpeta.
+                Err(GitError::Comando { .. }) => (None, ruta_proyecto),
+                Err(e) => return Err(e.into()),
+                Ok(repo) => {
+                    let base = modo.directorio_base.clone();
+                    let (wt, dir) = self.crear_o_adoptar_worktree(&repo, &ruta_proyecto, &base)?;
+                    (Some(wt), dir)
+                }
+            },
+        };
+        if let Some(config) = self.config_base.as_mut() {
+            fijar_cwd(config, &dir_trabajo);
+        }
+        if let Some(modo) = self.modo_worktree.as_mut() {
+            modo.worktree = worktree;
+            modo.dir_trabajo = Some(dir_trabajo);
+        }
+        Ok(())
+    }
+
+    /// Crea (o adopta si git ya lo tiene) el worktree canónico del hilo y lo
+    /// persiste. Devuelve el worktree y el directorio de trabajo del agente.
+    fn crear_o_adoptar_worktree(
+        &self,
+        repo: &Repo,
+        ruta_proyecto: &Path,
+        base: &Path,
+    ) -> Result<(WorktreeHilo, PathBuf), ErrorMotor> {
+        let hilo = self.hilo;
+        let (raiz, rel) = subcarpeta_del_proyecto(repo, ruta_proyecto)?;
+        let base = preparar_directorio_base(base, &raiz)?;
+        let ruta = base.join(hilo.to_string().to_lowercase());
+        let rama = format!("aether/{hilo}").to_lowercase();
+        let ruta_texto = ruta
+            .to_str()
+            .ok_or_else(|| {
+                ErrorMotor::EstadoInvalido(format!(
+                    "la ruta del worktree no es UTF-8 válido: {}",
+                    ruta.display()
+                ))
+            })?
+            .to_owned();
+
+        let existente = repo
+            .listar_worktrees()?
+            .into_iter()
+            .any(|w| misma_ruta(&w.ruta, &ruta) && w.rama.as_deref() == Some(rama.as_str()));
+        if !existente {
+            repo.crear_worktree(&rama, "HEAD", &ruta)?;
+        }
+        let asignado = con_almacen(&self.almacen, |a| {
+            a.ejecutar(
+                Comando::AsignarWorktree {
+                    hilo,
+                    ruta: ruta_texto.clone(),
+                    rama: rama.clone(),
+                },
+                Instante::ahora(),
+            )?;
+            Ok(())
+        });
+        if let Err(e) = asignado {
+            if !existente {
+                let _ = repo.eliminar_worktree(&ruta, false);
+            }
+            return Err(e);
+        }
+        let dir_trabajo = ruta.join(rel);
+        Ok((
+            WorktreeHilo {
+                hilo,
+                ruta: ruta_texto,
+                rama,
+            },
+            dir_trabajo,
+        ))
+    }
+
+    /// Relanza la sesión pausada por inactividad reanudando la sesión previa.
+    ///
+    /// Valida el hilo y el contenido sin mutar el almacén antes de lanzar el
+    /// subproceso; el lock del almacén nunca se retiene durante el arranque.
+    async fn reanudar(&mut self, contenido: &str) -> Result<(), ErrorMotor> {
+        self.validar_envio(contenido)?;
+        let config = self.config_reanudar()?;
         let sesion = SesionAgente::iniciar(config).await?;
         self.sesion = EstadoSesion::Activa(Box::new(sesion));
         self.ultima_actividad = Instant::now();
         Ok(())
+    }
+
+    /// Configuración para relanzar la sesión pausada reanudando la previa.
+    fn config_reanudar(&self) -> Result<ConfigAgente, ErrorMotor> {
+        match &self.config_base {
+            Some(ConfigAgente::Claude(base)) => {
+                let mut c = base.clone();
+                c.reanudar = self.ultimo_session_id.clone().or(c.reanudar);
+                Ok(ConfigAgente::Claude(c))
+            }
+            Some(ConfigAgente::Acp(_)) => Err(ErrorMotor::EstadoInvalido(
+                "el proveedor ACP no admite reanudar la sesión pausada por inactividad".to_owned(),
+            )),
+            None => Err(ErrorMotor::EstadoInvalido(
+                "sin configuración para relanzar la sesión pausada por inactividad".to_owned(),
+            )),
+        }
     }
 
     /// Cierra el subproceso si lleva al menos `plazo` sin actividad y está en
@@ -426,7 +895,7 @@ impl MotorHilo {
                     || s.aprobaciones_pendientes() > 0
                     || s.pendientes_seguimiento() > 0
             }
-            EstadoSesion::PausadaPorInactividad => return Ok(None),
+            EstadoSesion::PausadaPorInactividad | EstadoSesion::SinIniciar => return Ok(None),
         };
         if ocupada
             || self.turno.is_some()
@@ -811,7 +1280,15 @@ impl MotorHilo {
         self.ultima_actividad
     }
 
-    /// Indica si el subproceso del agente sigue en marcha (no pausado por inactividad).
+    /// Worktree del hilo en modo worktree (persistido o recién creado); `None`
+    /// en modo normal, antes del primer mensaje de un hilo sin worktree o si el
+    /// proyecto no es un repo git.
+    pub fn worktree(&self) -> Option<&WorktreeHilo> {
+        self.modo_worktree.as_ref()?.worktree.as_ref()
+    }
+
+    /// Indica si el subproceso del agente está en marcha (no pausado por
+    /// inactividad ni pendiente de iniciar).
     pub fn sesion_activa(&self) -> bool {
         matches!(self.sesion, EstadoSesion::Activa(_))
     }
@@ -825,19 +1302,71 @@ impl MotorHilo {
     fn sesion_ref(&self) -> Option<&SesionAgente> {
         match &self.sesion {
             EstadoSesion::Activa(s) => Some(s),
-            EstadoSesion::PausadaPorInactividad => None,
+            EstadoSesion::PausadaPorInactividad | EstadoSesion::SinIniciar => None,
         }
     }
 
     fn sesion_mut(&mut self) -> Result<&mut SesionAgente, ErrorMotor> {
         match &mut self.sesion {
             EstadoSesion::Activa(s) => Ok(s),
-            EstadoSesion::PausadaPorInactividad => Err(error_pausada()),
+            otro => Err(error_sin_subproceso(otro)),
         }
     }
 
     /// Cantidad de aprobaciones pendientes conocidas por el motor.
     pub fn aprobaciones_pendientes(&self) -> usize {
         self.a_agente.len() + self.aprobaciones_en_espera.len()
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn relativa_a_devuelve_el_resto_o_none() {
+        let raiz = Path::new("/a/b");
+        assert_eq!(
+            relativa_a(Path::new("/a/b/c/d"), raiz),
+            Some(PathBuf::from("c/d"))
+        );
+        assert_eq!(relativa_a(Path::new("/a/b"), raiz), Some(PathBuf::new()));
+        assert_eq!(relativa_a(Path::new("/a/bc"), raiz), None);
+        assert_eq!(relativa_a(Path::new("/a"), raiz), None);
+        assert!(misma_ruta(Path::new("/a/b/"), raiz));
+        assert!(!misma_ruta(Path::new("/a/b/c"), raiz));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rutas_de_windows_se_normalizan() {
+        assert_eq!(
+            sin_prefijo_verbatim(Path::new(r"\\?\C:\Uno\Dos")).unwrap(),
+            PathBuf::from(r"C:\Uno\Dos")
+        );
+        assert_eq!(
+            sin_prefijo_verbatim(Path::new(r"C:\Uno")).unwrap(),
+            PathBuf::from(r"C:\Uno")
+        );
+        assert!(sin_prefijo_verbatim(Path::new(r"\\?\UNC\srv\rec\x")).is_err());
+        assert!(sin_prefijo_verbatim(Path::new(r"\\srv\rec\x")).is_err());
+        assert!(misma_ruta(
+            Path::new("c:/uno/DOS"),
+            Path::new(r"C:\Uno\Dos")
+        ));
+        assert_eq!(
+            relativa_a(Path::new(r"C:\UNO\dos\Tres"), Path::new("c:/uno/Dos")),
+            Some(PathBuf::from("Tres"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rutas_unix_distinguen_mayusculas() {
+        assert!(!misma_ruta(Path::new("/A/b"), Path::new("/a/b")));
+        assert_eq!(
+            sin_prefijo_verbatim(Path::new("/a/b")).unwrap(),
+            PathBuf::from("/a/b")
+        );
     }
 }

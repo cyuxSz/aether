@@ -19,6 +19,9 @@ pub enum ErrorMotor {
     /// Operación incompatible con el estado actual del motor o del hilo.
     #[error("estado inválido: {0}")]
     EstadoInvalido(String),
+    /// Error de una operación git del modo worktree.
+    #[error("error de git: {0}")]
+    Git(#[from] aether_git::GitError),
 }
 
 impl From<ErrorAlmacen> for ErrorMotor {
