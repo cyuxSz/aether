@@ -63,6 +63,9 @@ pub struct Proceso {
     /// entregan antes que las del canal.
     retenidas: VecDeque<(Linea, usize)>,
     retenidas_coste: usize,
+    /// Linea que `esperar_linea` saco del canal y aun no se entrego. Conserva
+    /// sus permisos de bytes y no cuenta en los topes de `retenidas`.
+    adelantada: Option<Entrada>,
     capacidad_lineas: usize,
     presupuesto: usize,
     stderr: Arc<Mutex<Anillo>>,
@@ -144,6 +147,7 @@ pub fn lanzar(spec: Spec) -> io::Result<Proceso> {
         lineas,
         retenidas: VecDeque::new(),
         retenidas_coste: 0,
+        adelantada: None,
         capacidad_lineas: spec.capacidad_lineas,
         presupuesto,
         stderr,
@@ -309,7 +313,25 @@ impl Proceso {
             self.retenidas_coste = self.retenidas_coste.saturating_sub(coste);
             return Some(l);
         }
+        if let Some(e) = self.adelantada.take() {
+            return Some(e.linea);
+        }
         self.lineas.recv().await.map(|e| e.linea)
+    }
+
+    /// Espera hasta que `siguiente_linea` pueda responder sin esperar: hay una
+    /// linea lista o stdout se cerro.
+    ///
+    /// No consume nada y se puede cancelar en cualquier punto sin perder
+    /// lineas; llamarla varias veces seguidas no cambia lo que se entrega.
+    pub async fn esperar_linea(&mut self) {
+        if !self.retenidas.is_empty() || self.adelantada.is_some() {
+            return;
+        }
+        // `recv` se puede cancelar; la linea solo se guarda cuando ya llego.
+        if let Some(e) = self.lineas.recv().await {
+            self.adelantada = Some(e);
+        }
     }
 
     pub fn stderr_reciente(&self) -> String {
@@ -332,6 +354,12 @@ impl Proceso {
     /// Guarda una línea sacada del canal si cabe en los topes de líneas y de
     /// bytes; si no, la descarta. Sus permisos se liberan en ambos casos.
     fn retener(&mut self, e: Entrada) {
+        // La linea adelantada es anterior a cualquiera que llegue ahora: pasa
+        // delante para conservar el orden.
+        if let Some(a) = self.adelantada.take() {
+            self.retenidas_coste += a.coste;
+            self.retenidas.push_back((a.linea, a.coste));
+        }
         if self.retenidas.len() < self.capacidad_lineas
             && self.retenidas_coste + e.coste <= self.presupuesto
         {

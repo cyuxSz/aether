@@ -118,12 +118,12 @@ impl MotorConversacion for MotorGuion {
         })
     }
 
-    fn resolver_aprobacion(
+    async fn resolver_aprobacion(
         &mut self,
         _aprobacion: AprobacionId,
         _decision: DecisionAgente,
-    ) -> impl Future<Output = Result<(), ErrorMotor>> {
-        async { Ok(()) }
+    ) -> Result<(), ErrorMotor> {
+        Ok(())
     }
 
     fn interrumpir_turno(&mut self) -> impl Future<Output = Result<(), ErrorMotor>> {

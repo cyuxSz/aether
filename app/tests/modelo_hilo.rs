@@ -19,7 +19,7 @@ use aether_core::almacen::Almacen;
 use aether_core::dominio::{EstadoHilo, EstadoTurno, Hilo, Instante, Proyecto, Rol};
 use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
 use aether_core::orquestador::Comando;
-use aether_motor::{ErrorMotor, EventoMotor};
+use aether_motor::{Avance, ErrorMotor, EventoMotor};
 use aether_proveedores::acp::AgenteAcp;
 use aether_proveedores::agente::{
     ConfigAgente, DecisionAgente, EventoAgente, OpcionesAprobacion, RazonFinTurno,
@@ -618,6 +618,8 @@ struct Registro {
 
 struct MotorFalso {
     eventos: mpsc::UnboundedReceiver<EventoMotor>,
+    /// Salida ya recibida y pendiente de procesar; `Some(None)` es el fin.
+    lista: Option<Option<EventoMotor>>,
     registro: Arc<Mutex<Registro>>,
     activo: bool,
 }
@@ -632,12 +634,20 @@ impl MotorConversacion for MotorFalso {
         async { Ok(()) }
     }
 
-    async fn siguiente_evento(&mut self) -> Result<Option<EventoMotor>, ErrorMotor> {
-        let ev = self.eventos.recv().await;
+    async fn esperar_salida(&mut self) {
+        if self.lista.is_none() {
+            self.lista = Some(self.eventos.recv().await);
+        }
+    }
+
+    async fn procesar_salida(&mut self) -> Result<Avance, ErrorMotor> {
+        let Some(ev) = self.lista.take() else {
+            return Ok(Avance::SinEvento);
+        };
         if matches!(ev, Some(EventoMotor::TurnoFinalizado { .. })) {
             self.activo = false;
         }
-        Ok(ev)
+        Ok(ev.map_or(Avance::Fin, Avance::Evento))
     }
 
     fn resolver_aprobacion(
@@ -693,6 +703,7 @@ impl FabricaMotor for FabricaFalsa {
                 eventos.ok_or_else(|| ErrorMotor::EstadoInvalido("segundo inicio".into()))?;
             Ok(MotorFalso {
                 eventos,
+                lista: None,
                 registro,
                 activo: false,
             })

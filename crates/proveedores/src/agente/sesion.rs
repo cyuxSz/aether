@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use aether_procesos::Terminacion;
 
 use crate::acp::{self, ConfigAcp, ErrorAcp, EventoAcp, IdRpc, OpcionPermiso, SesionAcp};
-use crate::claude::{self, ConfigClaude, ErrorClaude, EventoClaude, SesionClaude};
+use crate::claude::{self, ConfigClaude, ErrorClaude, SesionClaude};
 use crate::{Capacidades, EstadoEnvio, ModoEnvio};
 
 use super::ErrorAgente;
@@ -41,6 +41,17 @@ impl From<ConfigAcp> for ConfigAgente {
     fn from(config: ConfigAcp) -> Self {
         Self::Acp(config)
     }
+}
+
+/// Resultado de [`SesionAgente::paso`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PasoAgente {
+    /// Evento listo para entregar.
+    Evento(EventoAgente),
+    /// Se proceso una linea que no produjo eventos.
+    SinEvento,
+    /// El agente cerro su salida.
+    Fin,
 }
 
 /// Sesión activa de un agente unificado con despacho estático por enum.
@@ -118,31 +129,64 @@ impl SesionAgente {
 
     /// Lee y traduce el siguiente evento normalizado (`None` al llegar EOF).
     pub async fn siguiente_evento(&mut self) -> Result<Option<EventoAgente>, ErrorAgente> {
+        loop {
+            self.esperar_evento().await;
+            match self.paso().await? {
+                PasoAgente::Evento(ev) => return Ok(Some(ev)),
+                PasoAgente::Fin => return Ok(None),
+                PasoAgente::SinEvento => {}
+            }
+        }
+    }
+
+    /// Espera hasta que [`Self::paso`] pueda avanzar sin esperar salida nueva
+    /// del agente. No consume nada y se puede cancelar sin perder eventos.
+    pub async fn esperar_evento(&mut self) {
+        match &mut self.interno {
+            SesionInterna::Claude {
+                sesion, pendientes, ..
+            } => {
+                if pendientes.is_empty() {
+                    sesion.esperar_evento().await;
+                }
+            }
+            SesionInterna::Acp {
+                sesion, pendientes, ..
+            } => {
+                if pendientes.is_empty() {
+                    sesion.esperar_evento().await;
+                }
+            }
+        }
+    }
+
+    /// Entrega un evento ya traducido o procesa como mucho una linea del
+    /// agente. Tras [`Self::esperar_evento`] no espera salida nueva; solo puede
+    /// esperar escrituras al agente.
+    pub async fn paso(&mut self) -> Result<PasoAgente, ErrorAgente> {
         match &mut self.interno {
             SesionInterna::Claude {
                 sesion,
                 traductor,
                 pendientes,
-            } => loop {
+            } => {
                 if let Some(ev) = pendientes.pop_front() {
-                    return Ok(Some(ev));
+                    return Ok(PasoAgente::Evento(ev));
                 }
                 let Some(evento) = sesion.siguiente_evento().await? else {
                     traductor.reiniciar();
-                    return Ok(None);
+                    return Ok(PasoAgente::Fin);
                 };
-                if matches!(evento, EventoClaude::Resultado(_)) {
-                    // El traductor reinicia su estado por turno al traducir el resultado.
-                }
+                // El traductor reinicia su estado por turno al traducir el resultado.
                 pendientes.extend(traductor.traducir(evento));
-            },
+            }
             SesionInterna::Acp {
                 sesion,
                 pendientes,
                 aprobaciones,
-            } => loop {
+            } => {
                 if let Some(ev) = pendientes.pop_front() {
-                    return Ok(Some(ev));
+                    return Ok(PasoAgente::Evento(ev));
                 }
                 let antes = sesion.aprobaciones_pendientes();
                 let leido = sesion.siguiente_evento().await;
@@ -152,7 +196,7 @@ impl SesionAgente {
                 }
                 let Some(evento) = leido? else {
                     aprobaciones.clear();
-                    return Ok(None);
+                    return Ok(PasoAgente::Fin);
                 };
                 match &evento {
                     EventoAcp::SolicitudPermiso(sol)
@@ -164,8 +208,16 @@ impl SesionAgente {
                     _ => {}
                 }
                 pendientes.extend(traducir_acp(evento));
-            },
+            }
         }
+        let pendientes = match &mut self.interno {
+            SesionInterna::Claude { pendientes, .. } | SesionInterna::Acp { pendientes, .. } => {
+                pendientes
+            }
+        };
+        Ok(pendientes
+            .pop_front()
+            .map_or(PasoAgente::SinEvento, PasoAgente::Evento))
     }
 
     /// Responde a una solicitud de aprobación pendiente identificada por `id`.

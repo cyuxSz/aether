@@ -241,6 +241,16 @@ impl SesionClaude {
         Ok(EstadoEnvio::Enviado)
     }
 
+    /// Espera hasta que `siguiente_evento` tenga algo que leer sin esperar
+    /// salida nueva del agente. No consume nada y se puede cancelar sin perder
+    /// eventos.
+    pub async fn esperar_evento(&mut self) {
+        if self.error_pendiente.is_some() {
+            return;
+        }
+        self.proceso.esperar_linea().await;
+    }
+
     /// Lee y decodifica el siguiente evento del subproceso (`None` al llegar EOF).
     ///
     /// Una línea descartada por exceder el tope de tamaño se informa como
