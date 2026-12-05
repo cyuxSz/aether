@@ -311,7 +311,9 @@ impl SesionClaude {
                     };
                     let respuesta =
                         codificar_respuesta_aprobacion(&sol.request_id, &decision, None)?;
-                    self.proceso.escribir_json(&respuesta).await?;
+                    // Best effort: si la escritura falla, el error que importa sigue
+                    // siendo el exceso de solicitudes.
+                    let _ = self.proceso.escribir_json(&respuesta).await;
                     return Err(ErrorClaude::DemasiadasAprobaciones {
                         maximo: MAX_APROBACIONES_PENDIENTES,
                     });
