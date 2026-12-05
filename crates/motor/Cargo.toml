@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 aether-core = { path = "../core" }
+aether-git = { path = "../git" }
 aether-procesos = { path = "../procesos" }
 aether-proveedores = { path = "../proveedores" }
 thiserror = { workspace = true }

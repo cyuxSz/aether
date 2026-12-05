@@ -55,6 +55,7 @@ name = "aether-motor"
 version = "0.1.0"
 dependencies = [
  "aether-core",
+ "aether-git",
  "aether-procesos",
  "aether-proveedores",
  "serde_json",
