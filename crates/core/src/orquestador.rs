@@ -163,6 +163,10 @@ pub enum ErrorDecision {
     CheckpointInvalido { campo: &'static str },
     #[error("el campo `{campo}` del worktree no es valido")]
     WorktreeInvalido { campo: &'static str },
+    #[error("la ruta de worktree `{0}` ya esta asignada a otro hilo")]
+    WorktreeRutaEnUso(String),
+    #[error("la rama `{0}` ya esta asignada a otro hilo")]
+    WorktreeRamaEnUso(String),
 }
 
 /// Contadores de entidades retenidas en memoria dentro de `Estado`.
@@ -192,6 +196,10 @@ pub struct Estado {
     aprobaciones: BTreeMap<AprobacionId, Aprobacion>,
     /// Hilos que ya tienen worktree asignado (solo ids).
     hilos_con_worktree: BTreeSet<HiloId>,
+    /// Rutas de worktree ya asignadas (normalizadas).
+    rutas_asignadas: BTreeSet<String>,
+    /// Ramas ya asignadas.
+    ramas_asignadas: BTreeSet<String>,
     /// Turnos activos que ya tienen checkpoint registrado (solo ids).
     turnos_con_checkpoint: BTreeSet<TurnoId>,
 }
@@ -253,7 +261,7 @@ impl Estado {
         hilos: Vec<Hilo>,
         turnos: Vec<Turno>,
         aprobaciones: Vec<Aprobacion>,
-        hilos_con_worktree: Vec<HiloId>,
+        worktrees: Vec<WorktreeHilo>,
         turnos_con_checkpoint: Vec<TurnoId>,
     ) -> Self {
         let turnos: BTreeMap<TurnoId, Turno> = turnos
@@ -274,7 +282,9 @@ impl Estado {
                 .filter(|x| x.estado == EstadoAprobacion::Pendiente)
                 .map(|x| (x.id, x))
                 .collect(),
-            hilos_con_worktree: hilos_con_worktree.into_iter().collect(),
+            hilos_con_worktree: worktrees.iter().map(|w| w.hilo).collect(),
+            rutas_asignadas: worktrees.iter().map(|w| clave_ruta(&w.ruta)).collect(),
+            ramas_asignadas: worktrees.iter().map(|w| w.rama.clone()).collect(),
             turnos_con_checkpoint,
         }
     }
@@ -295,7 +305,7 @@ fn referencia_esperada(hilo: HiloId, numero: u32) -> String {
 /// Ruta absoluta formada solo por componentes normales (sin `.` ni `..`) y
 /// sin caracteres de control.
 fn ruta_worktree_valida(ruta: &str) -> bool {
-    use std::path::{Component, Path};
+    use std::path::{Component, Path, Prefix};
     if ruta.chars().any(char::is_control)
         || ruta
             .split(['/', '\\'])
@@ -303,12 +313,31 @@ fn ruta_worktree_valida(ruta: &str) -> bool {
     {
         return false;
     }
-    let mut componentes = Path::new(ruta).components();
-    let raiz = matches!(
-        componentes.next(),
-        Some(Component::RootDir | Component::Prefix(_))
-    );
-    raiz && componentes.all(|c| matches!(c, Component::Normal(_) | Component::RootDir))
+    let path = Path::new(ruta);
+    if !path.is_absolute() || !path.has_root() {
+        return false;
+    }
+    let mut componentes = path.components();
+    let inicio = match componentes.next() {
+        Some(Component::RootDir) => true,
+        // Solo unidades con letra; se rechazan UNC, dispositivos y otros verbatim.
+        Some(Component::Prefix(p)) => {
+            matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        _ => false,
+    };
+    inicio && componentes.all(|c| matches!(c, Component::Normal(_) | Component::RootDir))
+}
+
+/// Clave de comparacion de rutas: sin separador final y, en Windows, sin
+/// distinguir mayusculas ni el tipo de separador.
+fn clave_ruta(ruta: &str) -> String {
+    let t = ruta.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        t.replace('/', "\\").to_lowercase()
+    } else {
+        t.to_string()
+    }
 }
 
 /// Nombre de rama aceptable como referencia de git.
@@ -317,6 +346,7 @@ fn rama_valida(rama: &str) -> bool {
         && !rama.starts_with(['-', '/', '.'])
         && !rama.ends_with(['/', '.'])
         && !rama.ends_with(".lock")
+        && rama != "HEAD"
         && !rama.contains("..")
         && !rama.contains("@{")
         && !rama.contains("//")
@@ -324,9 +354,9 @@ fn rama_valida(rama: &str) -> bool {
         && !rama
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
-        && rama
-            .split('/')
-            .all(|parte| !parte.starts_with('.') && !parte.ends_with(".lock"))
+        && rama.split('/').all(|parte| {
+            !parte.starts_with('.') && !parte.ends_with('.') && !parte.ends_with(".lock")
+        })
 }
 
 /// Hash de commit: hexadecimal de 40 (SHA-1) o 64 (SHA-256) caracteres.
@@ -582,6 +612,12 @@ pub fn decidir_con_historico(
             if estado.hilos_con_worktree.contains(hilo) {
                 return Err(E::WorktreeYaAsignado(*hilo));
             }
+            if estado.rutas_asignadas.contains(&clave_ruta(ruta)) {
+                return Err(E::WorktreeRutaEnUso(ruta.clone()));
+            }
+            if estado.ramas_asignadas.contains(rama) {
+                return Err(E::WorktreeRamaEnUso(rama.clone()));
+            }
             Ok(vec![Evento::WorktreeAsignado {
                 worktree: WorktreeHilo {
                     hilo: *hilo,
@@ -690,6 +726,8 @@ pub fn aplicar(estado: &mut Estado, evento: &Evento) {
         }
         Evento::WorktreeAsignado { worktree } => {
             estado.hilos_con_worktree.insert(worktree.hilo);
+            estado.rutas_asignadas.insert(clave_ruta(&worktree.ruta));
+            estado.ramas_asignadas.insert(worktree.rama.clone());
         }
         Evento::CheckpointRegistrado { checkpoint } => {
             if estado.turnos.contains_key(&checkpoint.turno) {

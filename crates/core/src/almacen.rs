@@ -87,7 +87,8 @@ const ESQUEMA_V2: &str = "
 CREATE TABLE worktrees_hilo (
     hilo TEXT PRIMARY KEY REFERENCES hilos(id),
     ruta TEXT NOT NULL,
-    rama TEXT NOT NULL
+    rama TEXT NOT NULL UNIQUE,
+    UNIQUE (ruta)
 );
 CREATE TABLE checkpoints_turno (
     turno TEXT PRIMARY KEY REFERENCES turnos(id),
@@ -744,13 +745,25 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .map(aprobacion_desde_fila)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut stmt = conn.prepare("SELECT hilo FROM worktrees_hilo")?;
-    let hilos_con_worktree = stmt
-        .query_map([], |f| f.get::<_, String>(0))?
+    let mut stmt = conn.prepare("SELECT hilo, ruta, rama FROM worktrees_hilo")?;
+    let worktrees = stmt
+        .query_map([], |f| {
+            Ok((
+                f.get::<_, String>(0)?,
+                f.get::<_, String>(1)?,
+                f.get::<_, String>(2)?,
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .map(|h| parsear::<HiloId>(h))
-        .collect::<Result<Vec<_>, _>>()?;
+        .into_iter()
+        .map(|(h, ruta, rama)| {
+            Ok(WorktreeHilo {
+                hilo: parsear::<HiloId>(&h)?,
+                ruta,
+                rama,
+            })
+        })
+        .collect::<Result<Vec<_>, ErrorAlmacen>>()?;
 
     // Solo los checkpoints de turnos activos: los demas no se consultan al decidir.
     let mut stmt = conn.prepare(
@@ -776,7 +789,7 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         hilos,
         turnos,
         aprobaciones,
-        hilos_con_worktree,
+        worktrees,
         turnos_con_checkpoint,
     ))
 }

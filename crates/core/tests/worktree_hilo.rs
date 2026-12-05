@@ -12,7 +12,14 @@ use aether_core::orquestador::{Comando, ErrorDecision, Estado, Evento, aplicar, 
 const T0: Instante = Instante(1_700_000_000_000);
 const T1: Instante = Instante(1_700_000_001_000);
 
+#[cfg(windows)]
+const RUTA_WT: &str = r"C:\datos\aether\worktrees\hilo-1";
+#[cfg(not(windows))]
 const RUTA_WT: &str = "/datos/aether/worktrees/hilo-1";
+#[cfg(windows)]
+const RUTA_OTRA: &str = r"C:\datos\aether\worktrees\otro";
+#[cfg(not(windows))]
+const RUTA_OTRA: &str = "/datos/aether/worktrees/otro";
 const RAMA_WT: &str = "aether/hilo-1";
 const COMMIT_A: &str = "0123456789abcdef0123456789abcdef01234567";
 const COMMIT_B: &str = "89abcdef0123456789abcdef0123456789abcdef";
@@ -346,7 +353,16 @@ fn asignar_worktree_con_ruta_o_rama_peligrosa_se_rechaza() {
         "/datos/../etc",
         "/datos/./wt",
         "/datos/wt\u{0}x",
+        "C:wt",
+        r"\\srv\x\wt",
+        r"\\.\COM1\wt",
     ];
+    #[cfg(windows)]
+    let rutas = {
+        let mut v = rutas.to_vec();
+        v.extend([r"\\?\UNC\srv\x\wt", r"\datos\wt", "/datos/wt"]);
+        v
+    };
     for ruta in rutas {
         let e = decision(almacen.ejecutar(
             Comando::AsignarWorktree {
@@ -380,6 +396,10 @@ fn asignar_worktree_con_ruta_o_rama_peligrosa_se_rechaza() {
         "/rama",
         "a//b",
         "a/.oculta",
+        "HEAD",
+        "rama.",
+        "a./b",
+        "a/b.",
     ];
     for rama in ramas {
         let e = decision(almacen.ejecutar(
@@ -409,7 +429,7 @@ fn segundo_worktree_para_el_mismo_hilo_se_rechaza_y_conserva_el_primero() {
     let antes = almacen.eventos_desde(0).unwrap().len();
     let otro = Comando::AsignarWorktree {
         hilo,
-        ruta: "/datos/aether/worktrees/otro".into(),
+        ruta: RUTA_OTRA.into(),
         rama: "aether/otro".into(),
     };
     let e = decision(almacen.ejecutar(otro.clone(), T1));
@@ -420,6 +440,84 @@ fn segundo_worktree_para_el_mismo_hilo_se_rechaza_y_conserva_el_primero() {
     let e = decision(almacen.ejecutar(otro, T1));
     assert_eq!(e, ErrorDecision::WorktreeYaAsignado(hilo));
     assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    assert_eq!(
+        almacen.worktree_de_hilo(hilo).unwrap().unwrap().ruta,
+        RUTA_WT
+    );
+}
+
+#[test]
+fn dos_hilos_no_comparten_ruta_ni_rama() {
+    let bd = BdTemporal::nueva("unico");
+    let mut almacen = Almacen::abrir(&bd.0).unwrap();
+    let (_, hilo1) = crear_proyecto_y_hilo(&mut almacen);
+    let (_, hilo2) = crear_proyecto_y_hilo(&mut almacen);
+    almacen.ejecutar(asignar(hilo1), T1).unwrap();
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let misma_ruta = Comando::AsignarWorktree {
+        hilo: hilo2,
+        ruta: RUTA_WT.into(),
+        rama: "aether/otro".into(),
+    };
+    let misma_rama = Comando::AsignarWorktree {
+        hilo: hilo2,
+        ruta: RUTA_OTRA.into(),
+        rama: RAMA_WT.into(),
+    };
+    for _ in 0..2 {
+        let e = decision(almacen.ejecutar(misma_ruta.clone(), T1));
+        assert_eq!(e, ErrorDecision::WorktreeRutaEnUso(RUTA_WT.into()));
+        let e = decision(almacen.ejecutar(misma_rama.clone(), T1));
+        assert_eq!(e, ErrorDecision::WorktreeRamaEnUso(RAMA_WT.into()));
+        // Tambien tras reabrir (el estado se reconstruye desde SQLite).
+        drop(almacen);
+        almacen = Almacen::abrir(&bd.0).unwrap();
+    }
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    assert_eq!(almacen.worktree_de_hilo(hilo2).unwrap(), None);
+    // Valores distintos si se aceptan.
+    almacen
+        .ejecutar(
+            Comando::AsignarWorktree {
+                hilo: hilo2,
+                ruta: RUTA_OTRA.into(),
+                rama: "aether/otro".into(),
+            },
+            T1,
+        )
+        .unwrap();
+}
+
+#[test]
+fn indice_unico_del_esquema_rechaza_ruta_o_rama_repetida() {
+    let bd = BdTemporal::nueva("indice");
+    let mut almacen = Almacen::abrir(&bd.0).unwrap();
+    let (_, hilo1) = crear_proyecto_y_hilo(&mut almacen);
+    let (_, hilo2) = crear_proyecto_y_hilo(&mut almacen);
+    almacen.ejecutar(asignar(hilo1), T1).unwrap();
+    drop(almacen);
+    let conn = rusqlite::Connection::open(&bd.0).unwrap();
+    let r = conn.execute(
+        "INSERT INTO worktrees_hilo (hilo, ruta, rama) VALUES (?1, ?2, 'x')",
+        [hilo2.to_string(), RUTA_WT.to_string()],
+    );
+    assert!(r.is_err());
+    let r = conn.execute(
+        "INSERT INTO worktrees_hilo (hilo, ruta, rama) VALUES (?1, ?2, ?3)",
+        [
+            hilo2.to_string(),
+            RUTA_OTRA.to_string(),
+            RAMA_WT.to_string(),
+        ],
+    );
+    assert!(r.is_err());
+}
+
+#[test]
+fn ruta_absoluta_de_la_plataforma_se_acepta() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    almacen.ejecutar(asignar(hilo), T1).unwrap();
     assert_eq!(
         almacen.worktree_de_hilo(hilo).unwrap().unwrap().ruta,
         RUTA_WT
