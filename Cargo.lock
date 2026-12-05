@@ -25,7 +25,10 @@ name = "aether"
 version = "0.1.0"
 dependencies = [
  "aether-core",
+ "aether-motor",
+ "aether-proveedores",
  "gpui",
+ "tokio",
 ]
 
 [[package]]
