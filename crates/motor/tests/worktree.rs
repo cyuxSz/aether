@@ -277,6 +277,7 @@ fn contar_mensajes_y_turnos(almacen: &Arc<Mutex<Almacen>>, hilo: HiloId) -> (usi
 fn opciones(base: &Path) -> OpcionesWorktree {
     OpcionesWorktree {
         directorio_base: base.to_path_buf(),
+        proyecto_de_confianza: false,
     }
 }
 
