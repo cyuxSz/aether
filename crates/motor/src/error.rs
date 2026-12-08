@@ -22,6 +22,9 @@ pub enum ErrorMotor {
     /// Error de una operación git del modo worktree.
     #[error("error de git: {0}")]
     Git(#[from] aether_git::GitError),
+    /// Falló la preparación del worktree recién creado del hilo.
+    #[error("error en la preparación del worktree: {0}")]
+    Preparacion(#[from] crate::preparacion::ErrorPreparacion),
     /// La operación falló y, además, no se pudo deshacer lo que ya había hecho en git.
     #[error("{error}; además falló la limpieza: {limpieza}")]
     LimpiezaFallida {

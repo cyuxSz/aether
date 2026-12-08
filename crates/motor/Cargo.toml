@@ -13,9 +13,10 @@ aether-core = { path = "../core" }
 aether-git = { path = "../git" }
 aether-procesos = { path = "../procesos" }
 aether-proveedores = { path = "../proveedores" }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }

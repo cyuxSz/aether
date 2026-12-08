@@ -18,6 +18,7 @@ use aether_proveedores::agente::{
 };
 
 use crate::error::ErrorMotor;
+use crate::preparacion::{ResultadoPreparacion, preparar_worktree};
 
 /// Plazo de inactividad más corto admitido antes de cerrar el subproceso.
 ///
@@ -98,6 +99,18 @@ fn error_sin_subproceso(sesion: &EstadoSesion) -> ErrorMotor {
 pub struct OpcionesWorktree {
     /// Carpeta absoluta donde se crean los worktrees de los hilos (fuera del repo).
     pub directorio_base: PathBuf,
+    /// Si es `true`, al crear el worktree de un hilo se ejecuta la preparación
+    /// declarada en `.aether/setup.json` (copias y comandos). Con `false` no se
+    /// lee ni se ejecuta nada.
+    pub proyecto_de_confianza: bool,
+}
+
+/// Preparación pendiente de un worktree recién creado por este motor.
+struct PreparacionPendiente {
+    /// Raíz del checkout del usuario (origen de las copias).
+    raiz_checkout: PathBuf,
+    /// Raíz del worktree nuevo.
+    raiz_worktree: PathBuf,
 }
 
 /// Estado del modo worktree de un motor.
@@ -108,6 +121,12 @@ struct ModoWorktree {
     /// Directorio de trabajo del agente, una vez resuelto. Si está resuelto y
     /// no hay worktree, el proyecto no es un repo git.
     dir_trabajo: Option<PathBuf>,
+    proyecto_de_confianza: bool,
+    /// Preparación por ejecutar; solo existe tras crear el worktree y se
+    /// consume al primer intento.
+    preparacion_pendiente: Option<PreparacionPendiente>,
+    /// Resultado de la preparación completada por este motor.
+    preparacion: Option<ResultadoPreparacion>,
 }
 
 /// Forma en que se cierra un turno en el almacén.
@@ -609,6 +628,9 @@ impl MotorHilo {
                 directorio_base: opciones.directorio_base,
                 worktree: None,
                 dir_trabajo: None,
+                proyecto_de_confianza: opciones.proyecto_de_confianza,
+                preparacion_pendiente: None,
+                preparacion: None,
             }),
         ))
     }
@@ -634,6 +656,9 @@ impl MotorHilo {
                 directorio_base: opciones.directorio_base,
                 worktree,
                 dir_trabajo: None,
+                proyecto_de_confianza: opciones.proyecto_de_confianza,
+                preparacion_pendiente: None,
+                preparacion: None,
             }),
         ))
     }
@@ -730,6 +755,7 @@ impl MotorHilo {
         let hilo = self.hilo;
         self.validar_envio(&contenido)?;
         self.resolver_directorio()?;
+        self.ejecutar_preparacion().await?;
         let lanzar = match &self.sesion {
             EstadoSesion::Activa(_) => None,
             EstadoSesion::SinIniciar => Some(self.config_base.clone().ok_or_else(|| {
@@ -803,6 +829,26 @@ impl MotorHilo {
         self.enviar_a_sesion(turno, contenido).await
     }
 
+    /// Ejecuta la preparación pendiente del worktree recién creado, si la hay.
+    ///
+    /// Se consume antes de ejecutarse: si falla no se reintenta y el worktree
+    /// queda creado. No retiene el lock del almacén.
+    async fn ejecutar_preparacion(&mut self) -> Result<(), ErrorMotor> {
+        let Some(pendiente) = self
+            .modo_worktree
+            .as_mut()
+            .and_then(|m| m.preparacion_pendiente.take())
+        else {
+            return Ok(());
+        };
+        let resultado =
+            preparar_worktree(&pendiente.raiz_checkout, &pendiente.raiz_worktree).await?;
+        if let Some(modo) = self.modo_worktree.as_mut() {
+            modo.preparacion = resultado;
+        }
+        Ok(())
+    }
+
     /// Valida sin mutar que el mensaje pueda enviarse ahora.
     fn validar_envio(&self, contenido: &str) -> Result<(), ErrorMotor> {
         let hilo = self.hilo;
@@ -853,6 +899,7 @@ impl MotorHilo {
                 .ok_or(ErrorDecision::ProyectoNoExiste(h.proyecto))?;
             Ok(PathBuf::from(&p.ruta))
         })?;
+        let mut pendiente = None;
         let (worktree, dir_trabajo) = match &modo.worktree {
             Some(wt) => {
                 let repo = Repo::abrir(&ruta_proyecto)?;
@@ -868,7 +915,16 @@ impl MotorHilo {
                 Err(e) => return Err(e.into()),
                 Ok(repo) => {
                     let base = modo.directorio_base.clone();
-                    let (wt, dir) = self.crear_o_adoptar_worktree(&repo, &ruta_proyecto, &base)?;
+                    let confianza = modo.proyecto_de_confianza;
+                    let (wt, dir, raiz_checkout) =
+                        self.crear_o_adoptar_worktree(&repo, &ruta_proyecto, &base)?;
+                    // Solo un worktree creado aquí (no adoptado) se prepara.
+                    if confianza && let Some(raiz_checkout) = raiz_checkout {
+                        pendiente = Some(PreparacionPendiente {
+                            raiz_checkout,
+                            raiz_worktree: PathBuf::from(&wt.ruta),
+                        });
+                    }
                     (Some(wt), dir)
                 }
             },
@@ -879,18 +935,20 @@ impl MotorHilo {
         if let Some(modo) = self.modo_worktree.as_mut() {
             modo.worktree = worktree;
             modo.dir_trabajo = Some(dir_trabajo);
+            modo.preparacion_pendiente = pendiente;
         }
         Ok(())
     }
 
     /// Crea (o adopta si git ya lo tiene) el worktree canónico del hilo y lo
-    /// persiste. Devuelve el worktree y el directorio de trabajo del agente.
+    /// persiste. Devuelve el worktree, el directorio de trabajo del agente y,
+    /// solo si este motor creó el worktree, la raíz del checkout del repo.
     fn crear_o_adoptar_worktree(
         &self,
         repo: &Repo,
         ruta_proyecto: &Path,
         base: &Path,
-    ) -> Result<(WorktreeHilo, PathBuf), ErrorMotor> {
+    ) -> Result<(WorktreeHilo, PathBuf, Option<PathBuf>), ErrorMotor> {
         let hilo = self.hilo;
         let (raiz, rel) = subcarpeta_del_proyecto(repo, ruta_proyecto)?;
         let base = preparar_directorio_base(base, &raiz)?;
@@ -936,7 +994,7 @@ impl MotorHilo {
                     && misma_ruta(Path::new(&wt.ruta), &ruta)
                     && wt.rama == rama
                 {
-                    return Ok((wt, ruta.join(rel)));
+                    return Ok((wt, ruta.join(rel), None));
                 }
             }
             if existente {
@@ -952,6 +1010,7 @@ impl MotorHilo {
                 rama,
             },
             dir_trabajo,
+            (!existente).then_some(raiz),
         ))
     }
 
@@ -1410,6 +1469,14 @@ impl MotorHilo {
     /// proyecto no es un repo git.
     pub fn worktree(&self) -> Option<&WorktreeHilo> {
         self.modo_worktree.as_ref()?.worktree.as_ref()
+    }
+
+    /// Resultado de la preparación del worktree ejecutada con éxito por este
+    /// motor; `None` si no se ejecutó (proyecto sin confianza, sin archivo de
+    /// preparación, worktree reutilizado o adoptado, proyecto sin git o modo
+    /// normal).
+    pub fn preparacion(&self) -> Option<&ResultadoPreparacion> {
+        self.modo_worktree.as_ref()?.preparacion.as_ref()
     }
 
     /// Indica si el subproceso del agente está en marcha (no pausado por
