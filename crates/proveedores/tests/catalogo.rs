@@ -558,8 +558,26 @@ fn el_path_tiene_prioridad_sobre_las_ubicaciones_conocidas() {
 
 #[test]
 fn ignora_bases_relativas() {
+    // El directorio de trabajo de los tests de integración es la raíz del crate.
+    let dir = tempfile::Builder::new()
+        .prefix(".bases-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let bin = dir.path().join("agy").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    instalar(&bin, "agy");
+    let relativa = PathBuf::from(dir.path().file_name().unwrap());
+    assert!(relativa.is_relative());
+    assert!(
+        relativa
+            .join("agy")
+            .join("bin")
+            .join(format!("agy{EXE}"))
+            .exists(),
+        "la base relativa debía resolverse desde el cwd"
+    );
     let mut ent = entorno(Vec::new());
-    ent.bases = vec![("LOCALAPPDATA".to_owned(), PathBuf::from("relativa"))];
+    ent.bases = vec![("LOCALAPPDATA".to_owned(), relativa)];
     assert!(detectar(&integrado(), &ent).is_empty());
 }
 
