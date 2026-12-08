@@ -216,7 +216,9 @@ fn leer_comando(i: usize, v: &Value) -> Result<ComandoPreparacion, ErrorPreparac
 }
 
 /// El programa es un nombre sin separadores (se busca en el PATH) o una ruta
-/// absoluta; nunca una ruta relativa al repo.
+/// absoluta; nunca una ruta relativa al repo. En Windows la ruta absoluta debe
+/// ser de unidad (`C:\...`): se rechazan las relativas a unidad (`C:setup.exe`),
+/// las UNC (`\\servidor\...`) y las de dispositivo o verbatim (`\\?\`, `\\.\`).
 fn validar_programa(programa: &str, donde: &str) -> Result<(), ErrorPreparacion> {
     if programa.is_empty() || programa.contains('\0') {
         return Err(invalida(format!(
@@ -224,12 +226,28 @@ fn validar_programa(programa: &str, donde: &str) -> Result<(), ErrorPreparacion>
         )));
     }
     let con_separador = programa.contains('/') || programa.contains('\\');
-    if con_separador && !Path::new(programa).is_absolute() {
+    let valido = if con_separador {
+        Path::new(programa).is_absolute() && (!cfg!(windows) || ruta_de_unidad(programa))
+    } else {
+        !cfg!(windows) || !programa.contains(':')
+    };
+    if !valido {
         return Err(invalida(format!(
             "el programa `{programa}` de {donde} debe ser un nombre del PATH o una ruta absoluta"
         )));
     }
     Ok(())
+}
+
+/// `C:\resto` o `C:/resto` con una letra de unidad y sin más `:` (flujos
+/// alternos NTFS). Excluye UNC, `\\?\` y `\\.\`.
+fn ruta_de_unidad(programa: &str) -> bool {
+    let b = programa.as_bytes();
+    b.len() > 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+        && !programa[2..].contains(':')
 }
 
 fn leer_copiar(v: &Value) -> Result<Vec<String>, ErrorPreparacion> {
@@ -284,10 +302,31 @@ fn normalizar_ruta_copia(ruta: &str) -> Result<String, ErrorPreparacion> {
             ));
         }
     }
-    if componentes[0].eq_ignore_ascii_case(".git") {
-        return Err(rechazo("no puede estar dentro de `.git`"));
+    if componentes.iter().any(|c| es_nombre_git(c)) {
+        return Err(rechazo("no puede tocar `.git`"));
     }
     Ok(normal)
+}
+
+/// `.git` sin distinguir mayúsculas y, en Windows, los nombres cortos 8.3 que
+/// pueden apuntar a `.git` (`GIT~1`, ...).
+fn es_nombre_git(componente: &str) -> bool {
+    if componente.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    cfg!(windows)
+        && componente
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("git~"))
+}
+
+/// Indica si `ruta` (bajo `raiz`) pasa por un componente `.git`.
+fn pasa_por_git(ruta: &Path, raiz: &Path) -> bool {
+    ruta.strip_prefix(raiz).map_or(true, |resto| {
+        resto
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    })
 }
 
 // ---------- lectura del archivo ----------
@@ -384,6 +423,16 @@ fn error_copia(ruta: &str, motivo: impl Into<String>) -> ErrorPreparacion {
     }
 }
 
+/// Raíz canónica del checkout, contra la que se comprueba cada origen.
+fn raiz_canonica(raiz_checkout: &Path) -> Result<PathBuf, ErrorPreparacion> {
+    fs::canonicalize(raiz_checkout).map_err(|e| {
+        error_copia(
+            "",
+            format!("no se pudo resolver {}: {e}", raiz_checkout.display()),
+        )
+    })
+}
+
 /// Comprueba todas las copias antes de hacer ninguna. Devuelve las copias a
 /// hacer y las rutas omitidas.
 fn planear_copias(
@@ -391,12 +440,8 @@ fn planear_copias(
     raiz_checkout: &Path,
     raiz_worktree: &Path,
 ) -> Result<(Vec<CopiaPlaneada>, Vec<String>), ErrorPreparacion> {
-    let raiz_canonica = fs::canonicalize(raiz_checkout).map_err(|e| {
-        error_copia(
-            "",
-            format!("no se pudo resolver {}: {e}", raiz_checkout.display()),
-        )
-    })?;
+    let raiz_canonica = raiz_canonica(raiz_checkout)?;
+    let mut repo_worktree = None;
     let mut planeadas = Vec::new();
     let mut omitidos = Vec::new();
     for ruta in rutas {
@@ -427,6 +472,9 @@ fn planear_copias(
         if !canonica.starts_with(&raiz_canonica) {
             return Err(error_copia(ruta, "el origen queda fuera del repositorio"));
         }
+        if pasa_por_git(&canonica, &raiz_canonica) {
+            return Err(error_copia(ruta, "el origen está dentro de `.git`"));
+        }
         if !meta_origen.is_file() {
             return Err(error_copia(ruta, "el origen no es un archivo regular"));
         }
@@ -434,6 +482,27 @@ fn planear_copias(
             return Err(error_copia(
                 ruta,
                 format!("supera el tamaño máximo de {MAX_BYTES_ARCHIVO_COPIADO} bytes"),
+            ));
+        }
+        // Lo copiado entra en los checkpoints y en lo que se publica salvo que
+        // git lo ignore: solo se copian archivos ignorados en el worktree.
+        let repo = match &repo_worktree {
+            Some(r) => r,
+            None => repo_worktree.insert(aether_git::Repo::abrir(raiz_worktree).map_err(|e| {
+                error_copia(
+                    ruta,
+                    format!("no se pudo abrir el repositorio del worktree: {e}"),
+                )
+            })?),
+        };
+        let ignorada = repo
+            .esta_ignorada(Path::new(ruta))
+            .map_err(|e| error_copia(ruta, format!("no se pudo consultar .gitignore: {e}")))?;
+        if !ignorada {
+            return Err(error_copia(
+                ruta,
+                "git no lo ignora en el worktree y acabaría en los checkpoints y en lo \
+                 publicado; añádelo a .gitignore",
             ));
         }
         planeadas.push(CopiaPlaneada {
@@ -445,15 +514,108 @@ fn planear_copias(
     Ok((planeadas, omitidos))
 }
 
-/// Copia un archivo sin sobrescribir el destino y con el tope de tamaño.
-fn copiar_archivo(copia: &CopiaPlaneada) -> Result<(), ErrorPreparacion> {
+/// Abre el origen y comprueba con los metadatos del archivo abierto que es un
+/// archivo regular, que su ruta canónica sigue dentro de la raíz (fuera de
+/// `.git`) y que es el mismo archivo que hay en esa ruta canónica. Cierra la
+/// ventana entre la comprobación de `planear_copias` y la apertura.
+fn abrir_origen(
+    copia: &CopiaPlaneada,
+    raiz_canonica: &Path,
+) -> Result<(fs::File, fs::Metadata), ErrorPreparacion> {
     let ruta = copia.ruta.as_str();
+    let mut opciones = fs::OpenOptions::new();
+    opciones.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Abre el punto de reanálisis en lugar de seguirlo y no comparte el
+        // borrado: mientras está abierto no se puede renombrar ni reemplazar el
+        // archivo ni las carpetas que lo contienen.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        opciones
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let archivo = opciones
+        .open(&copia.origen)
+        .map_err(|e| error_copia(ruta, format!("no se pudo abrir el origen: {e}")))?;
+    let meta = archivo
+        .metadata()
+        .map_err(|e| error_copia(ruta, format!("no se pudo consultar el origen: {e}")))?;
+    if !meta.is_file() || es_enlace(&meta) {
+        return Err(error_copia(ruta, "el origen no es un archivo regular"));
+    }
+    let canonica = fs::canonicalize(&copia.origen)
+        .map_err(|e| error_copia(ruta, format!("no se pudo resolver el origen: {e}")))?;
+    if !canonica.starts_with(raiz_canonica) || pasa_por_git(&canonica, raiz_canonica) {
+        return Err(error_copia(ruta, "el origen queda fuera del repositorio"));
+    }
+    let meta_canonica = fs::metadata(&canonica)
+        .map_err(|e| error_copia(ruta, format!("no se pudo consultar el origen: {e}")))?;
+    if !mismo_archivo(&meta, &meta_canonica) {
+        return Err(error_copia(
+            ruta,
+            "el origen cambió mientras se comprobaba; no se copió",
+        ));
+    }
+    Ok((archivo, meta))
+}
+
+/// Indica si dos metadatos corresponden al mismo archivo.
+fn mismo_archivo(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(windows)]
+    {
+        // Sin identificador de archivo estable en std: se comparan atributos,
+        // fechas y tamaño. El archivo abierto no se puede mover (ver `abrir_origen`).
+        use std::os::windows::fs::MetadataExt;
+        a.file_attributes() == b.file_attributes()
+            && a.creation_time() == b.creation_time()
+            && a.last_write_time() == b.last_write_time()
+            && a.file_size() == b.file_size()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
+}
+
+/// Crea el destino sin sobrescribir. En Unix nace con 0600 y después recibe
+/// los permisos del origen (como mucho los del origen; 0600 si no se conocen).
+fn crear_destino(destino: &Path, meta_origen: Option<&fs::Metadata>) -> io::Result<fs::File> {
+    let mut opciones = fs::OpenOptions::new();
+    opciones.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opciones.mode(0o600);
+    }
+    let archivo = opciones.open(destino)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let modo = meta_origen.map_or(0o600, |m| m.permissions().mode() & 0o777);
+        archivo.set_permissions(fs::Permissions::from_mode(modo))?;
+    }
+    #[cfg(not(unix))]
+    let _ = meta_origen;
+    Ok(archivo)
+}
+
+/// Copia un archivo sin sobrescribir el destino y con el tope de tamaño.
+fn copiar_archivo(copia: &CopiaPlaneada, raiz_canonica: &Path) -> Result<(), ErrorPreparacion> {
+    let ruta = copia.ruta.as_str();
+    let (archivo_origen, meta_origen) = abrir_origen(copia, raiz_canonica)?;
     let mut datos = Vec::new();
-    fs::File::open(&copia.origen)
-        .and_then(|f| {
-            f.take(MAX_BYTES_ARCHIVO_COPIADO + 1)
-                .read_to_end(&mut datos)
-        })
+    archivo_origen
+        .take(MAX_BYTES_ARCHIVO_COPIADO + 1)
+        .read_to_end(&mut datos)
         .map_err(|e| error_copia(ruta, format!("no se pudo leer el origen: {e}")))?;
     if datos.len() as u64 > MAX_BYTES_ARCHIVO_COPIADO {
         return Err(error_copia(
@@ -465,10 +627,7 @@ fn copiar_archivo(copia: &CopiaPlaneada) -> Result<(), ErrorPreparacion> {
         fs::create_dir_all(padre)
             .map_err(|e| error_copia(ruta, format!("no se pudo crear la carpeta: {e}")))?;
     }
-    let mut archivo = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&copia.destino)
+    let mut archivo = crear_destino(&copia.destino, Some(&meta_origen))
         .map_err(|e| error_copia(ruta, format!("no se pudo crear el destino: {e}")))?;
     archivo
         .write_all(&datos)
@@ -581,12 +740,13 @@ pub(crate) async fn preparar_worktree(
         return Ok(None);
     };
     let (planeadas, omitidos) = planear_copias(&config.copiar, raiz_checkout, raiz_worktree)?;
+    let raiz_canonica = raiz_canonica(raiz_checkout)?;
     let mut resultado = ResultadoPreparacion {
         omitidos,
         ..ResultadoPreparacion::default()
     };
     for copia in &planeadas {
-        copiar_archivo(copia)?;
+        copiar_archivo(copia, &raiz_canonica)?;
         resultado.copiados.push(copia.ruta.clone());
     }
     for comando in &config.comandos {

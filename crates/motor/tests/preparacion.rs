@@ -197,6 +197,15 @@ fn escribir_preparacion(raiz: &Path, p: &Value) {
     fs::write(ruta, serde_json::to_string_pretty(p).expect("serializar")).expect("escribir");
 }
 
+/// Añade `rutas` a `.gitignore` y lo confirma, para que el worktree lo herede.
+fn ignorar(repo: &Path, rutas: &[&str]) {
+    let mut texto = rutas.join("\n");
+    texto.push('\n');
+    fs::write(repo.join(".gitignore"), texto).expect("escribir .gitignore");
+    git(repo, &["add", ".gitignore"]);
+    git(repo, &["commit", "-q", "-m", "ignorar"]);
+}
+
 fn cantidad_worktrees(repo: &Path) -> usize {
     git(repo, &["worktree", "list", "--porcelain"])
         .lines()
@@ -352,6 +361,7 @@ async fn con_confianza_copia_y_ejecuta_en_el_worktree_antes_del_primer_checkpoin
         ]
     });
     let (tmp, repo) = repo_con_preparacion(Some(&p));
+    ignorar(&repo, &["local.txt", "config/dev.env"]);
     fs::write(repo.join("local.txt"), "valor local").expect("escribir local.txt");
     fs::create_dir_all(repo.join("config")).expect("crear config");
     fs::write(repo.join("config").join("dev.env"), "CLAVE=1").expect("escribir dev.env");
@@ -392,17 +402,19 @@ async fn con_confianza_copia_y_ejecuta_en_el_worktree_antes_del_primer_checkpoin
     assert!(misma_ruta(&cwd, &raiz_wt), "{}", cwd.display());
     assert!(!misma_ruta(&cwd, &repo));
 
-    // El primer checkpoint ya incluye lo copiado.
+    // El primer checkpoint se toma después de la preparación y no guarda lo
+    // copiado, que git ignora.
     let cp = almacen
         .lock()
         .expect("lock")
         .checkpoint_de_turno(turno)
         .expect("consulta")
         .expect("checkpoint del primer turno");
-    git(
-        &repo,
-        &["cat-file", "-e", &format!("{}:local.txt", cp.commit)],
-    );
+    for copiado in ["local.txt", "config/dev.env"] {
+        let objeto = format!("{}:{copiado}", cp.commit);
+        let salida = git_salida(&repo, &["cat-file", "-e", &objeto]);
+        assert!(!salida.status.success(), "{copiado} llegó al checkpoint");
+    }
     assert_eq!(cantidad_checkpoints(&almacen, hilo), 1);
 
     // El checkout del usuario no cambia.
@@ -738,6 +750,61 @@ async fn copia_rechaza_enlaces_que_salen_del_repo() {
     assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), (0, 0));
 }
 
+#[tokio::test]
+async fn copia_rechaza_archivos_que_git_no_ignora() {
+    let p = json!({ "copiar": ["ignorado.env", "visible.env"] });
+    let (tmp, repo) = repo_con_preparacion(Some(&p));
+    ignorar(&repo, &["ignorado.env"]);
+    fs::write(repo.join("ignorado.env"), "A=1").expect("escribir ignorado.env");
+    fs::write(repo.join("visible.env"), "SECRETO=1").expect("escribir visible.env");
+    let base = tmp.path().join("worktrees");
+    let (almacen, proyecto) = almacen_con_proyecto(&repo);
+
+    let mut motor = motor_nuevo(&almacen, proyecto, &base, true);
+    let hilo = motor.hilo_id();
+    let r = con_limite(motor.enviar_mensaje("responde listo")).await;
+    let texto = match &r {
+        Err(e) => e.to_string(),
+        Ok(_) => String::new(),
+    };
+    match error_de_preparacion(r) {
+        ErrorPreparacion::Copia { ruta, .. } => assert_eq!(ruta, "visible.env"),
+        otro => panic!("se esperaba Copia: {otro:?}"),
+    }
+    assert!(texto.contains(".gitignore"), "{texto}");
+    // Se comprueba todo antes de copiar: tampoco llega el ignorado.
+    let wt = motor.worktree().expect("worktree").clone();
+    assert!(!Path::new(&wt.ruta).join("visible.env").exists());
+    assert!(!Path::new(&wt.ruta).join("ignorado.env").exists());
+    assert_eq!(contar_mensajes_y_turnos(&almacen, hilo), (0, 0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn copia_conserva_los_permisos_del_origen() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = json!({ "copiar": ["privado.env", "grupo.env"] });
+    let (tmp, repo) = repo_con_preparacion(Some(&p));
+    ignorar(&repo, &["*.env"]);
+    for (nombre, modo) in [("privado.env", 0o600), ("grupo.env", 0o640)] {
+        let ruta = repo.join(nombre);
+        fs::write(&ruta, "CLAVE=1").expect("escribir origen");
+        fs::set_permissions(&ruta, fs::Permissions::from_mode(modo)).expect("permisos");
+    }
+    let base = tmp.path().join("worktrees");
+    let (almacen, proyecto) = almacen_con_proyecto(&repo);
+
+    let mut motor = motor_nuevo(&almacen, proyecto, &base, true);
+    turno_completo(&mut motor).await;
+
+    let wt = motor.worktree().expect("worktree").clone();
+    for (nombre, modo) in [("privado.env", 0o600), ("grupo.env", 0o640)] {
+        let meta = fs::metadata(Path::new(&wt.ruta).join(nombre)).expect("destino");
+        assert_eq!(meta.permissions().mode() & 0o777, modo, "{nombre}");
+    }
+    let _ = con_limite(motor.cerrar()).await.expect("cerrar");
+}
+
 // ---------- formato del archivo ----------
 
 #[test]
@@ -853,6 +920,14 @@ fn configuracion_invalida_se_rechaza() {
         ),
         ("copiar a .git", r#"{"copiar": [".git/config"]}"#.to_owned()),
         (
+            "copiar a .git interno",
+            r#"{"copiar": ["sub/.git/config"]}"#.to_owned(),
+        ),
+        (
+            "copiar a .Git interno",
+            r#"{"copiar": ["a\\b\\.Git\\hooks\\x"]}"#.to_owned(),
+        ),
+        (
             "copiar a .GIT",
             r#"{"copiar": [".GIT/hooks/pre-commit"]}"#.to_owned(),
         ),
@@ -864,10 +939,49 @@ fn configuracion_invalida_se_rechaza() {
         ("demasiadas copias", muchas_copias),
         ("archivo demasiado grande", enorme),
     ];
-    for (nombre, texto) in casos {
+    for (nombre, texto) in casos.into_iter().chain(casos_invalidos_de_plataforma()) {
         match ConfigPreparacion::desde_json(&texto) {
             Err(ErrorPreparacion::Configuracion(_)) => {}
             otro => panic!("{nombre}: se esperaba Configuracion, se obtuvo {otro:?}"),
         }
+    }
+}
+
+/// Casos que solo se rechazan en Windows: rutas de programa relativas a unidad,
+/// UNC o de dispositivo, y nombres cortos 8.3 que pueden apuntar a `.git`.
+fn casos_invalidos_de_plataforma() -> Vec<(&'static str, String)> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let programas = [
+        ("programa relativo a unidad", "C:setup.exe"),
+        ("programa UNC", r"\\srv\c\setup.exe"),
+        ("programa UNC con /", "//srv/c/setup.exe"),
+        ("programa verbatim", r"\\?\C:\setup.exe"),
+        ("programa de dispositivo", r"\\.\C:\setup.exe"),
+        ("programa con flujo alterno", r"C:\setup.exe:flujo"),
+    ];
+    let copias = [
+        ("copiar nombre corto de .git", "GIT~1/config"),
+        ("copiar nombre corto en minúsculas", "sub/git~2/config"),
+    ];
+    programas
+        .into_iter()
+        .map(|(n, p)| (n, json!({ "comandos": [ { "argv": [p] } ] }).to_string()))
+        .chain(
+            copias
+                .into_iter()
+                .map(|(n, c)| (n, json!({ "copiar": [c] }).to_string())),
+        )
+        .collect()
+}
+
+#[cfg(windows)]
+#[test]
+fn programa_con_ruta_de_unidad_absoluta_se_acepta() {
+    for p in [r"C:\tools\setup.exe", "D:/tools/setup.exe", "setup.exe"] {
+        let texto = json!({ "comandos": [ { "argv": [p] } ] }).to_string();
+        let c = ConfigPreparacion::desde_json(&texto).expect(p);
+        assert_eq!(c.comandos[0].argv[0], p);
     }
 }
