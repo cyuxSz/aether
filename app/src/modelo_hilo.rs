@@ -13,6 +13,7 @@ use aether_motor::EventoMotor;
 use aether_proveedores::acp::ConfigAcp;
 use aether_proveedores::agente::{ConfigAgente, EventoAgente, RazonFinTurno};
 use aether_proveedores::claude::ConfigClaude;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::formato::sanear_linea_agente;
 use crate::markdown::{DocumentoMarkdown, parsear_markdown};
@@ -30,6 +31,8 @@ pub const INTERVALO_REPARSEO_STREAMING: Duration = Duration::from_millis(80);
 pub const MAX_BYTES_MARKDOWN: usize = 256 * 1024;
 /// Mensajes de seguimiento que se pueden dejar en cola a la vez.
 pub const MAX_COLA_SEGUIMIENTO_UI: usize = 8;
+/// Tope de bytes del texto que se acumula en el mensaje que se sigue recibiendo.
+pub const MAX_BYTES_EN_VIVO: usize = 1024 * 1024;
 
 /// Configuracion del agente a partir del proveedor del hilo y la ruta del proyecto.
 ///
@@ -182,7 +185,8 @@ impl ComposerEstado {
         self.marcado.clone()
     }
 
-    fn piso(&self, mut i: usize) -> usize {
+    /// Mayor limite de caracter que no pasa de `i` ni del final del texto.
+    pub fn piso(&self, mut i: usize) -> usize {
         i = i.min(self.texto.len());
         while !self.texto.is_char_boundary(i) {
             i -= 1;
@@ -198,24 +202,46 @@ impl ComposerEstado {
         i
     }
 
+    /// Offset en UTF-16 del byte `byte`, llevado antes al limite de caracter anterior.
+    pub fn a_utf16(&self, byte: usize) -> usize {
+        self.texto[..self.piso(byte)].encode_utf16().count()
+    }
+
+    /// Offset en bytes, siempre en limite de caracter, del offset UTF-16 `utf16`.
+    ///
+    /// Un offset que cae en medio de un par sustituto avanza al caracter siguiente.
+    pub fn desde_utf16(&self, utf16: usize) -> usize {
+        let mut cuenta = 0;
+        for (i, c) in self.texto.char_indices() {
+            if cuenta >= utf16 {
+                return i;
+            }
+            cuenta += c.len_utf16();
+        }
+        self.texto.len()
+    }
+
     fn ajustar(&self, rango: Range<usize>) -> Range<usize> {
         let inicio = self.piso(rango.start.min(rango.end));
         let fin = self.techo(rango.end.max(rango.start));
         inicio..fin
     }
 
+    /// Inicio del grafema que termina en `i`: un emoji compuesto o una letra
+    /// con acentos combinados cuentan como un solo paso.
     fn anterior(&self, i: usize) -> usize {
         self.texto[..i]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map_or(0, |(j, _)| j)
     }
 
+    /// Fin del grafema que empieza en `i`.
     fn siguiente(&self, i: usize) -> usize {
         self.texto[i..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map_or(i, |c| i + c.len_utf8())
+            .map_or(i, |g| i + g.len())
     }
 
     /// Coloca el cursor en `i` (ajustado a limite de caracter) sin seleccion.
@@ -337,9 +363,15 @@ impl ComposerEstado {
     }
 
     fn fin_linea(&self, i: usize) -> usize {
-        self.texto[i..]
-            .find('\n')
-            .map_or(self.texto.len(), |j| i + j)
+        let Some(j) = self.texto[i..].find('\n') else {
+            return self.texto.len();
+        };
+        // "\r\n" es un solo grafema: la línea termina antes del '\r'.
+        if j > 0 && self.texto.as_bytes()[i + j - 1] == b'\r' {
+            i + j - 1
+        } else {
+            i + j
+        }
     }
 
     pub fn mover_inicio_linea(&mut self) {
@@ -350,17 +382,17 @@ impl ComposerEstado {
         self.colocar_cursor(self.fin_linea(self.cursor()));
     }
 
-    /// Offset en la linea que empieza en `inicio` tras `columna` caracteres.
+    /// Offset en la linea que empieza en `inicio` tras `columna` grafemas.
     fn en_columna(&self, inicio: usize, columna: usize) -> usize {
         let fin = self.fin_linea(inicio);
         self.texto[inicio..fin]
-            .char_indices()
+            .grapheme_indices(true)
             .nth(columna)
             .map_or(fin, |(j, _)| inicio + j)
     }
 
     fn columna(&self, i: usize) -> usize {
-        self.texto[self.inicio_linea(i)..i].chars().count()
+        self.texto[self.inicio_linea(i)..i].graphemes(true).count()
     }
 
     pub fn mover_arriba(&mut self) {
@@ -383,7 +415,12 @@ impl ComposerEstado {
             return;
         }
         let columna = self.columna(cursor);
-        self.colocar_cursor(self.en_columna(fin + 1, columna));
+        let salto = if self.texto[fin..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        self.colocar_cursor(self.en_columna(fin + salto, columna));
     }
 
     pub fn vaciar(&mut self) {
@@ -417,6 +454,8 @@ pub struct ModeloHilo {
     ultimo_parseo_vivo: Option<Instant>,
     /// El borrador en vivo cambio desde su ultima interpretacion.
     vivo_sucio: bool,
+    /// El borrador en vivo llego a [`MAX_BYTES_EN_VIVO`] y ya no crece.
+    vivo_truncado: bool,
     parseos: usize,
     cola: Vec<MensajeEnCola>,
     siguiente_seguimiento: u64,
@@ -454,6 +493,7 @@ impl ModeloHilo {
             cambios: Vec::new(),
             ultimo_parseo_vivo: None,
             vivo_sucio: false,
+            vivo_truncado: false,
             parseos: 0,
             cola: Vec::new(),
             siguiente_seguimiento: 0,
@@ -691,6 +731,7 @@ impl ModeloHilo {
         }
         self.ultimo_parseo_vivo = None;
         self.vivo_sucio = false;
+        self.vivo_truncado = false;
     }
 
     fn quitar_aprobaciones(&mut self) {
@@ -787,19 +828,25 @@ impl ModeloHilo {
                 if let Some(i) = self.en_vivo
                     && let Some(ElementoHilo::Mensaje { contenido, .. }) = self.elementos.get_mut(i)
                 {
-                    contenido.push_str(&texto);
+                    if self.vivo_truncado {
+                        return;
+                    }
+                    self.vivo_truncado = anadir_con_tope(contenido, &texto);
                     self.vivo_sucio = true;
                     self.anotar(i, 1, 1);
                     return;
                 }
+                let mut contenido = String::new();
+                let truncado = anadir_con_tope(&mut contenido, &texto);
                 let i = self.empujar(ElementoHilo::Mensaje {
                     rol: Rol::Asistente,
-                    contenido: texto,
+                    contenido,
                     en_vivo: true,
                 });
                 self.en_vivo = Some(i);
                 self.ultimo_parseo_vivo = None;
                 self.vivo_sucio = false;
+                self.vivo_truncado = truncado;
             }
             EventoMotor::Agente(EventoAgente::MensajeCompleto { texto }) => {
                 self.marcar_corriendo_si_inicia();
@@ -945,6 +992,23 @@ impl ModeloHilo {
             }
         }
     }
+}
+
+/// Agrega `texto` sin pasar de [`MAX_BYTES_EN_VIVO`]. Si no cabe entero, corta en
+/// limite de caracter, cierra con `…` y devuelve `true`.
+fn anadir_con_tope(contenido: &mut String, texto: &str) -> bool {
+    let libre = MAX_BYTES_EN_VIVO.saturating_sub(contenido.len());
+    if texto.len() <= libre {
+        contenido.push_str(texto);
+        return false;
+    }
+    let mut corte = libre;
+    while !texto.is_char_boundary(corte) {
+        corte -= 1;
+    }
+    contenido.push_str(&texto[..corte]);
+    contenido.push('…');
+    true
 }
 
 fn aviso_cola_llena() -> String {

@@ -14,7 +14,7 @@ pub use evento::{
     resolver_decision_acp, resolver_decision_claude, sesion_lista_acp, traducir_acp,
     traducir_claude,
 };
-pub use sesion::{ConfigAgente, SesionAgente};
+pub use sesion::{ConfigAgente, PasoAgente, SesionAgente};
 
 /// Errores de la interfaz unificada de agentes.
 #[derive(Debug, thiserror::Error)]

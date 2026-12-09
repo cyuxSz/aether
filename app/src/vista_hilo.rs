@@ -30,6 +30,15 @@ actions!(hilo, [Escapar, Permitir, Denegar, Pulsar]);
 const MAX_BYTES_MENSAJE: usize = 256 * 1024;
 /// Tiempo que el boton de copiar muestra la confirmacion.
 const DURACION_COPIADO: Duration = Duration::from_millis(1_500);
+/// Ancho aproximado de un digito (o del punto) en la marca de una lista ordenada.
+const ANCHO_DIGITO_MARCA: f32 = 8.;
+/// Ancho minimo de la marca de una lista ordenada; cubre "9.".
+const MIN_ANCHO_MARCA_ORDENADA: f32 = 16.;
+
+/// Cantidad de digitos decimales de `n`.
+fn digitos(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
 
 /// Bloque de codigo: elemento de la lista y orden del bloque en el mensaje.
 type ClaveCodigo = (usize, usize);
@@ -282,6 +291,28 @@ impl VistaHilo {
             destino = Some(self.composer.focus_handle(cx));
         }
 
+        // Si "Enviar" tenia el foco y se deshabilita al empezar un turno, pasa a "Cancelar".
+        let mut destino_pausa = None;
+        if self.modelo.tiene_turno_activo() {
+            let en_pausa: Vec<SeguimientoId> = self
+                .modelo
+                .cola_seguimiento()
+                .iter()
+                .filter(|m| m.en_pausa)
+                .map(|m| m.id)
+                .collect();
+            for id in en_pausa {
+                let (enviar, cancelar) = self.focos_cola_de(id, cx);
+                if enviar.is_focused(window) {
+                    destino_pausa = Some(cancelar);
+                    break;
+                }
+            }
+        }
+        if destino_pausa.is_some() {
+            destino = destino_pausa;
+        }
+
         let vigentes: HashSet<SeguimientoId> = self
             .modelo
             .cola_seguimiento()
@@ -354,7 +385,31 @@ impl VistaHilo {
             .child(etiqueta)
     }
 
+    /// Boton que no se puede pulsar: sin accion, sin hover y fuera del orden
+    /// de tabulacion.
+    fn boton_deshabilitado(
+        &self,
+        id: impl Into<ElementId>,
+        etiqueta: &'static str,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.paleta;
+        div()
+            .id(id)
+            .flex_none()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .text_xs()
+            .border_1()
+            .border_color(p.separador)
+            .text_color(p.terciario)
+            .child(etiqueta)
+    }
+
     /// Franja con los mensajes de seguimiento que esperan sobre el composer.
+    ///
+    /// Tiene un alto maximo y se desplaza para no empujar el composer ni la
+    /// conversacion cuando la cola esta llena.
     fn franja_cola(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cola = self.modelo.cola_seguimiento().to_vec();
         if cola.is_empty() {
@@ -362,15 +417,21 @@ impl VistaHilo {
         }
         let p = self.paleta;
         let activo = self.modelo.tiene_turno_activo();
-        let mut franja = div().flex().flex_col().gap_1();
+        let mut franja = div()
+            .id("cola-seguimiento")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(120.))
+            .overflow_y_scroll();
         for m in cola {
             let id = m.id;
             let (foco_enviar, foco_cancelar) = self.focos_cola_de(id, cx);
             let indice = id.0 as usize;
-            let etiqueta = if m.en_pausa {
-                "En cola · en pausa"
-            } else {
-                "En cola"
+            let etiqueta = match (m.en_pausa, activo) {
+                (false, _) => "En cola",
+                (true, false) => "En pausa · pulsa Enviar para mandarlo",
+                (true, true) => "En pausa · envíalo cuando termine el turno",
             };
             let vista_previa = m.contenido.replace(['\n', '\r'], " ");
             let fila = div()
@@ -387,7 +448,8 @@ impl VistaHilo {
                 .text_xs()
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .truncate()
                         .text_color(if m.en_pausa { p.aviso } else { p.secundario })
                         .child(etiqueta),
                 )
@@ -407,6 +469,9 @@ impl VistaHilo {
                         move |this, cx| this.enviar_en_pausa(id, cx),
                         cx,
                     ))
+                })
+                .when(m.en_pausa && activo, |d| {
+                    d.child(self.boton_deshabilitado(("cola-enviar", indice), "Enviar"))
                 })
                 .child(self.boton_accion(
                     ("cola-cancelar", indice),
@@ -467,6 +532,10 @@ impl VistaHilo {
     }
 
     /// Parrafo o encabezado; los enlaces seguros solo se abren con un clic.
+    ///
+    /// Los enlaces no tienen acceso por teclado: gpui no da foco a
+    /// `InteractiveText`, asi que se abren con un clic y la URL real se ve en
+    /// la pista al pasar el raton.
     fn texto_md(
         &self,
         t: &TextoEnriquecido,
@@ -551,11 +620,12 @@ impl VistaHilo {
                     .border_color(p.borde_codigo)
                     .text_xs()
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(p.terciario)
-                            .child(lenguaje.unwrap_or("").to_owned()),
+                        div().min_w_0().truncate().text_color(p.terciario).child(
+                            lenguaje
+                                .filter(|l| !l.trim().is_empty())
+                                .unwrap_or("código")
+                                .to_owned(),
+                        ),
                     )
                     .child(boton),
             )
@@ -603,18 +673,43 @@ impl VistaHilo {
         match bloque {
             Bloque::Parrafo(t) => self.texto_md(t, id(), fuente, color, false),
             Bloque::Encabezado { nivel, contenido } => {
-                let caja = div().pt_1();
-                let caja = match nivel {
-                    1 => caja.text_xl(),
-                    2 => caja.text_lg(),
-                    3 => caja.text_base(),
-                    _ => caja,
+                // Cada nivel baja de tamaño o de peso; h4-h6 usan el color
+                // secundario, que mantiene contraste AA sobre el fondo y los
+                // distingue de un párrafo en negrita.
+                let mut fuente = fuente.clone();
+                let (caja, color) = match nivel {
+                    1 => (div().text_xl(), color),
+                    2 => (div().text_lg(), color),
+                    3 => (div().text_base(), color),
+                    4 => (div().text_sm(), p.secundario),
+                    5 => (div().text_size(rems(0.8125)), p.secundario),
+                    _ => {
+                        fuente.weight = FontWeight::SEMIBOLD;
+                        (div().text_xs(), p.secundario)
+                    }
                 };
-                caja.child(self.texto_md(contenido, id(), fuente, color, true))
+                // Margen superior salvo cuando el encabezado abre el mensaje.
+                let caja = match (n == 1, nivel) {
+                    (true, _) => caja,
+                    (false, 1..=3) => caja.pt_3(),
+                    (false, _) => caja.pt_2(),
+                };
+                let negrita = *nivel <= 5;
+                caja.child(self.texto_md(contenido, id(), &fuente, color, negrita))
                     .into_any_element()
             }
             Bloque::Lista { ordenada, items } => {
-                let mut lista = div().flex().flex_col().gap_1();
+                let mut lista = div().flex().flex_col().gap_1p5();
+                // Todas las marcas de una lista ordenada miden lo mismo: el
+                // ancho sale de los digitos del mayor numero.
+                let ancho_marca = match ordenada {
+                    Some(inicio) => {
+                        let mayor = inicio.saturating_add(items.len().saturating_sub(1) as u64);
+                        px(ANCHO_DIGITO_MARCA * (digitos(mayor) + 1) as f32)
+                            .max(px(MIN_ANCHO_MARCA_ORDENADA))
+                    }
+                    None => px(14.),
+                };
                 for (k, item) in items.iter().enumerate() {
                     let marca = match ordenada {
                         Some(inicio) => format!("{}.", inicio.saturating_add(k as u64)),
@@ -629,7 +724,10 @@ impl VistaHilo {
                             .child(
                                 div()
                                     .flex_none()
-                                    .min_w(px(14.))
+                                    .min_w(ancho_marca)
+                                    .when(ordenada.is_some(), |d| {
+                                        d.w(ancho_marca).flex().justify_end()
+                                    })
                                     .text_color(p.secundario)
                                     .child(marca),
                             )
@@ -639,7 +737,7 @@ impl VistaHilo {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap_2()
                                     .children(hijos),
                             ),
                     );
@@ -651,7 +749,7 @@ impl VistaHilo {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .pl_3()
                     .border_l_2()
                     .border_color(p.borde_cita)
@@ -665,7 +763,7 @@ impl VistaHilo {
             Bloque::Regla => div()
                 .w_full()
                 .h(px(1.))
-                .my_1()
+                .my_2()
                 .bg(p.separador)
                 .into_any_element(),
         }
@@ -765,7 +863,7 @@ impl VistaHilo {
         div()
             .w_full()
             .px_6()
-            .py_1p5()
+            .py_2()
             .child(
                 div()
                     .w_full()
@@ -856,20 +954,25 @@ impl VistaHilo {
         let cuerpo = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .text_sm()
             .children(hijos)
             .when(en_vivo, |d| {
                 d.child(div().text_xs().text_color(p.terciario).child("…"))
             });
         match rol {
+            // La burbuja se alinea a la derecha como elemento de una columna:
+            // asi su ancho se limita en el eje cruzado antes de medir el alto.
+            // En una fila, el alto se calculaba con el ancho sin limitar y el
+            // texto partido en varias lineas se salia de la burbuja.
             Rol::Usuario => div()
                 .w_full()
                 .flex()
-                .flex_row()
-                .justify_end()
+                .flex_col()
+                .items_end()
                 .px_6()
-                .py_1p5()
+                .pt_4()
+                .pb_3()
                 .child(
                     cuerpo
                         .max_w(rems(40.))
@@ -883,13 +986,13 @@ impl VistaHilo {
             Rol::Asistente => div()
                 .w_full()
                 .px_6()
-                .py_1p5()
+                .py_3()
                 .child(cuerpo.text_color(p.texto))
                 .into_any_element(),
             Rol::Sistema | Rol::Herramienta => div()
                 .w_full()
                 .px_6()
-                .py_1()
+                .py_1p5()
                 .child(cuerpo.text_xs().text_color(p.secundario))
                 .into_any_element(),
         }
@@ -979,7 +1082,7 @@ impl Render for VistaHilo {
                     .children(cola)
                     .child(self.composer.clone())
                     .child(div().text_xs().text_color(p.terciario).child(if activo {
-                        "Enter encola un mensaje de seguimiento · Esc interrumpe el turno"
+                        "Enter encola un mensaje de seguimiento · Shift+Enter nueva línea · Esc interrumpe el turno"
                     } else {
                         "Enter envía · Shift+Enter nueva línea · Esc vuelve a la barra"
                     })),

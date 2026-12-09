@@ -30,6 +30,7 @@ dependencies = [
  "gpui",
  "pulldown-cmark",
  "tokio",
+ "unicode-segmentation",
 ]
 
 [[package]]

@@ -14,7 +14,7 @@ use aether_procesos::{MemoriaProceso, Terminacion};
 use aether_proveedores::ModoEnvio;
 use aether_proveedores::agente::{
     ConfigAgente, DecisionAgente, EventoAgente, IdAprobacion, LecturaCuota, OpcionesAprobacion,
-    RazonFinTurno, SesionAgente,
+    PasoAgente, RazonFinTurno, SesionAgente,
 };
 
 use crate::error::ErrorMotor;
@@ -68,6 +68,17 @@ pub enum EventoMotor {
     CuotaActualizada { cuota: EstadoCuota },
     /// La cuota del proveedor cruzó el umbral de aviso o se agotó.
     AvisoCuota { cuota: EstadoCuota, umbral_pct: u8 },
+}
+
+/// Resultado de [`MotorHilo::procesar_salida`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Avance {
+    /// Evento ya aplicado en el almacén.
+    Evento(EventoMotor),
+    /// Se procesó salida del agente que no produjo eventos.
+    SinEvento,
+    /// El agente cerró su salida y no queda nada por entregar.
+    Fin,
 }
 
 /// Solicitud de aprobación recibida mientras otra sigue pendiente en el almacén.
@@ -1230,24 +1241,55 @@ impl MotorHilo {
 
     /// Lee el siguiente evento de la sesión, lo aplica en el almacén y lo entrega al llamador.
     pub async fn siguiente_evento(&mut self) -> Result<Option<EventoMotor>, ErrorMotor> {
+        loop {
+            self.esperar_salida().await;
+            match self.procesar_salida().await? {
+                Avance::Evento(ev) => return Ok(Some(ev)),
+                Avance::Fin => return Ok(None),
+                Avance::SinEvento => {}
+            }
+        }
+    }
+
+    /// Espera hasta que haya salida del agente lista para
+    /// [`Self::procesar_salida`]: un evento retenido, una línea leída o el fin
+    /// del stdout. No consume nada y se puede cancelar sin pérdida.
+    pub async fn esperar_salida(&mut self) {
+        if !self.salida.is_empty() {
+            return;
+        }
+        if let EstadoSesion::Activa(sesion) = &mut self.sesion {
+            sesion.esperar_evento().await;
+        }
+    }
+
+    /// Procesa como mucho una unidad de salida ya disponible y la aplica en el
+    /// almacén. Puede esperar escrituras al agente, pero no salida nueva si
+    /// antes se esperó con [`Self::esperar_salida`].
+    pub async fn procesar_salida(&mut self) -> Result<Avance, ErrorMotor> {
         if let Some(ev) = self.salida.pop_front() {
-            return Ok(Some(ev));
+            return Ok(Avance::Evento(ev));
         }
         let EstadoSesion::Activa(sesion) = &mut self.sesion else {
-            return Ok(None);
+            return Ok(Avance::Fin);
         };
-        match sesion.siguiente_evento().await {
-            Ok(Some(ev)) => {
+        match sesion.paso().await {
+            Ok(PasoAgente::Evento(ev)) => {
                 self.ultima_actividad = Instant::now();
                 self.guardar_sesion();
-                self.procesar(ev).await.map(Some)
+                self.procesar(ev).await.map(Avance::Evento)
             }
-            Ok(None) => match self.turno {
+            Ok(PasoAgente::SinEvento) => {
+                self.ultima_actividad = Instant::now();
+                self.guardar_sesion();
+                Ok(Avance::SinEvento)
+            }
+            Ok(PasoAgente::Fin) => match self.turno {
                 Some(turno) => {
                     self.cerrar_turno(Cierre::Fallo)?;
-                    Ok(Some(EventoMotor::TurnoAbortadoPorCaida { turno }))
+                    Ok(Avance::Evento(EventoMotor::TurnoAbortadoPorCaida { turno }))
                 }
-                None => Ok(None),
+                None => Ok(Avance::Fin),
             },
             Err(e) => {
                 if self.turno.is_some() {
