@@ -89,7 +89,10 @@ impl FuenteRecursos for Sistema {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let s = nix::sys::statvfs::statvfs(ruta).ok()?;
+            // El ancho de estos campos cambia según la plataforma.
+            #[allow(clippy::useless_conversion)]
             let bloques: u64 = s.blocks_available().into();
+            #[allow(clippy::useless_conversion)]
             let fragmento: u64 = s.fragment_size().into();
             Some(bloques.saturating_mul(fragmento))
         }
