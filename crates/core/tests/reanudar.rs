@@ -163,13 +163,13 @@ CREATE INDEX idx_aprobaciones_turno ON aprobaciones(turno);
 ";
 
 #[test]
-fn bd_nueva_queda_en_esquema_v3() {
+fn bd_nueva_queda_en_esquema_v4() {
     let almacen = Almacen::en_memoria().unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 3);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
 }
 
 #[test]
-fn bd_v1_con_datos_migra_a_v3_sin_perderlos() {
+fn bd_v1_con_datos_migra_a_v4_sin_perderlos() {
     let bd = BdTemporal::nueva("migrar-v1");
     let proyecto = ProyectoId::nuevo();
     let hilo = HiloId::nuevo();
@@ -195,7 +195,7 @@ fn bd_v1_con_datos_migra_a_v3_sin_perderlos() {
     }
 
     let mut almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 3);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
     assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
     assert!(almacen.estado().hilo(hilo).is_some());
     almacen
@@ -206,9 +206,9 @@ fn bd_v1_con_datos_migra_a_v3_sin_perderlos() {
         .unwrap();
     drop(almacen);
 
-    // Reabrir una BD ya en v3 no vuelve a migrar ni pierde lo nuevo.
+    // Reabrir una BD ya en v4 no vuelve a migrar ni pierde lo nuevo.
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 3);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
     assert_eq!(
         almacen.sesion_de_hilo(hilo).unwrap(),
         Some(SesionGuardada {
@@ -223,7 +223,7 @@ fn bd_v1_con_datos_migra_a_v3_sin_perderlos() {
 }
 
 #[test]
-fn bd_v2_con_cuotas_migra_a_v3_sin_perderlas() {
+fn bd_v2_con_cuotas_migra_a_v4_sin_perderlas() {
     let bd = BdTemporal::nueva("migrar-v2");
     let proyecto = ProyectoId::nuevo();
     let hilo = HiloId::nuevo();
@@ -263,7 +263,7 @@ fn bd_v2_con_cuotas_migra_a_v3_sin_perderlas() {
     }
 
     let mut almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 3);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
     assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
     assert_eq!(
         almacen
@@ -287,10 +287,10 @@ fn bd_v2_con_cuotas_migra_a_v3_sin_perderlas() {
 
 #[test]
 fn bd_con_esquema_mas_nuevo_se_rechaza() {
-    let bd = BdTemporal::nueva("v4");
+    let bd = BdTemporal::nueva("v5");
     {
         let conn = rusqlite::Connection::open(&bd.0).unwrap();
-        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
     }
     assert!(matches!(
         Almacen::abrir(&bd.0),

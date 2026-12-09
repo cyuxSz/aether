@@ -12,17 +12,18 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::dominio::{
-    Aprobacion, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje,
-    Proyecto, Rol, Turno,
+    Aprobacion, CheckpointTurno, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo,
+    Instante, Mensaje, Proyecto, Rol, Turno, WorktreeHilo,
 };
 use crate::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
 pub use crate::orquestador::TamanoEstado;
 use crate::orquestador::{
-    Comando, ErrorDecision, Estado, Evento, HistoricoDecision, aplicar, decidir_con_historico,
-    normalizar_proveedor,
+    Comando, ErrorDecision, Estado, Evento, HistoricoDecision, aplicar, clave_ruta,
+    decidir_con_historico, normalizar_proveedor, rama_valida, referencia_esperada,
+    ruta_worktree_valida,
 };
 
-const VERSION_ESQUEMA: i64 = 3;
+const VERSION_ESQUEMA: i64 = 4;
 
 /// Espera maxima por un lock de escritura ajeno al abrir/migrar.
 const ESPERA_BLOQUEO: std::time::Duration = std::time::Duration::from_secs(5);
@@ -134,6 +135,25 @@ const MAX_VALOR_AJUSTE: usize = 4096;
 
 /// Estados terminales de un turno, como lista SQL para `NOT IN (...)`.
 const TERMINALES_SQL: &str = "('completado', 'fallido', 'cancelado', 'interrumpido')";
+
+/// v4: worktree propio de cada hilo y checkpoint tomado antes de cada turno.
+const ESQUEMA_V4: &str = "
+CREATE TABLE worktrees_hilo (
+    hilo TEXT PRIMARY KEY REFERENCES hilos(id),
+    ruta TEXT NOT NULL,
+    rama TEXT NOT NULL UNIQUE,
+    UNIQUE (ruta)
+);
+CREATE TABLE checkpoints_turno (
+    turno TEXT PRIMARY KEY REFERENCES turnos(id),
+    hilo TEXT NOT NULL REFERENCES hilos(id),
+    numero INTEGER NOT NULL,
+    referencia TEXT NOT NULL,
+    hash_commit TEXT NOT NULL
+);
+CREATE INDEX idx_checkpoints_turno_hilo ON checkpoints_turno(hilo);
+CREATE UNIQUE INDEX idx_checkpoints_turno_referencia ON checkpoints_turno(hilo, numero);
+";
 
 /// Errores del almacen.
 #[derive(Debug, thiserror::Error)]
@@ -531,6 +551,62 @@ impl Almacen {
         filas.into_iter().map(aprobacion_desde_fila).collect()
     }
 
+    /// Worktree asignado al hilo, si lo tiene.
+    pub fn worktree_de_hilo(&self, hilo: HiloId) -> Result<Option<WorktreeHilo>, ErrorAlmacen> {
+        let fila = self
+            .conn
+            .query_row(
+                "SELECT hilo, ruta, rama FROM worktrees_hilo WHERE hilo = ?1",
+                params![hilo.to_string()],
+                |f| {
+                    Ok((
+                        f.get::<_, String>(0)?,
+                        f.get::<_, String>(1)?,
+                        f.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        fila.map(|(hilo, ruta, rama)| {
+            Ok(WorktreeHilo {
+                hilo: parsear(&hilo)?,
+                ruta,
+                rama,
+            })
+        })
+        .transpose()
+    }
+
+    /// Checkpoint registrado para el turno, si lo hay.
+    pub fn checkpoint_de_turno(
+        &self,
+        turno: TurnoId,
+    ) -> Result<Option<CheckpointTurno>, ErrorAlmacen> {
+        let fila = self
+            .conn
+            .query_row(
+                "SELECT turno, hilo, numero, referencia, hash_commit FROM checkpoints_turno
+                 WHERE turno = ?1",
+                params![turno.to_string()],
+                fila_checkpoint,
+            )
+            .optional()?;
+        fila.map(checkpoint_desde_fila).transpose()
+    }
+
+    /// Checkpoints de un hilo en orden de creacion de su turno.
+    pub fn checkpoints_de_hilo(&self, hilo: HiloId) -> Result<Vec<CheckpointTurno>, ErrorAlmacen> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.turno, c.hilo, c.numero, c.referencia, c.hash_commit
+             FROM checkpoints_turno c JOIN turnos t ON t.id = c.turno
+             WHERE c.hilo = ?1 ORDER BY t.rowid",
+        )?;
+        let filas = stmt
+            .query_map(params![hilo.to_string()], fila_checkpoint)?
+            .collect::<Result<Vec<_>, _>>()?;
+        filas.into_iter().map(checkpoint_desde_fila).collect()
+    }
+
     /// Cierra como `Interrumpido` todos los turnos que quedaron activos (por
     /// ejemplo tras un cierre inesperado de la app), rechaza sus aprobaciones
     /// pendientes y deja sus hilos inactivos, en una sola transaccion.
@@ -750,6 +826,10 @@ fn migrar(conn: &mut Connection) -> Result<(), ErrorAlmacen> {
         tx.execute_batch(ESQUEMA_V3)?;
         tx.pragma_update(None, "user_version", 3)?;
     }
+    if version < 4 {
+        tx.execute_batch(ESQUEMA_V4)?;
+        tx.pragma_update(None, "user_version", 4)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -848,6 +928,25 @@ fn parsear<T: FromStr>(texto: &str) -> Result<T, ErrorAlmacen> {
 type FilaHilo = (String, String, String, String, String);
 type FilaTurno = (String, String, String, i64, Option<i64>);
 type FilaAprobacion = (String, String, String, String);
+type FilaCheckpoint = (String, String, i64, String, String);
+
+fn fila_checkpoint(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaCheckpoint> {
+    Ok((f.get(0)?, f.get(1)?, f.get(2)?, f.get(3)?, f.get(4)?))
+}
+
+fn checkpoint_desde_fila(
+    (turno, hilo, numero, referencia, commit): FilaCheckpoint,
+) -> Result<CheckpointTurno, ErrorAlmacen> {
+    Ok(CheckpointTurno {
+        turno: parsear(&turno)?,
+        hilo: parsear(&hilo)?,
+        numero: u32::try_from(numero)
+            .map_err(|_| ErrorAlmacen::DatoInvalido(format!("numero de checkpoint {numero}")))?,
+        referencia,
+        commit,
+    })
+}
+
 type FilaCuota = (
     String,
     Option<i64>,
@@ -980,7 +1079,7 @@ fn leer_data_version(conn: &Connection) -> Result<i64, ErrorAlmacen> {
 /// Reconstruye el `Estado` desde las tablas proyectadas.
 ///
 /// El llamador debe tener abierta una transaccion de lectura para que las
-/// cuatro consultas vean un solo snapshot.
+/// consultas vean un solo snapshot.
 fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
     let proyectos = leer_proyectos(conn)?;
 
@@ -1013,6 +1112,38 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .map(aprobacion_desde_fila)
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut stmt = conn.prepare("SELECT hilo, ruta, rama FROM worktrees_hilo")?;
+    let worktrees = stmt
+        .query_map([], |f| {
+            Ok((
+                f.get::<_, String>(0)?,
+                f.get::<_, String>(1)?,
+                f.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|(h, ruta, rama)| {
+            Ok(WorktreeHilo {
+                hilo: parsear::<HiloId>(&h)?,
+                ruta,
+                rama,
+            })
+        })
+        .collect::<Result<Vec<_>, ErrorAlmacen>>()?;
+
+    // Solo los checkpoints de turnos activos: los demas no se consultan al decidir.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT c.turno FROM checkpoints_turno c JOIN turnos t ON t.id = c.turno
+         WHERE t.estado NOT IN {TERMINALES_SQL}"
+    ))?;
+    let turnos_con_checkpoint = stmt
+        .query_map([], |f| f.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .map(|t| parsear::<TurnoId>(t))
+        .collect::<Result<Vec<_>, _>>()?;
+
     let cuotas = leer_cuotas(conn)?;
 
     Ok(Estado::cargar(
@@ -1020,6 +1151,8 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         hilos,
         turnos,
         aprobaciones,
+        worktrees,
+        turnos_con_checkpoint,
         cuotas,
     ))
 }
@@ -1037,12 +1170,14 @@ fn historico_de(
         Comando::AgregarSalidaAsistente { turno, .. }
         | Comando::TerminarTurno { turno, .. }
         | Comando::CancelarTurno { turno }
+        | Comando::RegistrarCheckpoint { turno, .. }
         | Comando::InterrumpirTurno { turno } => (Some(*turno), None),
         Comando::PedirAprobacion { id, turno, .. } => (Some(*turno), Some(*id)),
         Comando::ResolverAprobacion { id, .. } => (None, Some(*id)),
         Comando::CrearProyecto { .. }
         | Comando::CrearHilo { .. }
         | Comando::EnviarMensajeUsuario { .. }
+        | Comando::AsignarWorktree { .. }
         | Comando::ActualizarCuota { .. } => (None, None),
     };
     let turno = match turno.filter(|t| estado.turno(*t).is_none()) {
@@ -1284,6 +1419,64 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
                 params![EstadoHilo::Inactivo.como_texto(), hilo.to_string()],
             )?;
             una_fila(n, "hilo del turno terminado")?;
+        }
+        Evento::WorktreeAsignado { worktree } => {
+            if !ruta_worktree_valida(&worktree.ruta) || !rama_valida(&worktree.rama) {
+                return Err(ErrorAlmacen::Inconsistente(
+                    "la ruta o la rama del worktree no son validas".to_string(),
+                ));
+            }
+            let clave = clave_ruta(&worktree.ruta);
+            let mut stmt = tx.prepare("SELECT ruta FROM worktrees_hilo")?;
+            let rutas = stmt
+                .query_map([], |f| f.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            if rutas.iter().any(|r| clave_ruta(r) == clave) {
+                return Err(ErrorAlmacen::Inconsistente(format!(
+                    "la ruta de worktree {} ya esta asignada",
+                    worktree.ruta
+                )));
+            }
+            tx.execute(
+                "INSERT INTO worktrees_hilo (hilo, ruta, rama) VALUES (?1, ?2, ?3)",
+                params![worktree.hilo.to_string(), worktree.ruta, worktree.rama],
+            )?;
+        }
+        Evento::CheckpointRegistrado { checkpoint } => {
+            let hilo_turno: Option<String> = tx
+                .query_row(
+                    "SELECT hilo FROM turnos WHERE id = ?1 AND estado IN (?2, ?3)",
+                    params![
+                        checkpoint.turno.to_string(),
+                        EstadoTurno::Corriendo.como_texto(),
+                        EstadoTurno::EsperandoAprobacion.como_texto()
+                    ],
+                    |f| f.get(0),
+                )
+                .optional()?;
+            if hilo_turno.as_deref() != Some(checkpoint.hilo.to_string().as_str()) {
+                return Err(ErrorAlmacen::Inconsistente(format!(
+                    "el checkpoint no corresponde a un turno activo del hilo {}",
+                    checkpoint.hilo
+                )));
+            }
+            if checkpoint.referencia != referencia_esperada(checkpoint.hilo, checkpoint.numero) {
+                return Err(ErrorAlmacen::Inconsistente(
+                    "la referencia del checkpoint no corresponde a su hilo y numero".to_string(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO checkpoints_turno (turno, hilo, numero, referencia, hash_commit)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    checkpoint.turno.to_string(),
+                    checkpoint.hilo.to_string(),
+                    i64::from(checkpoint.numero),
+                    checkpoint.referencia,
+                    checkpoint.commit
+                ],
+            )?;
         }
         Evento::CuotaActualizada { cuota } => {
             validar_cuota(cuota)?;

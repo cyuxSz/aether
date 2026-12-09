@@ -1,12 +1,12 @@
 //! Orquestador por eventos: `decidir` (puro) y `aplicar` (proyeccion en memoria).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dominio::{
-    Aprobacion, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje,
-    Proyecto, Rol, Turno, UMBRAL_AVISO_CUOTA_PCT,
+    Aprobacion, CheckpointTurno, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo,
+    Instante, Mensaje, Proyecto, Rol, Turno, UMBRAL_AVISO_CUOTA_PCT, WorktreeHilo,
 };
 use crate::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
 
@@ -54,6 +54,17 @@ pub enum Comando {
     CancelarTurno {
         turno: TurnoId,
     },
+    AsignarWorktree {
+        hilo: HiloId,
+        ruta: String,
+        rama: String,
+    },
+    RegistrarCheckpoint {
+        turno: TurnoId,
+        numero: u32,
+        referencia: String,
+        commit: String,
+    },
     /// Cierra un turno que quedo sin respuesta del agente; igual que
     /// `CancelarTurno`, pero termina en `EstadoTurno::Interrumpido`.
     InterrumpirTurno {
@@ -100,6 +111,12 @@ pub enum Evento {
         estado: EstadoTurno,
         fin: Instante,
     },
+    WorktreeAsignado {
+        worktree: WorktreeHilo,
+    },
+    CheckpointRegistrado {
+        checkpoint: CheckpointTurno,
+    },
     CuotaActualizada {
         cuota: EstadoCuota,
     },
@@ -121,6 +138,8 @@ impl Evento {
             Self::AprobacionSolicitada { .. } => "aprobacion_solicitada",
             Self::AprobacionResuelta { .. } => "aprobacion_resuelta",
             Self::TurnoTerminado { .. } => "turno_terminado",
+            Self::WorktreeAsignado { .. } => "worktree_asignado",
+            Self::CheckpointRegistrado { .. } => "checkpoint_registrado",
             Self::CuotaActualizada { .. } => "cuota_actualizada",
             Self::AvisoCuota { .. } => "aviso_cuota",
         }
@@ -160,6 +179,18 @@ pub enum ErrorDecision {
     AprobacionNoExiste(AprobacionId),
     #[error("la aprobacion {0} ya fue resuelta")]
     AprobacionYaResuelta(AprobacionId),
+    #[error("el hilo {0} ya tiene un worktree asignado")]
+    WorktreeYaAsignado(HiloId),
+    #[error("el turno {0} ya tiene un checkpoint registrado")]
+    CheckpointYaRegistrado(TurnoId),
+    #[error("el campo `{campo}` del checkpoint no es valido")]
+    CheckpointInvalido { campo: &'static str },
+    #[error("el campo `{campo}` del worktree no es valido")]
+    WorktreeInvalido { campo: &'static str },
+    #[error("la ruta de worktree `{0}` ya esta asignada a otro hilo")]
+    WorktreeRutaEnUso(String),
+    #[error("la rama `{0}` ya esta asignada a otro hilo")]
+    WorktreeRamaEnUso(String),
     #[error("el porcentaje {0} supera 100")]
     PorcentajeInvalido(u8),
     #[error("el costo debe ser finito y no negativo")]
@@ -191,6 +222,14 @@ pub struct Estado {
     hilos: BTreeMap<HiloId, Hilo>,
     turnos: BTreeMap<TurnoId, Turno>,
     aprobaciones: BTreeMap<AprobacionId, Aprobacion>,
+    /// Hilos que ya tienen worktree asignado (solo ids).
+    hilos_con_worktree: BTreeSet<HiloId>,
+    /// Rutas de worktree ya asignadas (normalizadas).
+    rutas_asignadas: BTreeSet<String>,
+    /// Ramas ya asignadas.
+    ramas_asignadas: BTreeSet<String>,
+    /// Turnos activos que ya tienen checkpoint registrado (solo ids).
+    turnos_con_checkpoint: BTreeSet<TurnoId>,
     cuotas: BTreeMap<String, EstadoCuota>,
 }
 
@@ -253,28 +292,45 @@ impl Estado {
             .find(|t| t.hilo == hilo && !t.estado.es_terminal())
     }
 
+    /// `true` si el hilo ya tiene worktree asignado.
+    pub fn tiene_worktree(&self, hilo: HiloId) -> bool {
+        self.hilos_con_worktree.contains(&hilo)
+    }
+
     /// Construye el estado desde entidades ya persistidas (uso del almacen al reabrir).
-    /// Solo retiene turnos no terminales y aprobaciones pendientes.
+    /// Solo retiene turnos no terminales, aprobaciones pendientes y los
+    /// checkpoints de esos turnos.
     pub(crate) fn cargar(
         proyectos: Vec<Proyecto>,
         hilos: Vec<Hilo>,
         turnos: Vec<Turno>,
         aprobaciones: Vec<Aprobacion>,
+        worktrees: Vec<WorktreeHilo>,
+        turnos_con_checkpoint: Vec<TurnoId>,
         cuotas: Vec<EstadoCuota>,
     ) -> Self {
+        let turnos: BTreeMap<TurnoId, Turno> = turnos
+            .into_iter()
+            .filter(|x| !x.estado.es_terminal())
+            .map(|x| (x.id, x))
+            .collect();
+        let turnos_con_checkpoint = turnos_con_checkpoint
+            .into_iter()
+            .filter(|t| turnos.contains_key(t))
+            .collect();
         Self {
             proyectos: proyectos.into_iter().map(|x| (x.id, x)).collect(),
             hilos: hilos.into_iter().map(|x| (x.id, x)).collect(),
-            turnos: turnos
-                .into_iter()
-                .filter(|x| !x.estado.es_terminal())
-                .map(|x| (x.id, x))
-                .collect(),
+            turnos,
             aprobaciones: aprobaciones
                 .into_iter()
                 .filter(|x| x.estado == EstadoAprobacion::Pendiente)
                 .map(|x| (x.id, x))
                 .collect(),
+            hilos_con_worktree: worktrees.iter().map(|w| w.hilo).collect(),
+            rutas_asignadas: worktrees.iter().map(|w| clave_ruta(&w.ruta)).collect(),
+            ramas_asignadas: worktrees.iter().map(|w| w.rama.clone()).collect(),
+            turnos_con_checkpoint,
             cuotas: cuotas
                 .into_iter()
                 .map(|x| (x.proveedor.clone(), x))
@@ -336,6 +392,81 @@ fn fusionar_cuota(previa: Option<&EstadoCuota>, entrante: EstadoCuota) -> Estado
 
 fn vacio(texto: &str) -> bool {
     texto.trim().is_empty()
+}
+
+/// Prefijo obligatorio de las referencias de checkpoint.
+const PREFIJO_CHECKPOINT: &str = "refs/aether/checkpoints/";
+
+/// Referencia exacta esperada para el checkpoint `numero` del hilo.
+pub(crate) fn referencia_esperada(hilo: HiloId, numero: u32) -> String {
+    format!("{PREFIJO_CHECKPOINT}{hilo}/{numero}")
+}
+
+/// Ruta absoluta formada solo por componentes normales (sin `.` ni `..`) y
+/// sin caracteres de control.
+pub(crate) fn ruta_worktree_valida(ruta: &str) -> bool {
+    use std::path::{Component, Path, Prefix};
+    if ruta.chars().any(char::is_control)
+        || ruta
+            .split(['/', '\\'])
+            .any(|parte| parte == "." || parte == "..")
+    {
+        return false;
+    }
+    let path = Path::new(ruta);
+    if !path.is_absolute() || !path.has_root() {
+        return false;
+    }
+    let mut componentes = path.components();
+    let inicio = match componentes.next() {
+        Some(Component::RootDir) => true,
+        // Solo unidades con letra; se rechazan UNC, dispositivos y otros verbatim.
+        Some(Component::Prefix(p)) => {
+            matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        _ => false,
+    };
+    inicio && componentes.all(|c| matches!(c, Component::Normal(_) | Component::RootDir))
+}
+
+/// Clave de comparacion de rutas: se arma con los componentes de la
+/// plataforma, asi que ignora separadores repetidos o finales y, en Windows,
+/// tampoco distingue mayusculas ni el tipo de separador.
+pub(crate) fn clave_ruta(ruta: &str) -> String {
+    let componentes: Vec<String> = std::path::Path::new(ruta)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let clave = componentes.join("\0");
+    if cfg!(windows) {
+        clave.to_lowercase()
+    } else {
+        clave
+    }
+}
+
+/// Nombre de rama aceptable como referencia de git.
+pub(crate) fn rama_valida(rama: &str) -> bool {
+    !rama.is_empty()
+        && !rama.starts_with(['-', '+', '/', '.'])
+        && !rama.ends_with(['/', '.'])
+        && !rama.ends_with(".lock")
+        && rama != "HEAD"
+        && !rama.contains("..")
+        && !rama.contains("@{")
+        && !rama.contains("//")
+        && rama != "@"
+        && !rama
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
+        && rama.split('/').all(|parte| {
+            !parte.starts_with('.') && !parte.ends_with('.') && !parte.ends_with(".lock")
+        })
+}
+
+/// Hash de commit: hexadecimal de 40 (SHA-1) o 64 (SHA-256) caracteres.
+fn commit_valido(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Decide que eventos produce un comando. No muta, no hace I/O, no lee el reloj.
@@ -597,6 +728,78 @@ pub fn decidir_con_historico(
             }
             Ok(eventos)
         }
+        Comando::AsignarWorktree { hilo, ruta, rama } => {
+            if !estado.hilos.contains_key(hilo) {
+                return Err(E::HiloNoExiste(*hilo));
+            }
+            if vacio(ruta) {
+                return Err(E::RutaVacia { campo: "ruta" });
+            }
+            if vacio(rama) {
+                return Err(E::NombreVacio { campo: "rama" });
+            }
+            if !ruta_worktree_valida(ruta) {
+                return Err(E::WorktreeInvalido { campo: "ruta" });
+            }
+            if !rama_valida(rama) {
+                return Err(E::WorktreeInvalido { campo: "rama" });
+            }
+            if estado.hilos_con_worktree.contains(hilo) {
+                return Err(E::WorktreeYaAsignado(*hilo));
+            }
+            if estado.rutas_asignadas.contains(&clave_ruta(ruta)) {
+                return Err(E::WorktreeRutaEnUso(ruta.clone()));
+            }
+            if estado.ramas_asignadas.contains(rama) {
+                return Err(E::WorktreeRamaEnUso(rama.clone()));
+            }
+            Ok(vec![Evento::WorktreeAsignado {
+                worktree: WorktreeHilo {
+                    hilo: *hilo,
+                    ruta: ruta.clone(),
+                    rama: rama.clone(),
+                },
+            }])
+        }
+        Comando::RegistrarCheckpoint {
+            turno,
+            numero,
+            referencia,
+            commit,
+        } => {
+            let Some(t) = estado.turnos.get(turno) else {
+                return Err(turno_ausente(*turno, E::TurnoYaTerminado(*turno)));
+            };
+            if t.estado.es_terminal() {
+                return Err(E::TurnoYaTerminado(*turno));
+            }
+            if !matches!(
+                t.estado,
+                EstadoTurno::Corriendo | EstadoTurno::EsperandoAprobacion
+            ) {
+                return Err(E::TurnoNoCorriendo(*turno));
+            }
+            if estado.turnos_con_checkpoint.contains(turno) {
+                return Err(E::CheckpointYaRegistrado(*turno));
+            }
+            if *referencia != referencia_esperada(t.hilo, *numero) {
+                return Err(E::CheckpointInvalido {
+                    campo: "referencia",
+                });
+            }
+            if !commit_valido(commit) {
+                return Err(E::CheckpointInvalido { campo: "commit" });
+            }
+            Ok(vec![Evento::CheckpointRegistrado {
+                checkpoint: CheckpointTurno {
+                    turno: *turno,
+                    hilo: t.hilo,
+                    numero: *numero,
+                    referencia: referencia.clone(),
+                    commit: commit.clone(),
+                },
+            }])
+        }
     }
 }
 
@@ -694,8 +897,19 @@ pub fn aplicar(estado: &mut Estado, evento: &Evento) {
         Evento::TurnoTerminado { turno, hilo, .. } => {
             // El turno terminado deja la memoria; su historial queda en el almacen.
             estado.turnos.remove(turno);
+            estado.turnos_con_checkpoint.remove(turno);
             if let Some(h) = estado.hilos.get_mut(hilo) {
                 h.estado = EstadoHilo::Inactivo;
+            }
+        }
+        Evento::WorktreeAsignado { worktree } => {
+            estado.hilos_con_worktree.insert(worktree.hilo);
+            estado.rutas_asignadas.insert(clave_ruta(&worktree.ruta));
+            estado.ramas_asignadas.insert(worktree.rama.clone());
+        }
+        Evento::CheckpointRegistrado { checkpoint } => {
+            if estado.turnos.contains_key(&checkpoint.turno) {
+                estado.turnos_con_checkpoint.insert(checkpoint.turno);
             }
         }
         Evento::CuotaActualizada { cuota } => {
