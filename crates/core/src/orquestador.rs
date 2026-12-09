@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::dominio::{
-    Aprobacion, CheckpointTurno, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante,
-    Mensaje, Proyecto, Rol, Turno, WorktreeHilo,
+    Aprobacion, CheckpointTurno, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo,
+    Instante, Mensaje, Proyecto, Rol, Turno, UMBRAL_AVISO_CUOTA_PCT, WorktreeHilo,
 };
 use crate::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
 
@@ -65,6 +65,20 @@ pub enum Comando {
         referencia: String,
         commit: String,
     },
+    /// Cierra un turno que quedo sin respuesta del agente; igual que
+    /// `CancelarTurno`, pero termina en `EstadoTurno::Interrumpido`.
+    InterrumpirTurno {
+        turno: TurnoId,
+    },
+    /// Registra una lectura de cuota de un proveedor de agentes.
+    ActualizarCuota {
+        proveedor: String,
+        usado_pct: Option<u8>,
+        ventana: Option<String>,
+        reinicio: Option<Instante>,
+        agotada: bool,
+        costo_usd: Option<f64>,
+    },
 }
 
 /// Hecho ya decidido; es lo que se guarda en el log.
@@ -103,6 +117,14 @@ pub enum Evento {
     CheckpointRegistrado {
         checkpoint: CheckpointTurno,
     },
+    CuotaActualizada {
+        cuota: EstadoCuota,
+    },
+    /// La cuota cruzo el umbral de aviso o se agoto.
+    AvisoCuota {
+        cuota: EstadoCuota,
+        umbral_pct: u8,
+    },
 }
 
 impl Evento {
@@ -118,6 +140,8 @@ impl Evento {
             Self::TurnoTerminado { .. } => "turno_terminado",
             Self::WorktreeAsignado { .. } => "worktree_asignado",
             Self::CheckpointRegistrado { .. } => "checkpoint_registrado",
+            Self::CuotaActualizada { .. } => "cuota_actualizada",
+            Self::AvisoCuota { .. } => "aviso_cuota",
         }
     }
 }
@@ -167,6 +191,10 @@ pub enum ErrorDecision {
     WorktreeRutaEnUso(String),
     #[error("la rama `{0}` ya esta asignada a otro hilo")]
     WorktreeRamaEnUso(String),
+    #[error("el porcentaje {0} supera 100")]
+    PorcentajeInvalido(u8),
+    #[error("el costo debe ser finito y no negativo")]
+    CostoInvalido,
 }
 
 /// Contadores de entidades retenidas en memoria dentro de `Estado`.
@@ -202,6 +230,7 @@ pub struct Estado {
     ramas_asignadas: BTreeSet<String>,
     /// Turnos activos que ya tienen checkpoint registrado (solo ids).
     turnos_con_checkpoint: BTreeSet<TurnoId>,
+    cuotas: BTreeMap<String, EstadoCuota>,
 }
 
 impl Estado {
@@ -241,6 +270,21 @@ impl Estado {
         self.aprobaciones.get(&id)
     }
 
+    /// Turnos no terminales retenidos en memoria, en orden de id.
+    pub fn turnos_activos(&self) -> impl Iterator<Item = &Turno> {
+        self.turnos.values().filter(|t| !t.estado.es_terminal())
+    }
+
+    /// Ultima lectura de cuota del proveedor (el nombre se normaliza).
+    pub fn cuota(&self, proveedor: &str) -> Option<&EstadoCuota> {
+        self.cuotas.get(&normalizar_proveedor(proveedor))
+    }
+
+    /// Ultimas lecturas de cuota por proveedor normalizado.
+    pub fn cuotas(&self) -> &BTreeMap<String, EstadoCuota> {
+        &self.cuotas
+    }
+
     /// Turno no terminal del hilo, si lo hay.
     pub fn turno_activo(&self, hilo: HiloId) -> Option<&Turno> {
         self.turnos
@@ -263,6 +307,7 @@ impl Estado {
         aprobaciones: Vec<Aprobacion>,
         worktrees: Vec<WorktreeHilo>,
         turnos_con_checkpoint: Vec<TurnoId>,
+        cuotas: Vec<EstadoCuota>,
     ) -> Self {
         let turnos: BTreeMap<TurnoId, Turno> = turnos
             .into_iter()
@@ -286,7 +331,62 @@ impl Estado {
             rutas_asignadas: worktrees.iter().map(|w| clave_ruta(&w.ruta)).collect(),
             ramas_asignadas: worktrees.iter().map(|w| w.rama.clone()).collect(),
             turnos_con_checkpoint,
+            cuotas: cuotas
+                .into_iter()
+                .map(|x| (x.proveedor.clone(), x))
+                .collect(),
         }
+    }
+}
+
+/// Clave canonica de un proveedor: sin espacios externos y en minusculas.
+pub fn normalizar_proveedor(proveedor: &str) -> String {
+    proveedor.trim().to_ascii_lowercase()
+}
+
+/// `true` si la lectura alcanza el umbral de aviso.
+fn sobre_umbral(usado_pct: Option<u8>) -> bool {
+    usado_pct.is_some_and(|p| p >= UMBRAL_AVISO_CUOTA_PCT)
+}
+
+/// Fusiona una lectura entrante con la previa del mismo proveedor.
+fn fusionar_cuota(previa: Option<&EstadoCuota>, entrante: EstadoCuota) -> EstadoCuota {
+    let EstadoCuota {
+        proveedor,
+        usado_pct,
+        ventana,
+        reinicio,
+        agotada,
+        costo_usd,
+        actualizado,
+    } = entrante;
+    let ventana = ventana.or_else(|| previa.and_then(|p| p.ventana.clone()));
+    let costo_usd = costo_usd.or_else(|| previa.and_then(|p| p.costo_usd));
+    let (usado_pct, reinicio, agotada) = if agotada {
+        (
+            usado_pct.or_else(|| previa.and_then(|p| p.usado_pct)),
+            reinicio.or_else(|| previa.and_then(|p| p.reinicio)),
+            true,
+        )
+    } else if usado_pct.is_some() {
+        // Una lectura completa reemplaza el reinicio (uno vencido se limpia).
+        (usado_pct, reinicio, false)
+    } else {
+        // Lectura parcial: no borra lo que ya se sabia de la ventana.
+        (
+            previa.and_then(|p| p.usado_pct),
+            reinicio.or_else(|| previa.and_then(|p| p.reinicio)),
+            previa.is_some_and(|p| p.agotada),
+        )
+    };
+    EstadoCuota {
+        proveedor,
+        usado_pct,
+        ventana,
+        reinicio,
+        agotada,
+        costo_usd,
+        actualizado,
     }
 }
 
@@ -298,13 +398,13 @@ fn vacio(texto: &str) -> bool {
 const PREFIJO_CHECKPOINT: &str = "refs/aether/checkpoints/";
 
 /// Referencia exacta esperada para el checkpoint `numero` del hilo.
-fn referencia_esperada(hilo: HiloId, numero: u32) -> String {
+pub(crate) fn referencia_esperada(hilo: HiloId, numero: u32) -> String {
     format!("{PREFIJO_CHECKPOINT}{hilo}/{numero}")
 }
 
 /// Ruta absoluta formada solo por componentes normales (sin `.` ni `..`) y
 /// sin caracteres de control.
-fn ruta_worktree_valida(ruta: &str) -> bool {
+pub(crate) fn ruta_worktree_valida(ruta: &str) -> bool {
     use std::path::{Component, Path, Prefix};
     if ruta.chars().any(char::is_control)
         || ruta
@@ -329,21 +429,26 @@ fn ruta_worktree_valida(ruta: &str) -> bool {
     inicio && componentes.all(|c| matches!(c, Component::Normal(_) | Component::RootDir))
 }
 
-/// Clave de comparacion de rutas: sin separador final y, en Windows, sin
-/// distinguir mayusculas ni el tipo de separador.
-fn clave_ruta(ruta: &str) -> String {
-    let t = ruta.trim_end_matches(['/', '\\']);
+/// Clave de comparacion de rutas: se arma con los componentes de la
+/// plataforma, asi que ignora separadores repetidos o finales y, en Windows,
+/// tampoco distingue mayusculas ni el tipo de separador.
+pub(crate) fn clave_ruta(ruta: &str) -> String {
+    let componentes: Vec<String> = std::path::Path::new(ruta)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let clave = componentes.join("\0");
     if cfg!(windows) {
-        t.replace('/', "\\").to_lowercase()
+        clave.to_lowercase()
     } else {
-        t.to_string()
+        clave
     }
 }
 
 /// Nombre de rama aceptable como referencia de git.
-fn rama_valida(rama: &str) -> bool {
+pub(crate) fn rama_valida(rama: &str) -> bool {
     !rama.is_empty()
-        && !rama.starts_with(['-', '/', '.'])
+        && !rama.starts_with(['-', '+', '/', '.'])
         && !rama.ends_with(['/', '.'])
         && !rama.ends_with(".lock")
         && rama != "HEAD"
@@ -569,28 +674,58 @@ pub fn decidir_con_historico(
             }])
         }
         Comando::CancelarTurno { turno } => {
-            let Some(t) = estado.turnos.get(turno) else {
-                return Err(turno_ausente(*turno, E::TurnoYaTerminado(*turno)));
-            };
-            if t.estado.es_terminal() {
-                return Err(E::TurnoYaTerminado(*turno));
+            cerrar_turno_activo(estado, historico, *turno, EstadoTurno::Cancelado, ahora)
+        }
+        Comando::InterrumpirTurno { turno } => {
+            cerrar_turno_activo(estado, historico, *turno, EstadoTurno::Interrumpido, ahora)
+        }
+        Comando::ActualizarCuota {
+            proveedor,
+            usado_pct,
+            ventana,
+            reinicio,
+            agotada,
+            costo_usd,
+        } => {
+            let clave = normalizar_proveedor(proveedor);
+            if clave.is_empty() {
+                return Err(E::NombreVacio { campo: "proveedor" });
             }
-            let mut eventos: Vec<Evento> = estado
-                .aprobaciones
-                .values()
-                .filter(|a| a.turno == *turno && a.estado == EstadoAprobacion::Pendiente)
-                .map(|a| Evento::AprobacionResuelta {
-                    aprobacion: a.id,
-                    turno: *turno,
-                    estado: EstadoAprobacion::Rechazada,
-                })
-                .collect();
-            eventos.push(Evento::TurnoTerminado {
-                turno: *turno,
-                hilo: t.hilo,
-                estado: EstadoTurno::Cancelado,
-                fin: ahora,
-            });
+            if let Some(p) = usado_pct
+                && *p > 100
+            {
+                return Err(E::PorcentajeInvalido(*p));
+            }
+            if let Some(c) = costo_usd
+                && (!c.is_finite() || *c < 0.0)
+            {
+                return Err(E::CostoInvalido);
+            }
+            let previa = estado.cuotas.get(&clave);
+            let cuota = fusionar_cuota(
+                previa,
+                EstadoCuota {
+                    proveedor: clave,
+                    usado_pct: *usado_pct,
+                    ventana: ventana.clone(),
+                    reinicio: *reinicio,
+                    agotada: *agotada,
+                    costo_usd: *costo_usd,
+                    actualizado: ahora,
+                },
+            );
+            let cruza =
+                sobre_umbral(cuota.usado_pct) && !previa.is_some_and(|p| sobre_umbral(p.usado_pct));
+            let se_agota = cuota.agotada && !previa.is_some_and(|p| p.agotada);
+            let mut eventos = vec![Evento::CuotaActualizada {
+                cuota: cuota.clone(),
+            }];
+            if cruza || se_agota {
+                eventos.push(Evento::AvisoCuota {
+                    cuota,
+                    umbral_pct: UMBRAL_AVISO_CUOTA_PCT,
+                });
+            }
             Ok(eventos)
         }
         Comando::AsignarWorktree { hilo, ruta, rama } => {
@@ -638,6 +773,12 @@ pub fn decidir_con_historico(
             if t.estado.es_terminal() {
                 return Err(E::TurnoYaTerminado(*turno));
             }
+            if !matches!(
+                t.estado,
+                EstadoTurno::Corriendo | EstadoTurno::EsperandoAprobacion
+            ) {
+                return Err(E::TurnoNoCorriendo(*turno));
+            }
             if estado.turnos_con_checkpoint.contains(turno) {
                 return Err(E::CheckpointYaRegistrado(*turno));
             }
@@ -660,6 +801,43 @@ pub fn decidir_con_historico(
             }])
         }
     }
+}
+
+/// Rechaza las aprobaciones pendientes del turno y lo termina en el estado `cierre`.
+fn cerrar_turno_activo(
+    estado: &Estado,
+    historico: &HistoricoDecision,
+    turno: TurnoId,
+    cierre: EstadoTurno,
+    ahora: Instante,
+) -> Result<Vec<Evento>, ErrorDecision> {
+    let Some(t) = estado.turnos.get(&turno) else {
+        return Err(if historico.turno.is_some() {
+            ErrorDecision::TurnoYaTerminado(turno)
+        } else {
+            ErrorDecision::TurnoNoExiste(turno)
+        });
+    };
+    if t.estado.es_terminal() {
+        return Err(ErrorDecision::TurnoYaTerminado(turno));
+    }
+    let mut eventos: Vec<Evento> = estado
+        .aprobaciones
+        .values()
+        .filter(|a| a.turno == turno && a.estado == EstadoAprobacion::Pendiente)
+        .map(|a| Evento::AprobacionResuelta {
+            aprobacion: a.id,
+            turno,
+            estado: EstadoAprobacion::Rechazada,
+        })
+        .collect();
+    eventos.push(Evento::TurnoTerminado {
+        turno,
+        hilo: t.hilo,
+        estado: cierre,
+        fin: ahora,
+    });
+    Ok(eventos)
 }
 
 /// Turno existente y en `Corriendo`; si esta terminal devuelve `si_terminal`.
@@ -734,5 +912,11 @@ pub fn aplicar(estado: &mut Estado, evento: &Evento) {
                 estado.turnos_con_checkpoint.insert(checkpoint.turno);
             }
         }
+        Evento::CuotaActualizada { cuota } => {
+            estado
+                .cuotas
+                .insert(normalizar_proveedor(&cuota.proveedor), cuota.clone());
+        }
+        Evento::AvisoCuota { .. } => {}
     }
 }

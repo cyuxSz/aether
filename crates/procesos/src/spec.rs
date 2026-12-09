@@ -49,6 +49,17 @@ const ENTORNO_BASE: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR",
 ];
 
+/// `CREATE_NO_WINDOW`: el hijo de consola no abre ventana propia cuando el
+/// host es una app sin consola (subsistema GUI).
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Flags de creación que se aplican a todo proceso lanzado en Windows.
+#[cfg(windows)]
+pub(crate) fn flags_creacion() -> u32 {
+    CREATE_NO_WINDOW
+}
+
 fn en_lista_blanca(k: &OsStr) -> bool {
     if ENTORNO_BASE.iter().any(|b| igual(OsStr::new(b), k)) {
         return true;
@@ -286,6 +297,8 @@ impl Spec {
         }
         c.env_clear();
         c.envs(env);
+        #[cfg(windows)]
+        c.creation_flags(flags_creacion());
         Ok(c)
     }
 }
@@ -352,6 +365,13 @@ mod pruebas {
         for mal in ["a.js", "a.JS", "a.vbs", "setup.ps1", "tool", "a.exe.js"] {
             assert!(!extension_lanzable_en_windows(Path::new(mal)), "{mal}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn procesos_se_crean_sin_ventana_de_consola() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        assert_ne!(flags_creacion() & CREATE_NO_WINDOW, 0);
     }
 
     #[cfg(windows)]

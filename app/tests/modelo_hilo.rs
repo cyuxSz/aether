@@ -4,10 +4,12 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use aether_app::markdown::{Bloque, DocumentoMarkdown};
 use aether_app::modelo_hilo::{
-    ComposerEstado, DestinoFoco, ElementoHilo, EstadoVistaTurno, ModeloHilo,
+    AccionEnvio, ComposerEstado, DestinoFoco, ElementoHilo, EstadoVistaTurno,
+    INTERVALO_REPARSEO_STREAMING, MAX_COLA_SEGUIMIENTO_UI, ModeloHilo, SeguimientoId,
     config_agente_para_hilo,
 };
 use aether_app::puente_motor::{
@@ -77,6 +79,33 @@ fn mensaje(elemento: Option<&ElementoHilo>) -> (Rol, String, bool) {
         }) => (*rol, contenido.clone(), *en_vivo),
         otro => panic!("se esperaba un mensaje: {otro:?}"),
     }
+}
+
+fn enviar_ahora(modelo: &mut ModeloHilo, composer: &mut ComposerEstado) -> String {
+    match modelo.preparar_envio(composer) {
+        Some(AccionEnvio::EnviarAhora(texto)) => texto,
+        otro => panic!("se esperaba un envio inmediato: {otro:?}"),
+    }
+}
+
+fn encolar(modelo: &mut ModeloHilo, texto: &str) -> SeguimientoId {
+    let mut composer = ComposerEstado::default();
+    composer.insertar(texto);
+    match modelo.preparar_envio(&mut composer) {
+        Some(AccionEnvio::Encolado(id)) => {
+            assert_eq!(composer.texto(), "");
+            id
+        }
+        otro => panic!("se esperaba encolar {texto:?}: {otro:?}"),
+    }
+}
+
+fn contenidos_en_cola(modelo: &ModeloHilo) -> Vec<String> {
+    modelo
+        .cola_seguimiento()
+        .iter()
+        .map(|m| m.contenido.clone())
+        .collect()
 }
 
 fn parcial(texto: &str) -> EventoMotor {
@@ -247,8 +276,8 @@ fn composer_multilinea_edicion_envio_y_bloqueo_en_turno() {
     let mut modelo = modelo_vacio();
     assert!(modelo.composer_habilitado());
     assert_eq!(
-        modelo.preparar_envio(&mut composer).as_deref(),
-        Some("hoa\nxyz")
+        modelo.preparar_envio(&mut composer),
+        Some(AccionEnvio::EnviarAhora("hoa\nxyz".into()))
     );
     assert_eq!(composer.texto(), "");
     assert_eq!(composer.cursor(), 0);
@@ -259,12 +288,16 @@ fn composer_multilinea_edicion_envio_y_bloqueo_en_turno() {
         (Rol::Usuario, "hoa\nxyz".into(), false)
     );
 
-    // Con turno activo el composer queda bloqueado y no entrega nada.
-    assert!(!modelo.composer_habilitado());
+    // Con turno activo el composer sigue editable y el texto se encola.
+    assert!(modelo.composer_habilitado());
     composer.insertar("otra");
-    assert_eq!(modelo.preparar_envio(&mut composer), None);
-    assert_eq!(composer.texto(), "otra");
+    assert!(matches!(
+        modelo.preparar_envio(&mut composer),
+        Some(AccionEnvio::Encolado(_))
+    ));
+    assert_eq!(composer.texto(), "");
     assert_eq!(modelo.elementos_len(), 1);
+    assert_eq!(modelo.cola_seguimiento().len(), 1);
 }
 
 #[test]
@@ -372,7 +405,8 @@ fn aprobacion_sanea_texto_bloquea_doble_envio_y_se_limpia_al_resolver() {
         modelo.aprobacion_pendiente().map(|a| a.aprobacion),
         Some(aprobacion)
     );
-    assert!(!modelo.composer_habilitado());
+    // Esperando aprobacion se puede seguir redactando.
+    assert!(modelo.composer_habilitado());
 
     // Primer envio se acepta; el segundo se bloquea.
     assert!(modelo.marcar_aprobacion_enviando(aprobacion));
@@ -702,7 +736,7 @@ async fn puente_motor_arranque_perezoso_streaming_aprobacion_e_interrupcion_con_
     // Primer mensaje: arranque perezoso.
     let mut composer = ComposerEstado::default();
     composer.insertar("hola");
-    let texto = modelo.preparar_envio(&mut composer).expect("enviable");
+    let texto = enviar_ahora(&mut modelo, &mut composer);
     puente.enviar(OrdenHilo::EnviarMensaje {
         hilo,
         contenido: texto,
@@ -785,7 +819,7 @@ async fn puente_motor_arranque_perezoso_streaming_aprobacion_e_interrupcion_con_
 
     // Segundo mensaje: reutiliza la sesion.
     composer.insertar("sigue");
-    let texto = modelo.preparar_envio(&mut composer).expect("enviable");
+    let texto = enviar_ahora(&mut modelo, &mut composer);
     puente.enviar(OrdenHilo::EnviarMensaje {
         hilo,
         contenido: texto,
@@ -813,5 +847,299 @@ async fn puente_motor_arranque_perezoso_streaming_aprobacion_e_interrupcion_con_
     // Al soltar el puente se cierran las sesiones.
     drop(puente);
     assert_eq!(registro.lock().unwrap().cierres, 1);
+    assert_eq!(registro.lock().unwrap().mensajes.len(), 2);
+}
+
+// --- Markdown en cache y mensajes de seguimiento ---
+
+fn titulo_de(doc: &DocumentoMarkdown) -> String {
+    match doc.bloques.first() {
+        Some(Bloque::Encabezado { contenido, .. }) => contenido.texto.clone(),
+        otro => panic!("se esperaba un encabezado: {otro:?}"),
+    }
+}
+
+#[test]
+fn cache_markdown_parsea_una_vez_y_solo_reparsea_en_vivo_con_limite_de_frecuencia() {
+    let (mut almacen, hilo) = almacen_con_hilo();
+    for (pregunta, respuesta) in [("uno", "# Primera"), ("dos", "**Segunda**")] {
+        ejecutar(
+            &mut almacen,
+            Comando::EnviarMensajeUsuario {
+                id: MensajeId::nuevo(),
+                hilo,
+                contenido: pregunta.into(),
+            },
+        );
+        let turno = TurnoId::nuevo();
+        ejecutar(&mut almacen, Comando::IniciarTurno { id: turno, hilo });
+        ejecutar(
+            &mut almacen,
+            Comando::AgregarSalidaAsistente {
+                id: MensajeId::nuevo(),
+                turno,
+                contenido: respuesta.into(),
+            },
+        );
+        ejecutar(&mut almacen, Comando::TerminarTurno { turno, exito: true });
+    }
+    let mut modelo = ModeloHilo::cargar(&almacen, hilo).expect("cargar");
+    assert_eq!(modelo.elementos_len(), 4);
+    assert_eq!(modelo.parseos_realizados(), 0);
+
+    let t0 = Instant::now();
+    // Los mensajes del usuario no se interpretan como Markdown.
+    assert!(modelo.documento_markdown(0, t0).is_none());
+    let primera = modelo.documento_markdown(1, t0).expect("documento");
+    let otra_vez = modelo.documento_markdown(1, t0).expect("documento");
+    assert!(Arc::ptr_eq(&primera, &otra_vez));
+    assert_eq!(titulo_de(&primera), "Primera");
+    assert_eq!(modelo.parseos_realizados(), 1);
+    assert!(modelo.documento_markdown(9, t0).is_none());
+
+    // Streaming: el primer delta se interpreta en el acto.
+    modelo.marcar_envio_iniciado("tres");
+    modelo.marcar_turno_corriendo();
+    modelo.aplicar_evento(parcial("# Hola"));
+    let vivo = modelo.indice_en_vivo().expect("borrador en vivo");
+    assert_eq!(vivo, 5);
+    let doc = modelo.documento_markdown(vivo, t0).expect("documento");
+    assert_eq!(titulo_de(&doc), "Hola");
+    assert_eq!(modelo.parseos_realizados(), 2);
+    assert_eq!(modelo.proximo_reparseo_vivo(t0), None);
+
+    // Dentro del intervalo no se vuelve a interpretar.
+    modelo.aplicar_evento(parcial(" mundo"));
+    let t1 = t0 + Duration::from_millis(10);
+    let doc = modelo.documento_markdown(vivo, t1).expect("documento");
+    assert_eq!(titulo_de(&doc), "Hola");
+    assert_eq!(modelo.parseos_realizados(), 2);
+    let espera = modelo
+        .proximo_reparseo_vivo(t1)
+        .expect("reparseo pendiente");
+    assert!(espera > Duration::ZERO && espera <= INTERVALO_REPARSEO_STREAMING);
+    // Los mensajes anteriores conservan su cache.
+    assert!(Arc::ptr_eq(
+        &primera,
+        &modelo.documento_markdown(1, t1).expect("documento")
+    ));
+    assert_eq!(modelo.parseos_realizados(), 2);
+
+    // Vencido el intervalo solo se reinterpreta el borrador.
+    let t2 = t0 + INTERVALO_REPARSEO_STREAMING;
+    let doc = modelo.documento_markdown(vivo, t2).expect("documento");
+    assert_eq!(titulo_de(&doc), "Hola mundo");
+    assert_eq!(modelo.parseos_realizados(), 3);
+    assert_eq!(modelo.proximo_reparseo_vivo(t2), None);
+
+    // Al cerrar el turno el texto final se interpreta de inmediato.
+    modelo.aplicar_evento(parcial("!"));
+    modelo.aplicar_evento(fin(
+        EstadoTurno::Completado,
+        RazonFinTurno::Completado,
+        None,
+    ));
+    assert_eq!(modelo.indice_en_vivo(), None);
+    let t3 = t2 + Duration::from_millis(1);
+    let doc = modelo.documento_markdown(vivo, t3).expect("documento");
+    assert_eq!(titulo_de(&doc), "Hola mundo!");
+    assert_eq!(modelo.parseos_realizados(), 4);
+    assert_eq!(modelo.proximo_reparseo_vivo(t3), None);
+    assert!(Arc::ptr_eq(
+        &primera,
+        &modelo.documento_markdown(1, t3).expect("documento")
+    ));
+    assert_eq!(modelo.parseos_realizados(), 4);
+}
+
+#[test]
+fn seguimiento_permite_encolar_cancelar_y_despacha_al_terminar_turno() {
+    let mut modelo = modelo_vacio();
+    let mut composer = ComposerEstado::default();
+    composer.insertar("primero");
+    assert_eq!(enviar_ahora(&mut modelo, &mut composer), "primero");
+    modelo.marcar_turno_corriendo();
+    assert_eq!(modelo.estado(), &EstadoVistaTurno::Corriendo);
+    assert!(modelo.composer_habilitado());
+    assert!(!modelo.admite_inyeccion_en_vivo());
+
+    let uno = encolar(&mut modelo, "seguimiento 1");
+    assert_eq!(modelo.elementos_len(), 1);
+    assert_eq!(contenidos_en_cola(&modelo), vec!["seguimiento 1"]);
+
+    let aprobacion = solicitar(&mut modelo, "ls");
+    assert_eq!(modelo.estado(), &EstadoVistaTurno::EsperandoAprobacion);
+    assert!(modelo.composer_habilitado());
+    let dos = encolar(&mut modelo, "seguimiento 2");
+    let tres = encolar(&mut modelo, "tres");
+    assert_ne!(uno, dos);
+    assert_ne!(dos, tres);
+    assert!((0..modelo.elementos_len()).all(|i| !matches!(
+        modelo.elemento(i),
+        Some(ElementoHilo::Mensaje { rol: Rol::Usuario, contenido, .. }) if contenido != "primero"
+    )));
+
+    // Cancelar retira el mensaje sin enviarlo.
+    assert!(modelo.cancelar_seguimiento(dos));
+    assert!(!modelo.cancelar_seguimiento(dos));
+    assert_eq!(contenidos_en_cola(&modelo), vec!["seguimiento 1", "tres"]);
+
+    // Con el turno en curso no se despacha nada.
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+    modelo.confirmar_aprobacion_resuelta(aprobacion);
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+
+    modelo.aplicar_evento(fin(
+        EstadoTurno::Completado,
+        RazonFinTurno::Completado,
+        None,
+    ));
+    assert_eq!(
+        modelo.despachar_siguiente_seguimiento().as_deref(),
+        Some("seguimiento 1")
+    );
+    assert_eq!(modelo.estado(), &EstadoVistaTurno::Iniciando);
+    assert_eq!(
+        mensaje(modelo.elemento(modelo.elementos_len() - 1)),
+        (Rol::Usuario, "seguimiento 1".into(), false)
+    );
+    assert_eq!(contenidos_en_cola(&modelo), vec!["tres"]);
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+
+    // Cola llena: el texto se queda en el composer y se avisa.
+    for i in 1..MAX_COLA_SEGUIMIENTO_UI {
+        encolar(&mut modelo, &format!("extra {i}"));
+    }
+    assert_eq!(modelo.cola_seguimiento().len(), MAX_COLA_SEGUIMIENTO_UI);
+    assert!(modelo.aviso().is_none());
+    let mut composer = ComposerEstado::default();
+    composer.insertar("sobra");
+    assert_eq!(modelo.preparar_envio(&mut composer), None);
+    assert_eq!(composer.texto(), "sobra");
+    assert!(modelo.aviso().is_some());
+    assert_eq!(modelo.cola_seguimiento().len(), MAX_COLA_SEGUIMIENTO_UI);
+
+    // Al liberar sitio el aviso desaparece.
+    let primero = modelo.cola_seguimiento()[0].id;
+    assert!(modelo.cancelar_seguimiento(primero));
+    assert!(modelo.aviso().is_none());
+}
+
+#[test]
+fn seguimiento_en_cola_no_se_autodespacha_tras_interrupcion_o_fallo() {
+    let mut modelo = modelo_vacio();
+    let hilo = modelo.hilo();
+
+    // Interrupcion.
+    modelo.marcar_envio_iniciado("a");
+    let b = encolar(&mut modelo, "b");
+    modelo.aplicar_notificacion(&NotificacionHilo::TurnoInterrumpido { hilo });
+    assert!(!modelo.tiene_turno_activo());
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+    assert_eq!(contenidos_en_cola(&modelo), vec!["b"]);
+    assert!(modelo.cola_en_pausa());
+    assert_eq!(modelo.enviar_seguimiento_en_pausa(b).as_deref(), Some("b"));
+    assert_eq!(modelo.estado(), &EstadoVistaTurno::Iniciando);
+    assert!(modelo.cola_seguimiento().is_empty());
+    assert!(!modelo.cola_en_pausa());
+
+    // Fallo del turno.
+    let c = encolar(&mut modelo, "c");
+    modelo.aplicar_evento(fin(EstadoTurno::Fallido, RazonFinTurno::Error, None));
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+    assert_eq!(contenidos_en_cola(&modelo), vec!["c"]);
+    assert!(modelo.cancelar_seguimiento(c));
+    assert!(modelo.cola_seguimiento().is_empty());
+
+    // Cancelacion desde el agente.
+    modelo.marcar_envio_iniciado("d");
+    let e = encolar(&mut modelo, "e");
+    modelo.aplicar_evento(fin(EstadoTurno::Cancelado, RazonFinTurno::Cancelado, None));
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+    // Con un turno en curso no se envia a mano.
+    modelo.marcar_envio_iniciado("f");
+    assert_eq!(modelo.enviar_seguimiento_en_pausa(e), None);
+    assert_eq!(contenidos_en_cola(&modelo), vec!["e"]);
+
+    // Caida del proceso.
+    modelo.aplicar_evento(EventoMotor::TurnoAbortadoPorCaida {
+        turno: TurnoId::nuevo(),
+    });
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+
+    // Error de la sesion.
+    assert_eq!(modelo.enviar_seguimiento_en_pausa(e).as_deref(), Some("e"));
+    encolar(&mut modelo, "g");
+    modelo.aplicar_notificacion(&NotificacionHilo::Error {
+        hilo,
+        mensaje: "se cortó".into(),
+    });
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+    assert_eq!(contenidos_en_cola(&modelo), vec!["g"]);
+    assert_eq!(
+        modelo.enviar_seguimiento_en_pausa(SeguimientoId(u64::MAX)),
+        None
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn puente_despacha_el_seguimiento_al_completar_y_no_tras_interrumpir() {
+    let (almacen, hilo) = almacen_con_hilo();
+    let almacen = Arc::new(Mutex::new(almacen));
+    let registro = Arc::new(Mutex::new(Registro::default()));
+    let (eventos_tx, eventos_rx) = mpsc::unbounded_channel();
+    let fabrica = FabricaFalsa {
+        inicios: Arc::new(AtomicUsize::new(0)),
+        registro: registro.clone(),
+        eventos: Mutex::new(Some(eventos_rx)),
+    };
+    let (puente, mut notificaciones) = PuenteMotor::nuevo(almacen.clone(), fabrica);
+    let mut modelo = ModeloHilo::cargar(&almacen.lock().unwrap(), hilo).expect("cargar");
+
+    let mut composer = ComposerEstado::default();
+    composer.insertar("hola");
+    let texto = enviar_ahora(&mut modelo, &mut composer);
+    puente.enviar(OrdenHilo::EnviarMensaje {
+        hilo,
+        contenido: texto,
+    });
+    modelo.aplicar_notificacion(&recibir(&mut notificaciones).await);
+    assert_eq!(modelo.estado(), &EstadoVistaTurno::Corriendo);
+    encolar(&mut modelo, "siguiente");
+
+    eventos_tx.send(parcial("respuesta")).unwrap();
+    modelo.aplicar_notificacion(&recibir(&mut notificaciones).await);
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+
+    eventos_tx
+        .send(fin(
+            EstadoTurno::Completado,
+            RazonFinTurno::Completado,
+            None,
+        ))
+        .unwrap();
+    modelo.aplicar_notificacion(&recibir(&mut notificaciones).await);
+    let contenido = modelo
+        .despachar_siguiente_seguimiento()
+        .expect("seguimiento despachado");
+    puente.enviar(OrdenHilo::EnviarMensaje { hilo, contenido });
+    let n = recibir(&mut notificaciones).await;
+    assert_eq!(n, NotificacionHilo::TurnoIniciado { hilo });
+    modelo.aplicar_notificacion(&n);
+    assert_eq!(
+        registro.lock().unwrap().mensajes,
+        vec!["hola".to_owned(), "siguiente".to_owned()]
+    );
+
+    // Tras interrumpir, lo encolado espera una decision del usuario.
+    encolar(&mut modelo, "no se envia solo");
+    puente.enviar(OrdenHilo::InterrumpirTurno { hilo });
+    let n = recibir(&mut notificaciones).await;
+    assert_eq!(n, NotificacionHilo::TurnoInterrumpido { hilo });
+    modelo.aplicar_notificacion(&n);
+    assert_eq!(modelo.despachar_siguiente_seguimiento(), None);
+    assert_eq!(contenidos_en_cola(&modelo), vec!["no se envia solo"]);
+
+    drop(puente);
     assert_eq!(registro.lock().unwrap().mensajes.len(), 2);
 }

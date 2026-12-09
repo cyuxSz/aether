@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aether_core::almacen::{Almacen, ErrorAlmacen};
-use aether_core::dominio::{CheckpointTurno, Instante, WorktreeHilo};
+use aether_core::dominio::{CheckpointTurno, EstadoTurno, Instante, Proyecto, Turno, WorktreeHilo};
 use aether_core::ids::{HiloId, MensajeId, ProyectoId, TurnoId};
 use aether_core::orquestador::{Comando, ErrorDecision, Estado, Evento, aplicar, decidir};
 
@@ -140,7 +140,7 @@ fn decision(r: Result<Vec<aether_core::almacen::EventoConfirmado>, ErrorAlmacen>
     }
 }
 
-// ---------- esquema v2 ----------
+// ---------- esquema v4 ----------
 
 /// Esquema v1 tal como lo dejaba la version anterior del almacen.
 const ESQUEMA_V1: &str = "
@@ -193,17 +193,18 @@ PRAGMA user_version = 1;
 ";
 
 #[test]
-fn bd_nueva_queda_en_v2() {
+fn bd_nueva_queda_en_v4() {
     let almacen = Almacen::en_memoria().unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
 }
 
 #[test]
-fn bd_v1_con_datos_migra_a_v2_y_los_conserva() {
+fn bd_v1_con_datos_migra_a_v4_y_los_conserva() {
     let bd = BdTemporal::nueva("v1");
     let proyecto = ProyectoId::nuevo();
     let hilo = HiloId::nuevo();
     let turno = TurnoId::nuevo();
+    let mensaje = MensajeId::nuevo();
     {
         let conn = rusqlite::Connection::open(&bd.0).unwrap();
         conn.execute_batch(ESQUEMA_V1).unwrap();
@@ -224,14 +225,34 @@ fn bd_v1_con_datos_migra_a_v2_y_los_conserva() {
             [turno.to_string(), hilo.to_string()],
         )
         .unwrap();
+        let evento = Evento::ProyectoCreado {
+            proyecto: Proyecto {
+                id: proyecto,
+                nombre: "demo".into(),
+                ruta: "/datos/proyectos/demo".into(),
+            },
+        };
         conn.execute(
-            "INSERT INTO eventos (tipo, json, creado) VALUES ('x', '{}', 1)",
-            [],
+            "INSERT INTO eventos (tipo, json, creado) VALUES (?1, ?2, 1)",
+            [evento.tipo(), &serde_json::to_string(&evento).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mensajes (id, hilo, turno, rol, contenido, creado)
+             VALUES (?1, ?2, ?3, 'usuario', 'hola', 1)",
+            [mensaje.to_string(), hilo.to_string(), turno.to_string()],
         )
         .unwrap();
     }
     let mut almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
+    let eventos = almacen.eventos_desde(0).unwrap();
+    assert_eq!(eventos.len(), 1);
+    assert_eq!(eventos[0].evento.tipo(), "proyecto_creado");
+    let mensajes = almacen.mensajes_de_hilo(hilo).unwrap();
+    assert_eq!(mensajes.len(), 1);
+    assert_eq!(mensajes[0].id, mensaje);
+    assert_eq!(mensajes[0].contenido, "hola");
     assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
     assert_eq!(almacen.hilos_de_proyecto(proyecto).unwrap().len(), 1);
     assert_eq!(almacen.turnos_de_hilo(hilo).unwrap().len(), 1);
@@ -241,16 +262,108 @@ fn bd_v1_con_datos_migra_a_v2_y_los_conserva() {
     drop(almacen);
     // Reabrir una BD ya migrada no vuelve a migrar ni falla.
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
+    assert!(almacen.worktree_de_hilo(hilo).unwrap().is_some());
+}
+
+#[test]
+fn bd_v3_con_datos_migra_a_v4_y_los_conserva() {
+    let bd = BdTemporal::nueva("v3-a-v4");
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    {
+        let conn = rusqlite::Connection::open(&bd.0).unwrap();
+        conn.execute_batch(ESQUEMA_V1).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cuotas (
+                proveedor TEXT PRIMARY KEY,
+                usado_pct INTEGER CHECK (usado_pct IS NULL OR (usado_pct >= 0 AND usado_pct <= 100)),
+                ventana TEXT,
+                reinicio INTEGER,
+                agotada INTEGER NOT NULL CHECK (agotada IN (0, 1)),
+                costo_usd REAL CHECK (costo_usd IS NULL OR costo_usd >= 0.0),
+                actualizado INTEGER NOT NULL
+            );
+            CREATE TABLE sesiones_hilo (
+                hilo TEXT PRIMARY KEY REFERENCES hilos(id),
+                tipo TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                actualizado INTEGER NOT NULL
+            );
+            CREATE TABLE ajustes_proyecto (
+                proyecto TEXT NOT NULL REFERENCES proyectos(id),
+                clave TEXT NOT NULL,
+                valor TEXT NOT NULL,
+                PRIMARY KEY (proyecto, clave)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO proyectos (id, nombre, ruta) VALUES (?1, 'demo', '/datos/proyectos/demo')",
+            [proyecto.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hilos (id, proyecto, titulo, proveedor, estado)
+             VALUES (?1, ?2, 'Principal', 'claude', 'inactivo')",
+            [hilo.to_string(), proyecto.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cuotas (proveedor, usado_pct, agotada, actualizado)
+             VALUES ('claude', 40, 0, 7)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sesiones_hilo (hilo, tipo, session_id, actualizado)
+             VALUES (?1, 'claude', 'sesion-previa', 9)",
+            [hilo.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ajustes_proyecto (proyecto, clave, valor) VALUES (?1, 'modelo', 'sonnet')",
+            [proyecto.to_string()],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let mut almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
+    assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
+    assert_eq!(almacen.hilos_de_proyecto(proyecto).unwrap().len(), 1);
+    assert_eq!(
+        almacen
+            .cuota("claude")
+            .unwrap()
+            .expect("cuota previa")
+            .usado_pct,
+        Some(40)
+    );
+    assert_eq!(
+        almacen
+            .sesion_de_hilo(hilo)
+            .unwrap()
+            .expect("sesion previa")
+            .session_id,
+        "sesion-previa"
+    );
+    assert_eq!(
+        almacen.ajuste_proyecto(proyecto, "modelo").unwrap(),
+        Some("sonnet".into())
+    );
+    assert_eq!(almacen.worktree_de_hilo(hilo).unwrap(), None);
+    assert!(almacen.checkpoints_de_hilo(hilo).unwrap().is_empty());
+    almacen.ejecutar(asignar(hilo), T1).unwrap();
     assert!(almacen.worktree_de_hilo(hilo).unwrap().is_some());
 }
 
 #[test]
 fn bd_con_version_mas_nueva_se_rechaza() {
-    let bd = BdTemporal::nueva("v3");
+    let bd = BdTemporal::nueva("v5");
     {
         let conn = rusqlite::Connection::open(&bd.0).unwrap();
-        conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
     }
     let r = Almacen::abrir(&bd.0);
     assert!(
@@ -758,4 +871,218 @@ fn decidir_produce_los_eventos_nuevos_con_su_tipo_serializado() {
         let vuelta: Evento = serde_json::from_value(json).unwrap();
         assert_eq!(&vuelta, evento);
     }
+}
+
+// ---------- unicidad, orden y validacion en la proyeccion ----------
+
+#[test]
+fn referencia_de_checkpoint_no_se_reutiliza_en_el_mismo_hilo() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (proyecto, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let primero = iniciar_turno_con_checkpoint(&mut almacen, hilo, 1, COMMIT_A);
+    terminar(&mut almacen, primero);
+    let nuevo = TurnoId::nuevo();
+    let r = almacen.ejecutar_varios(
+        &[
+            Comando::IniciarTurno { id: nuevo, hilo },
+            registrar(hilo, nuevo, 1, COMMIT_B),
+        ],
+        T1,
+    );
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(almacen.checkpoints_de_hilo(hilo).unwrap().len(), 1);
+    assert_eq!(almacen.turnos_de_hilo(hilo).unwrap().len(), 1);
+
+    // El mismo numero sigue siendo valido en otro hilo.
+    let otro = HiloId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::CrearHilo {
+                id: otro,
+                proyecto,
+                titulo: "Otro".into(),
+                proveedor: "claude".into(),
+            },
+            T0,
+        )
+        .unwrap();
+    iniciar_turno_con_checkpoint(&mut almacen, otro, 1, COMMIT_B);
+}
+
+#[test]
+fn checkpoints_salen_en_el_orden_de_creacion_de_los_turnos() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let mut crear = |numero: u32, inicio: Instante, commit: &str| {
+        let turno = TurnoId::nuevo();
+        almacen
+            .ejecutar_varios(
+                &[
+                    Comando::IniciarTurno { id: turno, hilo },
+                    registrar(hilo, turno, numero, commit),
+                ],
+                inicio,
+            )
+            .unwrap();
+        almacen
+            .ejecutar(Comando::TerminarTurno { turno, exito: true }, inicio)
+            .unwrap();
+        turno
+    };
+    let primero = crear(1, Instante(20), COMMIT_A);
+    let segundo = crear(2, Instante(10), COMMIT_B);
+    let orden: Vec<_> = almacen
+        .checkpoints_de_hilo(hilo)
+        .unwrap()
+        .iter()
+        .map(|c| c.turno)
+        .collect();
+    assert_eq!(orden, vec![primero, segundo]);
+}
+
+fn worktree_evento(hilo: HiloId, ruta: &str, rama: &str) -> Evento {
+    Evento::WorktreeAsignado {
+        worktree: WorktreeHilo {
+            hilo,
+            ruta: ruta.into(),
+            rama: rama.into(),
+        },
+    }
+}
+
+#[test]
+fn commit_directo_no_reserva_dos_veces_la_misma_ruta() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (proyecto, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let otro = HiloId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::CrearHilo {
+                id: otro,
+                proyecto,
+                titulo: "Otro".into(),
+                proveedor: "claude".into(),
+            },
+            T0,
+        )
+        .unwrap();
+    almacen
+        .commit(vec![worktree_evento(hilo, RUTA_WT, "aether/a")], T1)
+        .unwrap();
+    let con_barra = format!("{RUTA_WT}/");
+    let r = almacen.commit(vec![worktree_evento(otro, &con_barra, "aether/b")], T1);
+    assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
+    assert_eq!(almacen.worktree_de_hilo(otro).unwrap(), None);
+    almacen
+        .commit(vec![worktree_evento(otro, RUTA_OTRA, "aether/b")], T1)
+        .unwrap();
+}
+
+#[test]
+fn commit_directo_rechaza_worktree_con_campos_invalidos() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    for (ruta, rama) in [
+        ("relativa/wt", "aether/a"),
+        (RUTA_WT, "HEAD"),
+        (RUTA_WT, "+x"),
+    ] {
+        let r = almacen.commit(vec![worktree_evento(hilo, ruta, rama)], T1);
+        assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
+    }
+    assert_eq!(almacen.worktree_de_hilo(hilo).unwrap(), None);
+}
+
+#[test]
+fn rutas_con_separadores_repetidos_son_la_misma() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (proyecto, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let otro = HiloId::nuevo();
+    almacen
+        .ejecutar(
+            Comando::CrearHilo {
+                id: otro,
+                proyecto,
+                titulo: "Otro".into(),
+                proveedor: "claude".into(),
+            },
+            T0,
+        )
+        .unwrap();
+    almacen.ejecutar(asignar(hilo), T1).unwrap();
+    let e = decision(almacen.ejecutar(
+        Comando::AsignarWorktree {
+            hilo: otro,
+            ruta: RUTA_WT.replace("datos", "datos/"),
+            rama: "aether/b".into(),
+        },
+        T1,
+    ));
+    assert!(matches!(e, ErrorDecision::WorktreeRutaEnUso(_)), "{e:?}");
+}
+
+#[test]
+fn rama_con_mas_inicial_se_rechaza() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let e = decision(almacen.ejecutar(
+        Comando::AsignarWorktree {
+            hilo,
+            ruta: RUTA_WT.into(),
+            rama: "+topic".into(),
+        },
+        T1,
+    ));
+    assert!(
+        matches!(e, ErrorDecision::WorktreeInvalido { campo: "rama" }),
+        "{e:?}"
+    );
+}
+
+fn turno_directo(hilo: HiloId, id: TurnoId, estado: EstadoTurno) -> Evento {
+    Evento::TurnoIniciado {
+        turno: Turno {
+            id,
+            hilo,
+            estado,
+            inicio: T1,
+            fin: None,
+        },
+    }
+}
+
+#[test]
+fn commit_directo_rechaza_referencia_de_checkpoint_distinta_de_la_exacta() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let turno = TurnoId::nuevo();
+    let r = almacen.commit(
+        vec![
+            turno_directo(hilo, turno, EstadoTurno::Corriendo),
+            Evento::CheckpointRegistrado {
+                checkpoint: CheckpointTurno {
+                    turno,
+                    hilo,
+                    numero: 1,
+                    referencia: "refs/heads/main".into(),
+                    commit: COMMIT_A.into(),
+                },
+            },
+        ],
+        T1,
+    );
+    assert!(matches!(r, Err(ErrorAlmacen::Inconsistente(_))), "{r:?}");
+    assert!(almacen.turnos_de_hilo(hilo).unwrap().is_empty());
+}
+
+#[test]
+fn checkpoint_de_turno_pendiente_se_rechaza_en_la_decision() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    let (_, hilo) = crear_proyecto_y_hilo(&mut almacen);
+    let turno = TurnoId::nuevo();
+    almacen
+        .commit(vec![turno_directo(hilo, turno, EstadoTurno::Pendiente)], T1)
+        .unwrap();
+    let e = decision(almacen.ejecutar(registrar(hilo, turno, 1, COMMIT_A), T1));
+    assert!(matches!(e, ErrorDecision::TurnoNoCorriendo(_)), "{e:?}");
 }

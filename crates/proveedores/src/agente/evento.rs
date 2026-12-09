@@ -15,6 +15,7 @@ use crate::claude::{
 };
 
 use super::ErrorAgente;
+use super::cuota::{LecturaCuota, detectar_cuota_agotada};
 
 /// Tamaño máximo en bytes de la salida resumida de una herramienta.
 pub const MAX_BYTES_SALIDA_RESUMIDA: usize = 512;
@@ -141,6 +142,8 @@ pub enum EventoAgente {
     },
     /// Información de límites de tasa reportada por Claude Code.
     LimiteTasa(LimiteTasa),
+    /// Lectura de cuota normalizada desde mensajes de protocolo o errores de turno.
+    Cuota(LecturaCuota),
     /// Finalización del turno en curso.
     FinTurno {
         razon: RazonFinTurno,
@@ -194,7 +197,14 @@ impl TraductorClaude {
             EventoClaude::Asistente(msg) => self.traducir_asistente(msg),
             EventoClaude::Usuario(msg) => self.traducir_usuario(msg),
             EventoClaude::EventoStream(ev) => self.traducir_stream(ev),
-            EventoClaude::LimiteTasa(l) => vec![EventoAgente::LimiteTasa(l)],
+            EventoClaude::LimiteTasa(l) => {
+                let lectura = LecturaCuota::desde_limite_tasa(&l);
+                let mut eventos = vec![EventoAgente::LimiteTasa(l)];
+                if lectura.tiene_datos() {
+                    eventos.push(EventoAgente::Cuota(lectura));
+                }
+                eventos
+            }
             EventoClaude::SolicitudAprobacion(sol) => vec![traducir_aprobacion_claude(sol)],
             EventoClaude::SolicitudAprobacionRechazada { solicitud, motivo } => {
                 let descripcion = descripcion_aprobacion_claude(&solicitud);
@@ -381,6 +391,20 @@ impl TraductorClaude {
                 _ => (RazonFinTurno::Completado, None),
             }
         };
+        let es_error = res.es_error || res.subtype.starts_with("error");
+        if razon == RazonFinTurno::Error {
+            let texto = mensaje_error.as_deref().unwrap_or_default();
+            if let Some(lectura) = detectar_cuota_agotada(None, texto, None) {
+                eventos.push(EventoAgente::Cuota(lectura));
+            }
+        } else if !es_error
+            && let Some(costo) = res.costo_total_usd.filter(|c| c.is_finite() && *c >= 0.0)
+        {
+            eventos.push(EventoAgente::Cuota(LecturaCuota {
+                costo_usd: Some(costo),
+                ..LecturaCuota::default()
+            }));
+        }
         eventos.push(EventoAgente::FinTurno {
             razon,
             mensaje_error,
@@ -581,12 +605,17 @@ pub fn traducir_acp(evento: EventoAcp) -> Vec<EventoAgente> {
                     salida,
                 }]
             }
-            DetalleActualizacion::Uso(u) => vec![EventoAgente::Uso {
-                tokens_entrada: None,
-                tokens_salida: None,
-                tokens_total: u.usados,
-                costo_usd: u.costo.filter(|c| c.moneda == "USD").map(|c| c.monto),
-            }],
+            DetalleActualizacion::Uso(u) => {
+                let lectura = LecturaCuota::desde_uso_acp(&u);
+                let mut eventos = vec![EventoAgente::Uso {
+                    tokens_entrada: None,
+                    tokens_salida: None,
+                    tokens_total: u.usados,
+                    costo_usd: u.costo.filter(|c| c.moneda == "USD").map(|c| c.monto),
+                }];
+                eventos.extend(lectura.map(EventoAgente::Cuota));
+                eventos
+            }
             DetalleActualizacion::ComandosDisponibles(_) | DetalleActualizacion::InfoSesion(_) => {
                 Vec::new()
             }
@@ -635,10 +664,19 @@ pub fn traducir_acp(evento: EventoAcp) -> Vec<EventoAgente> {
             });
             eventos
         }
-        EventoAcp::ErrorTurno(e) => vec![EventoAgente::FinTurno {
-            razon: RazonFinTurno::Error,
-            mensaje_error: Some(format!("({}) {}", e.codigo, e.mensaje)),
-        }],
+        EventoAcp::ErrorTurno(e) => {
+            let mut eventos = Vec::new();
+            if let Some(lectura) =
+                detectar_cuota_agotada(Some(e.codigo), &e.mensaje, e.datos.as_ref())
+            {
+                eventos.push(EventoAgente::Cuota(lectura));
+            }
+            eventos.push(EventoAgente::FinTurno {
+                razon: RazonFinTurno::Error,
+                mensaje_error: Some(format!("({}) {}", e.codigo, e.mensaje)),
+            });
+            eventos
+        }
         EventoAcp::Desconocido(v) => vec![EventoAgente::Otro(v)],
         EventoAcp::LineaCruda(l) => vec![EventoAgente::Aviso { texto: l }],
     }

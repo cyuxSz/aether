@@ -72,11 +72,13 @@ fn argumentos_base_y_opcionales() {
             "stream-json",
             "--verbose",
             "--permission-mode",
-            "default",
+            "manual",
             "--permission-prompts",
             "host",
             "--permission-prompt-tool",
             "stdio",
+            "--settings",
+            "{\"permissions\":{\"ask\":[\"Write\",\"Edit\",\"NotebookEdit\",\"Bash\",\"PowerShell\"]}}",
         ]
     );
 
@@ -97,11 +99,13 @@ fn argumentos_base_y_opcionales() {
             "stream-json",
             "--verbose",
             "--permission-mode",
-            "default",
+            "manual",
             "--permission-prompts",
             "host",
             "--permission-prompt-tool",
             "stdio",
+            "--settings",
+            "{\"permissions\":{\"ask\":[\"Write\",\"Edit\",\"NotebookEdit\",\"Bash\",\"PowerShell\"]}}",
             "--model",
             "claude-haiku-5-5",
             "--resume",
@@ -109,6 +113,42 @@ fn argumentos_base_y_opcionales() {
             "--include-partial-messages",
         ]
     );
+}
+
+/// Herramientas integradas que pueden modificar archivos o ejecutar comandos.
+const HERRAMIENTAS_QUE_MODIFICAN: &[&str] =
+    &["Write", "Edit", "NotebookEdit", "Bash", "PowerShell"];
+
+#[test]
+fn herramientas_que_modifican_siempre_piden_aprobacion_al_host() {
+    let args = ConfigClaude::default().argumentos().expect("argumentos");
+    // Modo documentado del CLI (el alias `default` ya no figura en `--help`).
+    let modo = args
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("modo");
+    assert_eq!(args[modo + 1], "manual");
+    // Reglas `ask` por flag: prevalecen sobre las `allow` de cualquier archivo
+    // de configuración, así que estas herramientas siempre llegan al host.
+    let pos = args
+        .iter()
+        .position(|a| a == "--settings")
+        .expect("--settings");
+    let ajustes: serde_json::Value = serde_json::from_str(&args[pos + 1]).expect("JSON válido");
+    let ask: Vec<&str> = ajustes["permissions"]["ask"]
+        .as_array()
+        .expect("lista ask")
+        .iter()
+        .map(|v| v.as_str().expect("nombre"))
+        .collect();
+    for h in HERRAMIENTAS_QUE_MODIFICAN {
+        assert!(ask.contains(h), "{h} debe pedir aprobación");
+    }
+    assert!(ajustes["permissions"].get("allow").is_none());
+    assert!(ajustes["permissions"].get("defaultMode").is_none());
+    for prohibido in ["bypassPermissions", "acceptEdits", "dontAsk", "auto"] {
+        assert!(!args.iter().any(|a| a == prohibido), "{prohibido}");
+    }
 }
 
 #[test]
@@ -244,11 +284,13 @@ async fn e2e_argumentos_llegan_al_proceso() {
                     "stream-json",
                     "--verbose",
                     "--permission-mode",
-                    "default",
+                    "manual",
                     "--permission-prompts",
                     "host",
                     "--permission-prompt-tool",
                     "stdio",
+                    "--settings",
+                    "{\"permissions\":{\"ask\":[\"Write\",\"Edit\",\"NotebookEdit\",\"Bash\",\"PowerShell\"]}}",
                     "--model",
                     "haiku",
                     "--resume",

@@ -1121,3 +1121,98 @@ async fn sin_opcion_de_worktree_el_motor_no_toca_git() {
     assert_eq!(git(&repo, &["status", "--porcelain"]), estado_antes);
     let _ = con_limite(motor.cerrar()).await.expect("cerrar");
 }
+
+/// Claude relativo al worktree que además registra los argumentos de cada arranque.
+fn config_claude_con_registro(registro: &Path) -> ConfigAgente {
+    let mut config = config_claude_relativa(false);
+    if let ConfigAgente::Claude(c) = &mut config {
+        c.env.push((
+            OsString::from("AETHER_PRUEBA_REGISTRO_ARGS"),
+            registro.as_os_str().to_owned(),
+        ));
+    }
+    config
+}
+
+fn arranques(registro: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(registro)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).expect("línea JSON");
+            serde_json::from_value(v["args"].clone()).expect("argumentos")
+        })
+        .collect()
+}
+
+fn reanuda_con(args: &[String], id: &str) -> bool {
+    args.windows(2).any(|w| w[0] == "--resume" && w[1] == id)
+}
+
+#[tokio::test]
+async fn worktree_guarda_la_sesion_y_la_reanuda_en_el_worktree() {
+    let (tmp, repo) = repo_con_fixture("");
+    let base = tmp.path().join("worktrees");
+    let registro = tmp.path().join("args.ndjson");
+    let (almacen, proyecto) = almacen_con_proyecto(&repo);
+
+    let mut motor = MotorHilo::crear_con_worktree(
+        Arc::clone(&almacen),
+        proyecto,
+        "Hilo",
+        "claude",
+        config_claude_con_registro(&registro),
+        opciones(&base),
+    )
+    .expect("crear motor con worktree");
+    let hilo = motor.hilo_id();
+    assert!(
+        almacen
+            .lock()
+            .expect("lock")
+            .sesion_de_hilo(hilo)
+            .expect("consulta")
+            .is_none()
+    );
+    turno_completo(&mut motor).await;
+    let guardada = almacen
+        .lock()
+        .expect("lock")
+        .sesion_de_hilo(hilo)
+        .expect("consulta")
+        .expect("sesión guardada tras el primer turno");
+    assert_eq!(guardada.tipo, "claude");
+
+    // Pausa por inactividad: la sesión relanzada reanuda y sigue en el worktree
+    // (el fixture relativo solo existe allí).
+    let plazo = aether_motor::PLAZO_INACTIVIDAD_DEFECTO;
+    let r = con_limite(motor.cerrar_si_inactivo_en(motor.ultima_actividad() + plazo, plazo)).await;
+    assert!(matches!(r, Ok(Some(_))), "{r:?}");
+    turno_completo(&mut motor).await;
+    let _ = con_limite(motor.cerrar()).await.expect("cerrar");
+
+    // Un motor nuevo sobre el mismo hilo lanza con la sesión guardada.
+    let mut motor = MotorHilo::preparar_con_worktree(
+        Arc::clone(&almacen),
+        hilo,
+        config_claude_con_registro(&registro),
+        opciones(&base),
+    )
+    .expect("preparar motor");
+    turno_completo(&mut motor).await;
+    let _ = con_limite(motor.cerrar()).await.expect("cerrar");
+
+    let llamadas = arranques(&registro);
+    assert_eq!(llamadas.len(), 3, "{llamadas:?}");
+    assert!(!llamadas[0].iter().any(|a| a == "--resume"), "{llamadas:?}");
+    assert!(
+        reanuda_con(&llamadas[1], &guardada.session_id),
+        "{llamadas:?}"
+    );
+    assert!(
+        reanuda_con(&llamadas[2], &guardada.session_id),
+        "{llamadas:?}"
+    );
+    assert_eq!(cantidad_worktrees(&repo), 2);
+}
