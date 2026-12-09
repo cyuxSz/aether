@@ -45,12 +45,17 @@ pub enum EstadoTurno {
     Completado,
     Fallido,
     Cancelado,
+    /// Cerrado sin respuesta del agente (p. ej. tras un cierre inesperado de la app).
+    Interrumpido,
 }
 
 impl EstadoTurno {
     /// Un turno terminal ya no cambia de estado.
     pub fn es_terminal(self) -> bool {
-        matches!(self, Self::Completado | Self::Fallido | Self::Cancelado)
+        matches!(
+            self,
+            Self::Completado | Self::Fallido | Self::Cancelado | Self::Interrumpido
+        )
     }
 }
 
@@ -168,6 +173,7 @@ texto_de_enum!(EstadoTurno {
     Completado => "completado",
     Fallido => "fallido",
     Cancelado => "cancelado",
+    Interrumpido => "interrumpido",
 });
 texto_de_enum!(Rol {
     Usuario => "usuario",
