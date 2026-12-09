@@ -109,6 +109,31 @@ impl Repo {
         git(&self.raiz, &args!["branch", "-D", "--", rama])?;
         Ok(())
     }
+
+    /// Indica si git ignora `ruta` (relativa a la raíz del repo) según `.gitignore`,
+    /// `info/exclude` y `core.excludesFile`. Un archivo versionado nunca cuenta como
+    /// ignorado. `check-ignore` compara la ruta tal cual, sin expandir comodines; se
+    /// rechazan las rutas con `:` para que git no lea un prefijo mágico (`:(...)`).
+    pub fn esta_ignorada(&self, ruta: &Path) -> Result<bool, GitError> {
+        let relativa_simple = ruta
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        let con_dos_puntos = ruta.to_string_lossy().contains(':');
+        if ruta.as_os_str().is_empty() || !relativa_simple || con_dos_puntos {
+            return Err(GitError::ArgumentoInvalido(format!(
+                "la ruta {} debe ser relativa a la raíz, sin `.`, `..` ni `:`",
+                ruta.display()
+            )));
+        }
+        match git(&self.raiz, &args!["check-ignore", "-q", "--", ruta]) {
+            Ok(_) => Ok(true),
+            // `check-ignore` termina con 1 cuando la ruta no está ignorada.
+            Err(GitError::Comando {
+                codigo: Some(1), ..
+            }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Parsea `worktree list --porcelain -z`: campos terminados en NUL, registros separados

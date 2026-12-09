@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod motor;
+pub mod preparacion;
 
 pub use error::ErrorMotor;
 pub use motor::{
