@@ -71,7 +71,7 @@
       "nombre": "Gemini CLI",
       "ejecutables": ["gemini"],
       "protocolo": "acp",
-      "argumentos": ["--experimental-acp"],
+      "argumentos": ["--acp"],
       "argumentos_version": ["--version"],
       "capacidades": {
         "aprobaciones": true,
