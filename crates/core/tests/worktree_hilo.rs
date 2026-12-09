@@ -140,7 +140,7 @@ fn decision(r: Result<Vec<aether_core::almacen::EventoConfirmado>, ErrorAlmacen>
     }
 }
 
-// ---------- esquema v2 ----------
+// ---------- esquema v4 ----------
 
 /// Esquema v1 tal como lo dejaba la version anterior del almacen.
 const ESQUEMA_V1: &str = "
@@ -193,13 +193,13 @@ PRAGMA user_version = 1;
 ";
 
 #[test]
-fn bd_nueva_queda_en_v2() {
+fn bd_nueva_queda_en_v4() {
     let almacen = Almacen::en_memoria().unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
 }
 
 #[test]
-fn bd_v1_con_datos_migra_a_v2_y_los_conserva() {
+fn bd_v1_con_datos_migra_a_v4_y_los_conserva() {
     let bd = BdTemporal::nueva("v1");
     let proyecto = ProyectoId::nuevo();
     let hilo = HiloId::nuevo();
@@ -231,7 +231,7 @@ fn bd_v1_con_datos_migra_a_v2_y_los_conserva() {
         .unwrap();
     }
     let mut almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
     assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
     assert_eq!(almacen.hilos_de_proyecto(proyecto).unwrap().len(), 1);
     assert_eq!(almacen.turnos_de_hilo(hilo).unwrap().len(), 1);
@@ -241,16 +241,108 @@ fn bd_v1_con_datos_migra_a_v2_y_los_conserva() {
     drop(almacen);
     // Reabrir una BD ya migrada no vuelve a migrar ni falla.
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
+    assert!(almacen.worktree_de_hilo(hilo).unwrap().is_some());
+}
+
+#[test]
+fn bd_v3_con_datos_migra_a_v4_y_los_conserva() {
+    let bd = BdTemporal::nueva("v3-a-v4");
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    {
+        let conn = rusqlite::Connection::open(&bd.0).unwrap();
+        conn.execute_batch(ESQUEMA_V1).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cuotas (
+                proveedor TEXT PRIMARY KEY,
+                usado_pct INTEGER CHECK (usado_pct IS NULL OR (usado_pct >= 0 AND usado_pct <= 100)),
+                ventana TEXT,
+                reinicio INTEGER,
+                agotada INTEGER NOT NULL CHECK (agotada IN (0, 1)),
+                costo_usd REAL CHECK (costo_usd IS NULL OR costo_usd >= 0.0),
+                actualizado INTEGER NOT NULL
+            );
+            CREATE TABLE sesiones_hilo (
+                hilo TEXT PRIMARY KEY REFERENCES hilos(id),
+                tipo TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                actualizado INTEGER NOT NULL
+            );
+            CREATE TABLE ajustes_proyecto (
+                proyecto TEXT NOT NULL REFERENCES proyectos(id),
+                clave TEXT NOT NULL,
+                valor TEXT NOT NULL,
+                PRIMARY KEY (proyecto, clave)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO proyectos (id, nombre, ruta) VALUES (?1, 'demo', '/datos/proyectos/demo')",
+            [proyecto.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hilos (id, proyecto, titulo, proveedor, estado)
+             VALUES (?1, ?2, 'Principal', 'claude', 'inactivo')",
+            [hilo.to_string(), proyecto.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cuotas (proveedor, usado_pct, agotada, actualizado)
+             VALUES ('claude', 40, 0, 7)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sesiones_hilo (hilo, tipo, session_id, actualizado)
+             VALUES (?1, 'claude', 'sesion-previa', 9)",
+            [hilo.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ajustes_proyecto (proyecto, clave, valor) VALUES (?1, 'modelo', 'sonnet')",
+            [proyecto.to_string()],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let mut almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(almacen.version_esquema().unwrap(), 4);
+    assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
+    assert_eq!(almacen.hilos_de_proyecto(proyecto).unwrap().len(), 1);
+    assert_eq!(
+        almacen
+            .cuota("claude")
+            .unwrap()
+            .expect("cuota previa")
+            .usado_pct,
+        Some(40)
+    );
+    assert_eq!(
+        almacen
+            .sesion_de_hilo(hilo)
+            .unwrap()
+            .expect("sesion previa")
+            .session_id,
+        "sesion-previa"
+    );
+    assert_eq!(
+        almacen.ajuste_proyecto(proyecto, "modelo").unwrap(),
+        Some("sonnet".into())
+    );
+    assert_eq!(almacen.worktree_de_hilo(hilo).unwrap(), None);
+    assert!(almacen.checkpoints_de_hilo(hilo).unwrap().is_empty());
+    almacen.ejecutar(asignar(hilo), T1).unwrap();
     assert!(almacen.worktree_de_hilo(hilo).unwrap().is_some());
 }
 
 #[test]
 fn bd_con_version_mas_nueva_se_rechaza() {
-    let bd = BdTemporal::nueva("v3");
+    let bd = BdTemporal::nueva("v5");
     {
         let conn = rusqlite::Connection::open(&bd.0).unwrap();
-        conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
     }
     let r = Almacen::abrir(&bd.0);
     assert!(

@@ -57,6 +57,17 @@ pub(crate) struct EntornoPropio<'a> {
     pub(crate) alternos: Option<&'a OsStr>,
 }
 
+/// `CREATE_NO_WINDOW`: git y gh no abren ventana de consola cuando el host es
+/// una app sin consola (subsistema GUI).
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Flags de creación que se aplican a cada comando en Windows.
+#[cfg(windows)]
+fn flags_creacion() -> u32 {
+    CREATE_NO_WINDOW
+}
+
 /// Ejecuta `programa` en `dir` con una lista blanca de variables `GIT_*` heredadas: solo
 /// se conservan las de `GIT_PERMITIDAS`; el resto se quita del entorno.
 /// La config global y de sistema del usuario se respeta a propósito (es su entorno): por eso
@@ -92,6 +103,8 @@ pub(crate) fn ejecutar_bytes(
         }
     }
     cmd.args(argumentos).current_dir(dir).stdin(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, flags_creacion());
     cmd.env_clear().envs(entorno_git(std::env::vars_os()));
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
@@ -335,6 +348,13 @@ impl Drop for IndiceTemporal {
 #[cfg(test)]
 mod pruebas_entorno {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn git_se_lanza_sin_ventana_de_consola() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        assert_ne!(flags_creacion() & CREATE_NO_WINDOW, 0);
+    }
 
     #[test]
     fn redacta_el_valor_de_message_title_y_body() {
