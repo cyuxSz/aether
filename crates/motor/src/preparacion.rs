@@ -334,9 +334,6 @@ fn pasa_por_git(ruta: &Path, raiz: &Path) -> bool {
 /// Indica si la entrada es un enlace simbólico o cualquier punto de reanálisis
 /// (uniones incluidas en Windows).
 fn es_enlace(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -345,7 +342,7 @@ fn es_enlace(meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Estado de una ruta bajo una raíz, recorriendo cada componente sin seguir enlaces.
