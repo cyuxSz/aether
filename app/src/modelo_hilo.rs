@@ -13,6 +13,7 @@ use aether_motor::EventoMotor;
 use aether_proveedores::acp::ConfigAcp;
 use aether_proveedores::agente::{ConfigAgente, EventoAgente, RazonFinTurno};
 use aether_proveedores::claude::ConfigClaude;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::formato::sanear_linea_agente;
 use crate::markdown::{DocumentoMarkdown, parsear_markdown};
@@ -226,18 +227,21 @@ impl ComposerEstado {
         inicio..fin
     }
 
+    /// Inicio del grafema que termina en `i`: un emoji compuesto o una letra
+    /// con acentos combinados cuentan como un solo paso.
     fn anterior(&self, i: usize) -> usize {
         self.texto[..i]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map_or(0, |(j, _)| j)
     }
 
+    /// Fin del grafema que empieza en `i`.
     fn siguiente(&self, i: usize) -> usize {
         self.texto[i..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map_or(i, |c| i + c.len_utf8())
+            .map_or(i, |g| i + g.len())
     }
 
     /// Coloca el cursor en `i` (ajustado a limite de caracter) sin seleccion.
@@ -372,17 +376,17 @@ impl ComposerEstado {
         self.colocar_cursor(self.fin_linea(self.cursor()));
     }
 
-    /// Offset en la linea que empieza en `inicio` tras `columna` caracteres.
+    /// Offset en la linea que empieza en `inicio` tras `columna` grafemas.
     fn en_columna(&self, inicio: usize, columna: usize) -> usize {
         let fin = self.fin_linea(inicio);
         self.texto[inicio..fin]
-            .char_indices()
+            .grapheme_indices(true)
             .nth(columna)
             .map_or(fin, |(j, _)| inicio + j)
     }
 
     fn columna(&self, i: usize) -> usize {
-        self.texto[self.inicio_linea(i)..i].chars().count()
+        self.texto[self.inicio_linea(i)..i].graphemes(true).count()
     }
 
     pub fn mover_arriba(&mut self) {

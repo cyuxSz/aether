@@ -673,20 +673,32 @@ impl VistaHilo {
         match bloque {
             Bloque::Parrafo(t) => self.texto_md(t, id(), fuente, color, false),
             Bloque::Encabezado { nivel, contenido } => {
-                let caja = div().pt_1();
-                // h4 a h6 no cambian de tamaño: se separan mas y van en el
-                // color secundario para no confundirse con un parrafo en negrita.
+                // Cada nivel baja de tamaño o de peso; h6 usa el color
+                // secundario, que mantiene contraste AA sobre el fondo.
+                let mut fuente = fuente.clone();
                 let (caja, color) = match nivel {
-                    1 => (caja.text_xl(), color),
-                    2 => (caja.text_lg(), color),
-                    3 => (caja.text_base(), color),
-                    _ => (caja.pt_2(), p.secundario),
+                    1 => (div().text_xl(), color),
+                    2 => (div().text_lg(), color),
+                    3 => (div().text_base(), color),
+                    4 => (div().text_sm(), color),
+                    5 => (div().text_size(px(13.)), color),
+                    _ => {
+                        fuente.weight = FontWeight::SEMIBOLD;
+                        (div().text_xs(), p.secundario)
+                    }
                 };
-                caja.child(self.texto_md(contenido, id(), fuente, color, true))
+                // Margen superior salvo cuando el encabezado abre el mensaje.
+                let caja = match (n == 1, nivel) {
+                    (true, _) => caja,
+                    (false, 1..=3) => caja.pt_3(),
+                    (false, _) => caja.pt_2(),
+                };
+                let negrita = *nivel <= 5;
+                caja.child(self.texto_md(contenido, id(), &fuente, color, negrita))
                     .into_any_element()
             }
             Bloque::Lista { ordenada, items } => {
-                let mut lista = div().flex().flex_col().gap_1();
+                let mut lista = div().flex().flex_col().gap_1p5();
                 // Todas las marcas de una lista ordenada miden lo mismo: el
                 // ancho sale de los digitos del mayor numero.
                 let ancho_marca = match ordenada {
@@ -724,7 +736,7 @@ impl VistaHilo {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap_2()
                                     .children(hijos),
                             ),
                     );
@@ -736,7 +748,7 @@ impl VistaHilo {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .pl_3()
                     .border_l_2()
                     .border_color(p.borde_cita)
@@ -750,7 +762,7 @@ impl VistaHilo {
             Bloque::Regla => div()
                 .w_full()
                 .h(px(1.))
-                .my_1()
+                .my_2()
                 .bg(p.separador)
                 .into_any_element(),
         }
@@ -850,7 +862,7 @@ impl VistaHilo {
         div()
             .w_full()
             .px_6()
-            .py_1p5()
+            .py_2()
             .child(
                 div()
                     .w_full()
@@ -941,20 +953,25 @@ impl VistaHilo {
         let cuerpo = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .text_sm()
             .children(hijos)
             .when(en_vivo, |d| {
                 d.child(div().text_xs().text_color(p.terciario).child("…"))
             });
         match rol {
+            // La burbuja se alinea a la derecha como elemento de una columna:
+            // asi su ancho se limita en el eje cruzado antes de medir el alto.
+            // En una fila, el alto se calculaba con el ancho sin limitar y el
+            // texto partido en varias lineas se salia de la burbuja.
             Rol::Usuario => div()
                 .w_full()
                 .flex()
-                .flex_row()
-                .justify_end()
+                .flex_col()
+                .items_end()
                 .px_6()
-                .py_1p5()
+                .pt_4()
+                .pb_3()
                 .child(
                     cuerpo
                         .max_w(rems(40.))
@@ -968,13 +985,13 @@ impl VistaHilo {
             Rol::Asistente => div()
                 .w_full()
                 .px_6()
-                .py_1p5()
+                .py_3()
                 .child(cuerpo.text_color(p.texto))
                 .into_any_element(),
             Rol::Sistema | Rol::Herramienta => div()
                 .w_full()
                 .px_6()
-                .py_1()
+                .py_1p5()
                 .child(cuerpo.text_xs().text_color(p.secundario))
                 .into_any_element(),
         }

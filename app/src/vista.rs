@@ -532,3 +532,36 @@ impl Render for Vista {
             .child(self.panel(&p, cx))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Luminancia relativa segun WCAG 2.x.
+    fn luminancia(c: Rgba) -> f32 {
+        let canal = |v: f32| {
+            if v <= 0.039_28 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * canal(c.r) + 0.7152 * canal(c.g) + 0.0722 * canal(c.b)
+    }
+
+    fn contraste(a: Rgba, b: Rgba) -> f32 {
+        let (la, lb) = (luminancia(a), luminancia(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn texto_y_encabezados_menores_cumplen_aa_en_ambos_temas() {
+        for apariencia in [Apariencia::Claro, Apariencia::Oscuro] {
+            let p = Paleta::de(apariencia);
+            for (nombre, color) in [("texto", p.texto), ("secundario", p.secundario)] {
+                let ratio = contraste(color, p.fondo);
+                assert!(ratio >= 4.5, "{nombre} en {apariencia:?}: {ratio:.2}");
+            }
+        }
+    }
+}
