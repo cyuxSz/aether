@@ -8,8 +8,9 @@ use std::time::{Duration, SystemTime};
 use aether_git::{EntradaEstado, Repo, argumentos_estado, parsear_estado};
 use tempfile::TempDir;
 
-const VARIABLES_GIT: [&str; 13] = [
+const VARIABLES_GIT: [&str; 14] = [
     "GIT_DIR",
+    "GIT_COMMON_DIR",
     "GIT_CONFIG",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
