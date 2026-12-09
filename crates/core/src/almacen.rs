@@ -18,8 +18,9 @@ use crate::dominio::{
 use crate::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
 pub use crate::orquestador::TamanoEstado;
 use crate::orquestador::{
-    Comando, ErrorDecision, Estado, Evento, HistoricoDecision, aplicar, decidir_con_historico,
-    normalizar_proveedor,
+    Comando, ErrorDecision, Estado, Evento, HistoricoDecision, aplicar, clave_ruta,
+    decidir_con_historico, normalizar_proveedor, rama_valida, referencia_esperada,
+    ruta_worktree_valida,
 };
 
 const VERSION_ESQUEMA: i64 = 4;
@@ -151,6 +152,7 @@ CREATE TABLE checkpoints_turno (
     hash_commit TEXT NOT NULL
 );
 CREATE INDEX idx_checkpoints_turno_hilo ON checkpoints_turno(hilo);
+CREATE UNIQUE INDEX idx_checkpoints_turno_referencia ON checkpoints_turno(hilo, numero);
 ";
 
 /// Errores del almacen.
@@ -597,7 +599,7 @@ impl Almacen {
         let mut stmt = self.conn.prepare(
             "SELECT c.turno, c.hilo, c.numero, c.referencia, c.hash_commit
              FROM checkpoints_turno c JOIN turnos t ON t.id = c.turno
-             WHERE c.hilo = ?1 ORDER BY t.inicio, t.rowid, c.rowid",
+             WHERE c.hilo = ?1 ORDER BY t.rowid",
         )?;
         let filas = stmt
             .query_map(params![hilo.to_string()], fila_checkpoint)?
@@ -1419,6 +1421,23 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             una_fila(n, "hilo del turno terminado")?;
         }
         Evento::WorktreeAsignado { worktree } => {
+            if !ruta_worktree_valida(&worktree.ruta) || !rama_valida(&worktree.rama) {
+                return Err(ErrorAlmacen::Inconsistente(
+                    "la ruta o la rama del worktree no son validas".to_string(),
+                ));
+            }
+            let clave = clave_ruta(&worktree.ruta);
+            let mut stmt = tx.prepare("SELECT ruta FROM worktrees_hilo")?;
+            let rutas = stmt
+                .query_map([], |f| f.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            if rutas.iter().any(|r| clave_ruta(r) == clave) {
+                return Err(ErrorAlmacen::Inconsistente(format!(
+                    "la ruta de worktree {} ya esta asignada",
+                    worktree.ruta
+                )));
+            }
             tx.execute(
                 "INSERT INTO worktrees_hilo (hilo, ruta, rama) VALUES (?1, ?2, ?3)",
                 params![worktree.hilo.to_string(), worktree.ruta, worktree.rama],
@@ -1441,6 +1460,11 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
                     "el checkpoint no corresponde a un turno activo del hilo {}",
                     checkpoint.hilo
                 )));
+            }
+            if checkpoint.referencia != referencia_esperada(checkpoint.hilo, checkpoint.numero) {
+                return Err(ErrorAlmacen::Inconsistente(
+                    "la referencia del checkpoint no corresponde a su hilo y numero".to_string(),
+                ));
             }
             tx.execute(
                 "INSERT INTO checkpoints_turno (turno, hilo, numero, referencia, hash_commit)

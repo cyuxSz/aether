@@ -398,13 +398,13 @@ fn vacio(texto: &str) -> bool {
 const PREFIJO_CHECKPOINT: &str = "refs/aether/checkpoints/";
 
 /// Referencia exacta esperada para el checkpoint `numero` del hilo.
-fn referencia_esperada(hilo: HiloId, numero: u32) -> String {
+pub(crate) fn referencia_esperada(hilo: HiloId, numero: u32) -> String {
     format!("{PREFIJO_CHECKPOINT}{hilo}/{numero}")
 }
 
 /// Ruta absoluta formada solo por componentes normales (sin `.` ni `..`) y
 /// sin caracteres de control.
-fn ruta_worktree_valida(ruta: &str) -> bool {
+pub(crate) fn ruta_worktree_valida(ruta: &str) -> bool {
     use std::path::{Component, Path, Prefix};
     if ruta.chars().any(char::is_control)
         || ruta
@@ -429,21 +429,26 @@ fn ruta_worktree_valida(ruta: &str) -> bool {
     inicio && componentes.all(|c| matches!(c, Component::Normal(_) | Component::RootDir))
 }
 
-/// Clave de comparacion de rutas: sin separador final y, en Windows, sin
-/// distinguir mayusculas ni el tipo de separador.
-fn clave_ruta(ruta: &str) -> String {
-    let t = ruta.trim_end_matches(['/', '\\']);
+/// Clave de comparacion de rutas: se arma con los componentes de la
+/// plataforma, asi que ignora separadores repetidos o finales y, en Windows,
+/// tampoco distingue mayusculas ni el tipo de separador.
+pub(crate) fn clave_ruta(ruta: &str) -> String {
+    let componentes: Vec<String> = std::path::Path::new(ruta)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let clave = componentes.join("\0");
     if cfg!(windows) {
-        t.replace('/', "\\").to_lowercase()
+        clave.to_lowercase()
     } else {
-        t.to_string()
+        clave
     }
 }
 
 /// Nombre de rama aceptable como referencia de git.
-fn rama_valida(rama: &str) -> bool {
+pub(crate) fn rama_valida(rama: &str) -> bool {
     !rama.is_empty()
-        && !rama.starts_with(['-', '/', '.'])
+        && !rama.starts_with(['-', '+', '/', '.'])
         && !rama.ends_with(['/', '.'])
         && !rama.ends_with(".lock")
         && rama != "HEAD"
@@ -767,6 +772,12 @@ pub fn decidir_con_historico(
             };
             if t.estado.es_terminal() {
                 return Err(E::TurnoYaTerminado(*turno));
+            }
+            if !matches!(
+                t.estado,
+                EstadoTurno::Corriendo | EstadoTurno::EsperandoAprobacion
+            ) {
+                return Err(E::TurnoNoCorriendo(*turno));
             }
             if estado.turnos_con_checkpoint.contains(turno) {
                 return Err(E::CheckpointYaRegistrado(*turno));
