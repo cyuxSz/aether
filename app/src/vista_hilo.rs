@@ -673,15 +673,16 @@ impl VistaHilo {
         match bloque {
             Bloque::Parrafo(t) => self.texto_md(t, id(), fuente, color, false),
             Bloque::Encabezado { nivel, contenido } => {
-                // Cada nivel baja de tamaño o de peso; h6 usa el color
-                // secundario, que mantiene contraste AA sobre el fondo.
+                // Cada nivel baja de tamaño o de peso; h4-h6 usan el color
+                // secundario, que mantiene contraste AA sobre el fondo y los
+                // distingue de un párrafo en negrita.
                 let mut fuente = fuente.clone();
                 let (caja, color) = match nivel {
                     1 => (div().text_xl(), color),
                     2 => (div().text_lg(), color),
                     3 => (div().text_base(), color),
-                    4 => (div().text_sm(), color),
-                    5 => (div().text_size(px(13.)), color),
+                    4 => (div().text_sm(), p.secundario),
+                    5 => (div().text_size(rems(0.8125)), p.secundario),
                     _ => {
                         fuente.weight = FontWeight::SEMIBOLD;
                         (div().text_xs(), p.secundario)

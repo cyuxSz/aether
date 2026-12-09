@@ -363,9 +363,15 @@ impl ComposerEstado {
     }
 
     fn fin_linea(&self, i: usize) -> usize {
-        self.texto[i..]
-            .find('\n')
-            .map_or(self.texto.len(), |j| i + j)
+        let Some(j) = self.texto[i..].find('\n') else {
+            return self.texto.len();
+        };
+        // "\r\n" es un solo grafema: la línea termina antes del '\r'.
+        if j > 0 && self.texto.as_bytes()[i + j - 1] == b'\r' {
+            i + j - 1
+        } else {
+            i + j
+        }
     }
 
     pub fn mover_inicio_linea(&mut self) {
@@ -409,7 +415,12 @@ impl ComposerEstado {
             return;
         }
         let columna = self.columna(cursor);
-        self.colocar_cursor(self.en_columna(fin + 1, columna));
+        let salto = if self.texto[fin..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        self.colocar_cursor(self.en_columna(fin + salto, columna));
     }
 
     pub fn vaciar(&mut self) {

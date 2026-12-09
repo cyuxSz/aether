@@ -73,3 +73,14 @@ fn arriba_y_abajo_cuentan_la_columna_en_grafemas() {
     c.mover_abajo();
     assert_eq!(c.cursor(), c.texto().len() - 1);
 }
+
+#[test]
+fn fin_de_linea_no_parte_el_retorno_de_carro() {
+    let mut c = composer("a\r\nxyz");
+    c.mover_inicio_linea();
+    c.mover_arriba();
+    c.mover_fin_linea();
+    assert_eq!(c.cursor(), 1);
+    c.mover_abajo();
+    assert_eq!(c.cursor(), 4);
+}
