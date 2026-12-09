@@ -121,6 +121,27 @@ pub struct Aprobacion {
     pub estado: EstadoAprobacion,
 }
 
+/// Worktree propio de un hilo: ruta en disco y rama que lo respalda.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeHilo {
+    pub hilo: HiloId,
+    pub ruta: String,
+    pub rama: String,
+}
+
+/// Checkpoint del arbol de trabajo tomado antes de un turno.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointTurno {
+    pub turno: TurnoId,
+    pub hilo: HiloId,
+    /// Numero del checkpoint dentro del hilo (el de la referencia).
+    pub numero: u32,
+    /// Referencia oculta que apunta al commit del checkpoint.
+    pub referencia: String,
+    /// Hash del commit del checkpoint.
+    pub commit: String,
+}
+
 /// Porcentaje de uso de cuota a partir del cual se avisa al usuario.
 pub const UMBRAL_AVISO_CUOTA_PCT: u8 = 80;
 
