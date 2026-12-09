@@ -377,4 +377,13 @@ impl SesionAgente {
             SesionInterna::Acp { sesion, .. } => sesion.pid(),
         }
     }
+
+    /// Memoria actual del subproceso; `None` si ya terminó o la plataforma no
+    /// permite medirla.
+    pub fn memoria(&self) -> Option<aether_procesos::MemoriaProceso> {
+        match &self.interno {
+            SesionInterna::Claude { sesion, .. } => sesion.memoria(),
+            SesionInterna::Acp { sesion, .. } => sesion.memoria(),
+        }
+    }
 }

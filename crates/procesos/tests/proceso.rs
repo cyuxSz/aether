@@ -143,6 +143,23 @@ async fn eco_ndjson_ida_y_vuelta() {
     assert!(con_limite(p.siguiente_linea()).await.is_none());
 }
 
+// un lanzador `.cmd` (como los que instala npm) sigue con stdin/stdout en pipe.
+#[cfg(windows)]
+#[tokio::test]
+async fn lanzador_cmd_conserva_stdin_y_stdout() {
+    let dir = dir_temporal();
+    let lanzador = dir.path().join("agente.cmd");
+    std::fs::write(&lanzador, format!("@\"{ECO}\" eco\r\n")).expect("escribir .cmd");
+    let mut p = lanzar(Spec::new(&lanzador)).expect("lanzar");
+    p.escribir_json(&json!({"hola": 1}))
+        .await
+        .expect("escribir");
+    assert_eq!(siguiente_json(&mut p).await, json!({"hola": 1}));
+    p.cerrar_stdin().await.expect("cerrar stdin");
+    let t = con_limite(p.esperar()).await.expect("esperar");
+    assert!(t.exito(), "{t:?}");
+}
+
 // líneas no JSON se conservan, en orden.
 #[tokio::test]
 async fn linea_no_json_se_conserva() {
@@ -516,4 +533,40 @@ async fn esperar_sin_consumidor_no_cuelga_con_muchas_lineas() {
     }
     assert!(leidas <= 2 * cap, "se conservaron {leidas} líneas");
     assert!(leidas > 0, "debían conservarse algunas líneas");
+}
+
+// medición de memoria del hijo.
+#[tokio::test]
+async fn memoria_de_proceso_vivo_y_none_al_terminar() {
+    let mut p = lanzar(spec(&["amable"])).expect("lanzar");
+    let m = p.memoria();
+    #[cfg(windows)]
+    {
+        let m = m.expect("memoria del hijo vivo");
+        assert!(m.working_set_bytes > 0, "{m:?}");
+        assert!(m.privada_bytes > 0, "{m:?}");
+    }
+    #[cfg(not(windows))]
+    assert!(m.is_none(), "{m:?}");
+
+    con_limite(p.cerrar_stdin()).await.expect("cerrar stdin");
+    let t = con_limite(p.esperar()).await.expect("esperar");
+    assert!(t.exito(), "{t:?}");
+    assert!(p.memoria().is_none());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn memoria_refleja_reserva_privada_en_windows() {
+    let mut p = lanzar(spec(&["reservar", "32"])).expect("lanzar");
+    assert_eq!(siguiente_json(&mut p).await, json!({"listo": true}));
+    let m = p.memoria().expect("memoria del hijo vivo");
+    assert!(
+        m.privada_bytes >= 30 * 1024 * 1024,
+        "la reserva no se refleja: {m:?}"
+    );
+    con_limite(p.cerrar_stdin()).await.expect("cerrar stdin");
+    let t = con_limite(p.esperar()).await.expect("esperar");
+    assert!(t.exito(), "{t:?}");
+    assert!(p.memoria().is_none());
 }

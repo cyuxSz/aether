@@ -6,4 +6,5 @@ pub mod motor;
 pub use error::ErrorMotor;
 pub use motor::{
     Avance, EventoMotor, MAX_APROBACIONES_EN_ESPERA, MAX_BYTES_BUFER_TEXTO, MotorHilo,
+    PLAZO_INACTIVIDAD_DEFECTO, PLAZO_INACTIVIDAD_MINIMO,
 };

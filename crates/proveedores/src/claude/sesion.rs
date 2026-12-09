@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use aether_procesos::{Linea, Proceso, Spec, Terminacion};
+use aether_procesos::{Linea, MemoriaProceso, Proceso, Spec, Terminacion};
 use serde_json::Value;
 
 use crate::{EstadoEnvio, ModoEnvio};
@@ -43,6 +43,9 @@ pub struct ConfigClaude {
     pub env: Vec<(OsString, OsString)>,
     /// Plazo de cierre amable antes de matar el árbol al cancelar.
     pub plazo_amable: Option<Duration>,
+    /// Tope opcional del heap de V8 en MiB (`NODE_OPTIONS=--max-old-space-size`).
+    /// `None` no modifica `NODE_OPTIONS`; `Some(0)` se rechaza.
+    pub max_old_space_mb: Option<u32>,
 }
 
 impl Default for ConfigClaude {
@@ -55,6 +58,7 @@ impl Default for ConfigClaude {
             incluir_mensajes_parciales: false,
             env: Vec::new(),
             plazo_amable: None,
+            max_old_space_mb: None,
         }
     }
 }
@@ -62,7 +66,21 @@ impl Default for ConfigClaude {
 /// Longitud máxima en bytes de `modelo` y `reanudar`.
 const MAX_LONGITUD_VALOR: usize = 128;
 
+/// Reglas de permisos pasadas con `--settings`: las herramientas que modifican
+/// archivos o ejecutan comandos siempre preguntan al host.
+///
+/// Las reglas `ask` prevalecen sobre las `allow` de cualquier otro origen
+/// (`~/.claude/settings.json`, `.claude/settings.json`,
+/// `.claude/settings.local.json` del proyecto o de una carpeta padre) y sobre
+/// un hook `PreToolUse` que devuelva `allow`. Sin ellas, una regla `allow`
+/// heredada hace que el CLI ejecute la herramienta sin emitir `can_use_tool`.
+const AJUSTES_PERMISOS: &str =
+    r#"{"permissions":{"ask":["Write","Edit","NotebookEdit","Bash","PowerShell"]}}"#;
+
 /// Flags fijos del CLI: E/S NDJSON y aprobaciones delegadas al host por stdio.
+///
+/// `manual` es el nombre documentado del modo que pregunta antes de editar o
+/// ejecutar (el CLI acepta `default` como alias, pero ya no figura en `--help`).
 const ARGUMENTOS_BASE: &[&str] = &[
     "-p",
     "--input-format",
@@ -71,11 +89,13 @@ const ARGUMENTOS_BASE: &[&str] = &[
     "stream-json",
     "--verbose",
     "--permission-mode",
-    "default",
+    "manual",
     "--permission-prompts",
     "host",
     "--permission-prompt-tool",
     "stdio",
+    "--settings",
+    AJUSTES_PERMISOS,
 ];
 
 fn validar_valor(
@@ -156,6 +176,11 @@ pub fn construir_spec(config: &ConfigClaude) -> Result<Spec, ErrorClaude> {
     for (clave, valor) in &config.env {
         validar_env(clave, valor)?;
     }
+    if config.max_old_space_mb == Some(0) {
+        return Err(ErrorClaude::ConfiguracionInvalida(
+            "max_old_space_mb debe ser mayor que 0".to_string(),
+        ));
+    }
     let args = config.argumentos()?;
     let mut spec = Spec::new(&config.programa).args(args);
     if let Some(cwd) = &config.cwd {
@@ -164,6 +189,7 @@ pub fn construir_spec(config: &ConfigClaude) -> Result<Spec, ErrorClaude> {
     for (clave, valor) in &config.env {
         spec = spec.env(clave, valor);
     }
+    spec = crate::aplicar_max_old_space(&config.env, config.max_old_space_mb, spec);
     if let Some(plazo) = config.plazo_amable {
         spec = spec.plazo_amable(plazo);
     }
@@ -485,6 +511,12 @@ impl SesionClaude {
     /// PID del proceso hijo, si está disponible.
     pub fn pid(&self) -> Option<u32> {
         self.proceso.pid()
+    }
+
+    /// Memoria actual del subproceso; `None` si ya terminó o la plataforma no
+    /// permite medirla.
+    pub fn memoria(&self) -> Option<MemoriaProceso> {
+        self.proceso.memoria()
     }
 
     /// Entrega (una sola vez) el error de escritura diferido, si existe.

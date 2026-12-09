@@ -1,7 +1,8 @@
 //! Tests del dominio y del orquestador puro.
 
 use aether_core::dominio::{
-    Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Instante, Mensaje, Rol, Turno,
+    Aprobacion, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Instante, Mensaje, Rol,
+    Turno, UMBRAL_AVISO_CUOTA_PCT,
 };
 use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
 use aether_core::orquestador::{
@@ -742,4 +743,197 @@ fn rechaza_aprobacion_con_descripcion_vacia_o_en_blanco() {
         );
         assert!(matches!(e, ErrorDecision::ContenidoVacio { .. }), "{e:?}");
     }
+}
+
+// ---------- cuotas por proveedor ----------
+
+fn lectura(proveedor: &str, usado_pct: Option<u8>, agotada: bool) -> Comando {
+    Comando::ActualizarCuota {
+        proveedor: proveedor.into(),
+        usado_pct,
+        ventana: None,
+        reinicio: None,
+        agotada,
+        costo_usd: None,
+    }
+}
+
+fn avisos(eventos: &[Evento]) -> usize {
+    eventos
+        .iter()
+        .filter(|e| matches!(e, Evento::AvisoCuota { .. }))
+        .count()
+}
+
+#[test]
+fn estado_cuota_roundtrip_json() {
+    let completa = EstadoCuota {
+        proveedor: "claude".into(),
+        usado_pct: Some(88),
+        ventana: Some("seven_day".into()),
+        reinicio: Some(Instante(1_796_400_000_000)),
+        agotada: false,
+        costo_usd: Some(0.25),
+        actualizado: T0,
+    };
+    let json = serde_json::to_string(&completa).unwrap();
+    assert_eq!(
+        serde_json::from_str::<EstadoCuota>(&json).unwrap(),
+        completa
+    );
+
+    let minima: EstadoCuota =
+        serde_json::from_str(r#"{"proveedor":"opencode","actualizado":1700000000000}"#).unwrap();
+    assert_eq!(
+        minima,
+        EstadoCuota {
+            proveedor: "opencode".into(),
+            usado_pct: None,
+            ventana: None,
+            reinicio: None,
+            agotada: false,
+            costo_usd: None,
+            actualizado: T0,
+        }
+    );
+
+    let evento = Evento::AvisoCuota {
+        cuota: completa.clone(),
+        umbral_pct: UMBRAL_AVISO_CUOTA_PCT,
+    };
+    assert_eq!(evento.tipo(), "aviso_cuota");
+    let json = serde_json::to_string(&evento).unwrap();
+    assert!(json.contains("\"tipo\":\"aviso_cuota\""));
+    assert_eq!(serde_json::from_str::<Evento>(&json).unwrap(), evento);
+    assert_eq!(
+        Evento::CuotaActualizada { cuota: completa }.tipo(),
+        "cuota_actualizada"
+    );
+}
+
+#[test]
+fn actualizar_cuota_rechaza_proveedor_vacio_porcentaje_mayor_100_y_costo_invalido() {
+    let estado = Estado::default();
+    assert_eq!(
+        decidir(&estado, &lectura("  ", Some(10), false), T0),
+        Err(ErrorDecision::NombreVacio { campo: "proveedor" })
+    );
+    assert_eq!(
+        decidir(&estado, &lectura("claude", Some(101), false), T0),
+        Err(ErrorDecision::PorcentajeInvalido(101))
+    );
+    for costo in [f64::NAN, f64::INFINITY, -0.01] {
+        let comando = Comando::ActualizarCuota {
+            proveedor: "claude".into(),
+            usado_pct: None,
+            ventana: None,
+            reinicio: None,
+            agotada: false,
+            costo_usd: Some(costo),
+        };
+        assert_eq!(
+            decidir(&estado, &comando, T0),
+            Err(ErrorDecision::CostoInvalido)
+        );
+    }
+    assert!(decidir(&estado, &lectura("claude", Some(100), false), T0).is_ok());
+}
+
+#[test]
+fn actualizar_cuota_emite_aviso_solo_al_cruzar_80_y_al_pasar_a_agotada() {
+    let mut estado = Estado::default();
+
+    let ev = ejecutar(&mut estado, lectura("claude", Some(50), false), T0);
+    assert_eq!(tipos(&ev), vec!["cuota_actualizada"]);
+
+    let ev = ejecutar(&mut estado, lectura("claude", Some(80), false), T0);
+    assert_eq!(tipos(&ev), vec!["cuota_actualizada", "aviso_cuota"]);
+    match &ev[1] {
+        Evento::AvisoCuota { cuota, umbral_pct } => {
+            assert_eq!(*umbral_pct, 80);
+            assert_eq!(cuota.usado_pct, Some(80));
+        }
+        otro => panic!("se esperaba AvisoCuota, llego {otro:?}"),
+    }
+
+    let ev = ejecutar(&mut estado, lectura("claude", Some(88), false), T0);
+    assert_eq!(avisos(&ev), 0);
+
+    let ev = ejecutar(&mut estado, lectura("claude", None, true), T1);
+    assert_eq!(avisos(&ev), 1);
+    let cuota = estado.cuota("claude").unwrap();
+    assert!(cuota.agotada);
+    assert_eq!(cuota.usado_pct, Some(88));
+
+    let ev = ejecutar(&mut estado, lectura("claude", None, true), T1);
+    assert_eq!(avisos(&ev), 0);
+
+    let ev = ejecutar(&mut estado, lectura("claude", Some(10), false), T1);
+    assert_eq!(avisos(&ev), 0);
+    let cuota = estado.cuota("claude").unwrap();
+    assert!(!cuota.agotada);
+    assert_eq!(cuota.usado_pct, Some(10));
+
+    let ev = ejecutar(&mut estado, lectura("claude", Some(85), false), T1);
+    assert_eq!(avisos(&ev), 1);
+
+    // Cruce del umbral y agotamiento a la vez: un solo aviso.
+    let ev = ejecutar(&mut estado, lectura("opencode", Some(100), true), T1);
+    assert_eq!(avisos(&ev), 1);
+}
+
+#[test]
+fn actualizar_cuota_parcial_de_costo_conserva_porcentaje_y_reinicio() {
+    let mut estado = Estado::default();
+    let reinicio = Instante(1_796_400_000_000);
+    ejecutar(
+        &mut estado,
+        Comando::ActualizarCuota {
+            proveedor: "claude".into(),
+            usado_pct: Some(72),
+            ventana: Some("five_hour".into()),
+            reinicio: Some(reinicio),
+            agotada: false,
+            costo_usd: None,
+        },
+        T0,
+    );
+    let ev = ejecutar(
+        &mut estado,
+        Comando::ActualizarCuota {
+            proveedor: "claude".into(),
+            usado_pct: None,
+            ventana: None,
+            reinicio: None,
+            agotada: false,
+            costo_usd: Some(0.5),
+        },
+        T1,
+    );
+    assert_eq!(avisos(&ev), 0);
+    let cuota = estado.cuota("claude").unwrap();
+    assert_eq!(cuota.usado_pct, Some(72));
+    assert_eq!(cuota.reinicio, Some(reinicio));
+    assert_eq!(cuota.ventana.as_deref(), Some("five_hour"));
+    assert_eq!(cuota.costo_usd, Some(0.5));
+    assert_eq!(cuota.actualizado, T1);
+
+    // Una lectura completa sin reinicio limpia el reinicio vencido y conserva el costo.
+    ejecutar(&mut estado, lectura("claude", Some(5), false), T1);
+    let cuota = estado.cuota("claude").unwrap();
+    assert_eq!(cuota.reinicio, None);
+    assert_eq!(cuota.costo_usd, Some(0.5));
+}
+
+#[test]
+fn actualizar_cuota_normaliza_nombre_de_proveedor() {
+    let mut estado = Estado::default();
+    ejecutar(&mut estado, lectura(" Claude ", Some(30), false), T0);
+    ejecutar(&mut estado, lectura("claude", Some(40), false), T1);
+    assert_eq!(estado.cuotas().len(), 1);
+    let cuota = estado.cuota("CLAUDE").unwrap();
+    assert_eq!(cuota.proveedor, "claude");
+    assert_eq!(cuota.usado_pct, Some(40));
+    // El tamano del estado no cuenta las cuotas.
+    assert_eq!(estado.tamano().proyectos, 0);
 }

@@ -72,11 +72,13 @@ fn argumentos_base_y_opcionales() {
             "stream-json",
             "--verbose",
             "--permission-mode",
-            "default",
+            "manual",
             "--permission-prompts",
             "host",
             "--permission-prompt-tool",
             "stdio",
+            "--settings",
+            "{\"permissions\":{\"ask\":[\"Write\",\"Edit\",\"NotebookEdit\",\"Bash\",\"PowerShell\"]}}",
         ]
     );
 
@@ -97,11 +99,13 @@ fn argumentos_base_y_opcionales() {
             "stream-json",
             "--verbose",
             "--permission-mode",
-            "default",
+            "manual",
             "--permission-prompts",
             "host",
             "--permission-prompt-tool",
             "stdio",
+            "--settings",
+            "{\"permissions\":{\"ask\":[\"Write\",\"Edit\",\"NotebookEdit\",\"Bash\",\"PowerShell\"]}}",
             "--model",
             "claude-haiku-5-5",
             "--resume",
@@ -109,6 +113,42 @@ fn argumentos_base_y_opcionales() {
             "--include-partial-messages",
         ]
     );
+}
+
+/// Herramientas integradas que pueden modificar archivos o ejecutar comandos.
+const HERRAMIENTAS_QUE_MODIFICAN: &[&str] =
+    &["Write", "Edit", "NotebookEdit", "Bash", "PowerShell"];
+
+#[test]
+fn herramientas_que_modifican_siempre_piden_aprobacion_al_host() {
+    let args = ConfigClaude::default().argumentos().expect("argumentos");
+    // Modo documentado del CLI (el alias `default` ya no figura en `--help`).
+    let modo = args
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("modo");
+    assert_eq!(args[modo + 1], "manual");
+    // Reglas `ask` por flag: prevalecen sobre las `allow` de cualquier archivo
+    // de configuración, así que estas herramientas siempre llegan al host.
+    let pos = args
+        .iter()
+        .position(|a| a == "--settings")
+        .expect("--settings");
+    let ajustes: serde_json::Value = serde_json::from_str(&args[pos + 1]).expect("JSON válido");
+    let ask: Vec<&str> = ajustes["permissions"]["ask"]
+        .as_array()
+        .expect("lista ask")
+        .iter()
+        .map(|v| v.as_str().expect("nombre"))
+        .collect();
+    for h in HERRAMIENTAS_QUE_MODIFICAN {
+        assert!(ask.contains(h), "{h} debe pedir aprobación");
+    }
+    assert!(ajustes["permissions"].get("allow").is_none());
+    assert!(ajustes["permissions"].get("defaultMode").is_none());
+    for prohibido in ["bypassPermissions", "acceptEdits", "dontAsk", "auto"] {
+        assert!(!args.iter().any(|a| a == prohibido), "{prohibido}");
+    }
 }
 
 #[test]
@@ -244,11 +284,13 @@ async fn e2e_argumentos_llegan_al_proceso() {
                     "stream-json",
                     "--verbose",
                     "--permission-mode",
-                    "default",
+                    "manual",
                     "--permission-prompts",
                     "host",
                     "--permission-prompt-tool",
                     "stdio",
+                    "--settings",
+                    "{\"permissions\":{\"ask\":[\"Write\",\"Edit\",\"NotebookEdit\",\"Bash\",\"PowerShell\"]}}",
                     "--model",
                     "haiku",
                     "--resume",
@@ -1628,6 +1670,74 @@ async fn e2e_aprobacion_con_entrada_enorme_se_deniega_sin_guardarla() {
         Err(ErrorClaude::AprobacionDesconocida(_))
     ));
     let _ = con_limite(sesion.cancelar()).await;
+}
+
+// Tope opcional del heap de V8 mediante NODE_OPTIONS.
+
+#[test]
+fn max_old_space_mb_cero_se_rechaza() {
+    let cfg = ConfigClaude {
+        max_old_space_mb: Some(0),
+        ..ConfigClaude::default()
+    };
+    assert!(matches!(
+        construir_spec(&cfg),
+        Err(ErrorClaude::ConfiguracionInvalida(_))
+    ));
+}
+
+/// Lanza `claude_prueba` en modo `eco_env` y devuelve el `NODE_OPTIONS` que recibió el hijo.
+async fn node_options_recibido(
+    max_old_space_mb: Option<u32>,
+    previo: Option<(&str, &str)>,
+) -> Value {
+    let mut cfg = config_prueba("eco_env");
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_VARS"),
+        OsString::from("NODE_OPTIONS"),
+    ));
+    if let Some((clave, valor)) = previo {
+        cfg.env.push((OsString::from(clave), OsString::from(valor)));
+    }
+    cfg.max_old_space_mb = max_old_space_mb;
+    let mut sesion = con_limite(SesionClaude::iniciar(cfg))
+        .await
+        .expect("iniciar sesión");
+    let ev = con_limite(sesion.siguiente_evento())
+        .await
+        .expect("decodificar")
+        .expect("evento eco_env");
+    let valor = match ev {
+        EventoClaude::Desconocido(v) => {
+            assert_eq!(v["type"], "prueba_env");
+            v["vars"]["NODE_OPTIONS"].clone()
+        }
+        otro => panic!("se esperaba Desconocido(prueba_env), llegó {otro:?}"),
+    };
+    let _ = con_limite(sesion.cerrar()).await.expect("cerrar");
+    valor
+}
+
+#[tokio::test]
+async fn e2e_node_options_opcional_y_preserva_valor_existente() {
+    assert_eq!(node_options_recibido(None, None).await, Value::Null);
+    assert_eq!(
+        node_options_recibido(Some(2048), None).await,
+        json!("--max-old-space-size=2048")
+    );
+    assert_eq!(
+        node_options_recibido(Some(2048), Some(("NODE_OPTIONS", "--enable-source-maps"))).await,
+        json!("--enable-source-maps --max-old-space-size=2048")
+    );
+    assert_eq!(
+        node_options_recibido(Some(1536), Some(("NODE_OPTIONS", "   "))).await,
+        json!("--max-old-space-size=1536")
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        node_options_recibido(Some(2048), Some(("node_options", "--trace-warnings"))).await,
+        json!("--trace-warnings --max-old-space-size=2048")
+    );
 }
 
 #[tokio::test]

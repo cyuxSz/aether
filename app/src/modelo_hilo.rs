@@ -892,7 +892,10 @@ impl ModeloHilo {
             EventoMotor::TurnoAbortadoPorCaida { .. } => {
                 self.cerrar_turno(Self::error("El agente terminó de forma inesperada."), false);
             }
-            EventoMotor::Agente(_) => {}
+            // La cuota es del proveedor, no del hilo: la vista del hilo no la muestra.
+            EventoMotor::Agente(_)
+            | EventoMotor::CuotaActualizada { .. }
+            | EventoMotor::AvisoCuota { .. } => {}
         }
     }
 
