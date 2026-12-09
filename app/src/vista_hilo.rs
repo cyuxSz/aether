@@ -1,16 +1,24 @@
 //! Panel central: conversacion del hilo, aprobaciones en linea y composer.
 
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use aether_app::formato::{Segmento, partir_bloques_codigo, sanear_texto_agente};
-use aether_app::modelo_hilo::{AprobacionPendiente, DestinoFoco, ElementoHilo, ModeloHilo};
+use aether_app::formato::{Segmento, es_url_segura, partir_bloques_codigo, sanear_texto_agente};
+use aether_app::markdown::{Bloque, TextoEnriquecido};
+use aether_app::modelo_hilo::{
+    AccionEnvio, AprobacionPendiente, DestinoFoco, ElementoHilo, ModeloHilo, SeguimientoId,
+};
 use aether_app::puente_motor::{NotificacionHilo, OrdenHilo, PuenteMotor};
 use aether_core::dominio::Rol;
 use aether_core::ids::AprobacionId;
 use aether_proveedores::agente::DecisionAgente;
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, ListAlignment,
-    ListState, Render, Subscription, Window, actions, div, list, prelude::*, px, rems,
+    AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, Font,
+    FontStyle, FontWeight, InteractiveText, IntoElement, ListAlignment, ListState, Render, Rgba,
+    SharedString, StyledText, Subscription, Task, TextRun, UnderlineStyle, Window, actions, div,
+    list, prelude::*, px, rems,
 };
 
 use crate::composer::{EventoComposer, VistaComposer};
@@ -20,6 +28,11 @@ actions!(hilo, [Escapar, Permitir, Denegar, Pulsar]);
 
 /// Tope de bytes que se dibujan de un solo mensaje.
 const MAX_BYTES_MENSAJE: usize = 256 * 1024;
+/// Tiempo que el boton de copiar muestra la confirmacion.
+const DURACION_COPIADO: Duration = Duration::from_millis(1_500);
+
+/// Bloque de codigo: elemento de la lista y orden del bloque en el mensaje.
+type ClaveCodigo = (usize, usize);
 
 pub struct VistaHilo {
     modelo: ModeloHilo,
@@ -29,7 +42,37 @@ pub struct VistaHilo {
     paleta: Paleta,
     foco_permitir: FocusHandle,
     foco_denegar: FocusHandle,
+    focos_codigo: HashMap<ClaveCodigo, FocusHandle>,
+    /// Botones Enviar y Cancelar de cada mensaje en cola.
+    focos_cola: HashMap<SeguimientoId, (FocusHandle, FocusHandle)>,
+    copiado: Option<ClaveCodigo>,
+    _copiado: Option<Task<()>>,
+    /// Temporizador pendiente para volver a medir el mensaje en vivo.
+    volcado: Option<Task<()>>,
     _composer: Subscription,
+}
+
+/// Ayuda flotante con la URL real de un enlace.
+struct Pista {
+    texto: SharedString,
+    paleta: Paleta,
+}
+
+impl Render for Pista {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.paleta;
+        div()
+            .max_w(rems(36.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(p.separador)
+            .bg(p.barra)
+            .text_xs()
+            .text_color(p.texto)
+            .child(self.texto.clone())
+    }
 }
 
 impl VistaHilo {
@@ -53,6 +96,11 @@ impl VistaHilo {
             paleta,
             foco_permitir: cx.focus_handle().tab_stop(true),
             foco_denegar: cx.focus_handle().tab_stop(true),
+            focos_codigo: HashMap::new(),
+            focos_cola: HashMap::new(),
+            copiado: None,
+            _copiado: None,
+            volcado: None,
             _composer: suscripcion,
         }
     }
@@ -67,31 +115,58 @@ impl VistaHilo {
     }
 
     /// Aplica un aviso del motor y refleja los cambios en la lista.
+    ///
+    /// Si el turno termino bien y hay mensajes en cola, envia el siguiente
+    /// aunque este hilo no sea el que se esta viendo.
     pub fn aplicar(&mut self, notificacion: &NotificacionHilo, cx: &mut Context<Self>) {
         self.modelo.aplicar_notificacion(notificacion);
-        self.sincronizar(cx);
+        match self.modelo.despachar_siguiente_seguimiento() {
+            Some(contenido) => self.mandar(contenido, cx),
+            None => self.sincronizar(cx),
+        }
     }
 
     fn sincronizar(&mut self, cx: &mut Context<Self>) {
         for e in self.modelo.tomar_cambios() {
+            if e.quitados > e.agregados {
+                // Los indices posteriores se desplazan: los focos guardados ya no valen.
+                self.focos_codigo.retain(|(i, _), _| *i < e.inicio);
+                if self.copiado.is_some_and(|(i, _)| i >= e.inicio) {
+                    self.copiado = None;
+                }
+            }
             self.lista.splice(e.rango_viejo(), e.agregados);
         }
         let activo = self.modelo.tiene_turno_activo();
         self.composer
             .update(cx, |c, cx| c.fijar_turno_activo(activo, cx));
+        self.programar_volcado(cx);
         cx.notify();
     }
 
-    fn enviar(&mut self, cx: &mut Context<Self>) {
-        let modelo = &mut self.modelo;
-        let texto = self.composer.update(cx, |c, cx| {
-            let texto = modelo.preparar_envio(c.estado_mut());
-            cx.notify();
-            texto
-        });
-        let Some(contenido) = texto else {
+    /// Programa una sola vez el redibujado del mensaje en vivo cuando vence el
+    /// intervalo de reinterpretacion, para que el ultimo trozo no quede sin pintar.
+    fn programar_volcado(&mut self, cx: &mut Context<Self>) {
+        if self.volcado.is_some() {
+            return;
+        }
+        let Some(espera) = self.modelo.proximo_reparseo_vivo(Instant::now()) else {
             return;
         };
+        self.volcado = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(espera).await;
+            let _ = this.update(cx, |v, cx| {
+                v.volcado = None;
+                if let Some(i) = v.modelo.indice_en_vivo() {
+                    v.lista.splice(i..i + 1, 1);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Envia al agente un mensaje ya registrado en el modelo.
+    fn mandar(&mut self, contenido: String, cx: &mut Context<Self>) {
         self.puente.enviar(OrdenHilo::EnviarMensaje {
             hilo: self.modelo.hilo(),
             contenido,
@@ -101,6 +176,47 @@ impl VistaHilo {
         if n > 0 {
             self.lista.scroll_to_reveal_item(n - 1);
         }
+    }
+
+    fn enviar(&mut self, cx: &mut Context<Self>) {
+        let modelo = &mut self.modelo;
+        let accion = self.composer.update(cx, |c, cx| {
+            let accion = modelo.preparar_envio(c.estado_mut());
+            cx.notify();
+            accion
+        });
+        match accion {
+            Some(AccionEnvio::EnviarAhora(contenido)) => self.mandar(contenido, cx),
+            // Encolado, cola llena o texto vacio: solo cambia lo que se ve.
+            Some(AccionEnvio::Encolado(_)) | None => cx.notify(),
+        }
+    }
+
+    fn cancelar_en_cola(&mut self, id: SeguimientoId, cx: &mut Context<Self>) {
+        if self.modelo.cancelar_seguimiento(id) {
+            cx.notify();
+        }
+    }
+
+    fn enviar_en_pausa(&mut self, id: SeguimientoId, cx: &mut Context<Self>) {
+        if let Some(contenido) = self.modelo.enviar_seguimiento_en_pausa(id) {
+            self.mandar(contenido, cx);
+        }
+    }
+
+    fn copiar_codigo(&mut self, clave: ClaveCodigo, texto: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(texto.to_owned()));
+        self.copiado = Some(clave);
+        self._copiado = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DURACION_COPIADO).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.copiado == Some(clave) {
+                    v.copiado = None;
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn interrumpir(&mut self, cx: &mut Context<Self>) {
@@ -155,12 +271,403 @@ impl VistaHilo {
     /// Si el foco quedo en los botones de una tarjeta que ya no se pinta, lo
     /// devuelve al composer. Con otra tarjeta pendiente, los mismos botones se
     /// pintan en ella y el foco se queda alli.
-    fn reubicar_foco(&self, window: &Window, cx: &mut Context<Self>) {
+    ///
+    /// Igual con los botones de un mensaje en cola que ya no esta: el foco pasa
+    /// al siguiente mensaje en cola o, si no queda ninguno, al composer.
+    fn reubicar_foco(&mut self, window: &Window, cx: &mut Context<Self>) {
         let en_tarjeta =
             self.foco_permitir.is_focused(window) || self.foco_denegar.is_focused(window);
+        let mut destino = None;
         if en_tarjeta && self.modelo.destino_foco_aprobacion() == DestinoFoco::Composer {
-            let foco = self.composer.focus_handle(cx);
+            destino = Some(self.composer.focus_handle(cx));
+        }
+
+        let vigentes: HashSet<SeguimientoId> = self
+            .modelo
+            .cola_seguimiento()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let mut perdido = false;
+        self.focos_cola.retain(|id, (enviar, cancelar)| {
+            let sigue = vigentes.contains(id);
+            if !sigue && (enviar.is_focused(window) || cancelar.is_focused(window)) {
+                perdido = true;
+            }
+            sigue
+        });
+        if perdido {
+            destino = Some(match self.modelo.cola_seguimiento().first() {
+                Some(m) => self.focos_cola_de(m.id, cx).1,
+                None => self.composer.focus_handle(cx),
+            });
+        }
+        if let Some(foco) = destino {
             cx.defer_in(window, move |_, window, _| window.focus(&foco));
+        }
+    }
+
+    fn focos_cola_de(
+        &mut self,
+        id: SeguimientoId,
+        cx: &mut Context<Self>,
+    ) -> (FocusHandle, FocusHandle) {
+        self.focos_cola
+            .entry(id)
+            .or_insert_with(|| {
+                (
+                    cx.focus_handle().tab_stop(true),
+                    cx.focus_handle().tab_stop(true),
+                )
+            })
+            .clone()
+    }
+
+    /// Boton pequeño operable con raton y con Enter/Espacio al tener el foco.
+    fn boton_accion(
+        &self,
+        id: impl Into<ElementId>,
+        etiqueta: &'static str,
+        foco: &FocusHandle,
+        accion: impl Fn(&mut Self, &mut Context<Self>) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.paleta;
+        let al_pulsar = accion.clone();
+        div()
+            .id(id)
+            .key_context("Boton")
+            .track_focus(foco)
+            .on_action(cx.listener(move |this, _: &Pulsar, _, cx| al_pulsar(this, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| accion(this, cx)))
+            .flex_none()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .text_xs()
+            .border_1()
+            .border_color(p.separador)
+            .text_color(p.texto)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.resaltado))
+            .focus(move |s| s.border_color(p.acento).bg(p.resaltado))
+            .child(etiqueta)
+    }
+
+    /// Franja con los mensajes de seguimiento que esperan sobre el composer.
+    fn franja_cola(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cola = self.modelo.cola_seguimiento().to_vec();
+        if cola.is_empty() {
+            return None;
+        }
+        let p = self.paleta;
+        let activo = self.modelo.tiene_turno_activo();
+        let mut franja = div().flex().flex_col().gap_1();
+        for m in cola {
+            let id = m.id;
+            let (foco_enviar, foco_cancelar) = self.focos_cola_de(id, cx);
+            let indice = id.0 as usize;
+            let etiqueta = if m.en_pausa {
+                "En cola · en pausa"
+            } else {
+                "En cola"
+            };
+            let vista_previa = m.contenido.replace(['\n', '\r'], " ");
+            let fila = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(p.separador)
+                .bg(p.barra)
+                .text_xs()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(if m.en_pausa { p.aviso } else { p.secundario })
+                        .child(etiqueta),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.texto)
+                        .child(vista_previa),
+                )
+                .when(m.en_pausa && !activo, |d| {
+                    d.child(self.boton_accion(
+                        ("cola-enviar", indice),
+                        "Enviar",
+                        &foco_enviar,
+                        move |this, cx| this.enviar_en_pausa(id, cx),
+                        cx,
+                    ))
+                })
+                .child(self.boton_accion(
+                    ("cola-cancelar", indice),
+                    "Cancelar",
+                    &foco_cancelar,
+                    move |this, cx| this.cancelar_en_cola(id, cx),
+                    cx,
+                ));
+            franja = franja.child(fila);
+        }
+        Some(franja.into_any_element())
+    }
+
+    /// Runs de estilo para dibujar un texto enriquecido con la fuente base.
+    fn runs(
+        &self,
+        t: &TextoEnriquecido,
+        fuente: &Font,
+        color: Rgba,
+        negrita: bool,
+    ) -> Vec<TextRun> {
+        let p = self.paleta;
+        t.tramos
+            .iter()
+            .map(|tramo| {
+                let e = &tramo.estilo;
+                let mut font = fuente.clone();
+                if e.negrita || negrita {
+                    font.weight = FontWeight::BOLD;
+                }
+                if e.cursiva {
+                    font.style = FontStyle::Italic;
+                }
+                if e.codigo {
+                    font.family = FUENTE_MONO.into();
+                }
+                let color = if e.enlace.is_some() {
+                    p.acento
+                } else if e.tenue {
+                    p.secundario
+                } else {
+                    color
+                };
+                TextRun {
+                    len: tramo.rango.len(),
+                    font,
+                    color: color.into(),
+                    background_color: e.codigo.then(|| p.codigo_inline.into()),
+                    underline: e.enlace.map(|_| UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(p.acento.into()),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                }
+            })
+            .collect()
+    }
+
+    /// Parrafo o encabezado; los enlaces seguros solo se abren con un clic.
+    fn texto_md(
+        &self,
+        t: &TextoEnriquecido,
+        id: ElementId,
+        fuente: &Font,
+        color: Rgba,
+        negrita: bool,
+    ) -> AnyElement {
+        let estilado = StyledText::new(SharedString::from(t.texto.clone()))
+            .with_runs(self.runs(t, fuente, color, negrita));
+        if t.enlaces.is_empty() {
+            return estilado.into_any_element();
+        }
+        let p = self.paleta;
+        let enlaces: Rc<[(Range<usize>, String)]> = t
+            .enlaces
+            .iter()
+            .map(|e| (e.rango.clone(), e.url.clone()))
+            .collect();
+        let rangos = enlaces.iter().map(|(r, _)| r.clone()).collect();
+        let al_clic = enlaces.clone();
+        InteractiveText::new(id, estilado)
+            .on_click(rangos, move |i, _, cx| {
+                if let Some((_, url)) = al_clic.get(i)
+                    && es_url_segura(url)
+                {
+                    cx.open_url(url);
+                }
+            })
+            .tooltip(move |indice, _, cx| {
+                let (_, url) = enlaces.iter().find(|(r, _)| r.contains(&indice))?;
+                let texto = SharedString::from(url.clone());
+                Some(cx.new(|_| Pista { texto, paleta: p }).into())
+            })
+            .into_any_element()
+    }
+
+    fn bloque_codigo(
+        &mut self,
+        clave: ClaveCodigo,
+        lenguaje: Option<&str>,
+        contenido: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.paleta;
+        let foco = self
+            .focos_codigo
+            .entry(clave)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let etiqueta = if self.copiado == Some(clave) {
+            "Copiado"
+        } else {
+            "Copiar"
+        };
+        let texto = contenido.to_owned();
+        let boton = self.boton_accion(
+            ElementId::Name(format!("copiar-{}-{}", clave.0, clave.1).into()),
+            etiqueta,
+            &foco,
+            move |this, cx| this.copiar_codigo(clave, &texto, cx),
+            cx,
+        );
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .border_1()
+            .border_color(p.borde_codigo)
+            .bg(p.codigo)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(p.borde_codigo)
+                    .text_xs()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.terciario)
+                            .child(lenguaje.unwrap_or("").to_owned()),
+                    )
+                    .child(boton),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .font_family(FUENTE_MONO)
+                    .text_xs()
+                    .text_color(p.texto)
+                    .child(contenido.to_owned()),
+            )
+            .into_any_element()
+    }
+
+    fn bloques_md(
+        &mut self,
+        bloques: &[Bloque],
+        ix: usize,
+        orden: &mut usize,
+        fuente: &Font,
+        color: Rgba,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut salida = Vec::with_capacity(bloques.len());
+        for b in bloques {
+            salida.push(self.bloque_md(b, ix, orden, fuente, color, cx));
+        }
+        salida
+    }
+
+    fn bloque_md(
+        &mut self,
+        bloque: &Bloque,
+        ix: usize,
+        orden: &mut usize,
+        fuente: &Font,
+        color: Rgba,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.paleta;
+        *orden += 1;
+        let n = *orden;
+        let id = || ElementId::Name(format!("md-{ix}-{n}").into());
+        match bloque {
+            Bloque::Parrafo(t) => self.texto_md(t, id(), fuente, color, false),
+            Bloque::Encabezado { nivel, contenido } => {
+                let caja = div().pt_1();
+                let caja = match nivel {
+                    1 => caja.text_xl(),
+                    2 => caja.text_lg(),
+                    3 => caja.text_base(),
+                    _ => caja,
+                };
+                caja.child(self.texto_md(contenido, id(), fuente, color, true))
+                    .into_any_element()
+            }
+            Bloque::Lista { ordenada, items } => {
+                let mut lista = div().flex().flex_col().gap_1();
+                for (k, item) in items.iter().enumerate() {
+                    let marca = match ordenada {
+                        Some(inicio) => format!("{}.", inicio.saturating_add(k as u64)),
+                        None => "•".to_owned(),
+                    };
+                    let hijos = self.bloques_md(item, ix, orden, fuente, color, cx);
+                    lista = lista.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .min_w(px(14.))
+                                    .text_color(p.secundario)
+                                    .child(marca),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .children(hijos),
+                            ),
+                    );
+                }
+                lista.into_any_element()
+            }
+            Bloque::Cita(hijos) => {
+                let hijos = self.bloques_md(hijos, ix, orden, fuente, p.secundario, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(p.borde_cita)
+                    .children(hijos)
+                    .into_any_element()
+            }
+            Bloque::Codigo {
+                lenguaje,
+                contenido,
+            } => self.bloque_codigo((ix, n), lenguaje.as_deref(), contenido, cx),
+            Bloque::Regla => div()
+                .w_full()
+                .h(px(1.))
+                .my_1()
+                .bg(p.separador)
+                .into_any_element(),
         }
     }
 
@@ -317,61 +824,74 @@ impl VistaHilo {
             .into_any_element()
     }
 
-    fn elemento(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn elemento(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.paleta;
-        let primera = self.modelo.aprobacion_pendiente().map(|a| a.aprobacion);
-        match self.modelo.elemento(ix).cloned() {
-            None => div().into_any_element(),
+        let (rol, en_vivo) = match self.modelo.elemento(ix) {
+            None => return div().into_any_element(),
             Some(ElementoHilo::Aprobacion(a)) => {
-                let es_primera = primera == Some(a.aprobacion);
-                self.tarjeta(&a, es_primera, cx)
+                let a = a.clone();
+                let es_primera =
+                    self.modelo.aprobacion_pendiente().map(|a| a.aprobacion) == Some(a.aprobacion);
+                return self.tarjeta(&a, es_primera, cx);
             }
-            Some(ElementoHilo::Mensaje {
-                rol,
-                contenido,
-                en_vivo,
-            }) => {
-                let cuerpo = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .text_sm()
-                    .children(Self::segmentos(&p, &contenido))
-                    .when(en_vivo, |d| {
-                        d.child(div().text_xs().text_color(p.terciario).child("…"))
-                    });
-                match rol {
-                    Rol::Usuario => div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .px_6()
-                        .py_1p5()
-                        .child(
-                            cuerpo
-                                .max_w(rems(40.))
-                                .px_3()
-                                .py_2()
-                                .rounded_lg()
-                                .bg(p.superficie_usuario)
-                                .text_color(p.texto),
-                        )
-                        .into_any_element(),
-                    Rol::Asistente => div()
-                        .w_full()
-                        .px_6()
-                        .py_1p5()
-                        .child(cuerpo.text_color(p.texto))
-                        .into_any_element(),
-                    Rol::Sistema | Rol::Herramienta => div()
-                        .w_full()
-                        .px_6()
-                        .py_1()
-                        .child(cuerpo.text_xs().text_color(p.secundario))
-                        .into_any_element(),
-                }
+            Some(ElementoHilo::Mensaje { rol, en_vivo, .. }) => (*rol, *en_vivo),
+        };
+        let hijos = if rol == Rol::Asistente {
+            let documento = self.modelo.documento_markdown(ix, Instant::now());
+            if en_vivo {
+                self.programar_volcado(cx);
             }
+            let fuente = window.text_style().font();
+            let mut orden = 0;
+            match documento {
+                Some(d) => self.bloques_md(&d.bloques, ix, &mut orden, &fuente, p.texto, cx),
+                None => Vec::new(),
+            }
+        } else {
+            match self.modelo.elemento(ix) {
+                Some(ElementoHilo::Mensaje { contenido, .. }) => Self::segmentos(&p, contenido),
+                _ => Vec::new(),
+            }
+        };
+        let cuerpo = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_sm()
+            .children(hijos)
+            .when(en_vivo, |d| {
+                d.child(div().text_xs().text_color(p.terciario).child("…"))
+            });
+        match rol {
+            Rol::Usuario => div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .px_6()
+                .py_1p5()
+                .child(
+                    cuerpo
+                        .max_w(rems(40.))
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(p.superficie_usuario)
+                        .text_color(p.texto),
+                )
+                .into_any_element(),
+            Rol::Asistente => div()
+                .w_full()
+                .px_6()
+                .py_1p5()
+                .child(cuerpo.text_color(p.texto))
+                .into_any_element(),
+            Rol::Sistema | Rol::Herramienta => div()
+                .w_full()
+                .px_6()
+                .py_1()
+                .child(cuerpo.text_xs().text_color(p.secundario))
+                .into_any_element(),
         }
     }
 }
@@ -383,6 +903,7 @@ impl Render for VistaHilo {
         let estado = self.modelo.linea_estado();
         let activo = self.modelo.tiene_turno_activo();
         let vacio = self.modelo.elementos_len() == 0;
+        let cola = self.franja_cola(cx);
         div()
             .key_context("Hilo")
             .on_action(cx.listener(Self::escapar))
@@ -455,9 +976,10 @@ impl Render for VistaHilo {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .children(cola)
                     .child(self.composer.clone())
                     .child(div().text_xs().text_color(p.terciario).child(if activo {
-                        "Esc interrumpe el turno"
+                        "Enter encola un mensaje de seguimiento · Esc interrumpe el turno"
                     } else {
                         "Enter envía · Shift+Enter nueva línea · Esc vuelve a la barra"
                     })),

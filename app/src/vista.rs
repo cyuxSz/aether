@@ -65,6 +65,10 @@ pub struct Paleta {
     pub campo: Rgba,
     pub codigo: Rgba,
     pub borde_codigo: Rgba,
+    /// Fondo del codigo en linea dentro de un parrafo.
+    pub codigo_inline: Rgba,
+    /// Barra lateral de las citas.
+    pub borde_cita: Rgba,
     pub borde_aprobacion: Rgba,
     pub aviso: Rgba,
     pub error: Rgba,
@@ -87,6 +91,8 @@ impl Paleta {
                 campo: rgb(0xffffff),
                 codigo: rgb(0xf6f6f8),
                 borde_codigo: rgb(0xe4e4e8),
+                codigo_inline: rgb(0xeeeef2),
+                borde_cita: rgb(0xc8c8cf),
                 borde_aprobacion: rgb(0xd08a00),
                 aviso: rgb(0x9a6200),
                 error: rgb(0xc4281c),
@@ -105,6 +111,8 @@ impl Paleta {
                 campo: rgb(0x252528),
                 codigo: rgb(0x161618),
                 borde_codigo: rgb(0x34343a),
+                codigo_inline: rgb(0x303036),
+                borde_cita: rgb(0x55555c),
                 borde_aprobacion: rgb(0xc99532),
                 aviso: rgb(0xf0b450),
                 error: rgb(0xff6b5e),

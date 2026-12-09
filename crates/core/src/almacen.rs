@@ -12,16 +12,17 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::dominio::{
-    Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje, Proyecto, Rol,
-    Turno,
+    Aprobacion, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje,
+    Proyecto, Rol, Turno,
 };
 use crate::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
 pub use crate::orquestador::TamanoEstado;
 use crate::orquestador::{
     Comando, ErrorDecision, Estado, Evento, HistoricoDecision, aplicar, decidir_con_historico,
+    normalizar_proveedor,
 };
 
-const VERSION_ESQUEMA: i64 = 1;
+const VERSION_ESQUEMA: i64 = 3;
 
 /// Espera maxima por un lock de escritura ajeno al abrir/migrar.
 const ESPERA_BLOQUEO: std::time::Duration = std::time::Duration::from_secs(5);
@@ -82,6 +83,58 @@ CREATE INDEX idx_mensajes_hilo ON mensajes(hilo);
 CREATE INDEX idx_aprobaciones_turno ON aprobaciones(turno);
 ";
 
+/// v2: ultima lectura de cuota por proveedor de agentes.
+const ESQUEMA_V2: &str = "
+CREATE TABLE cuotas (
+    proveedor TEXT PRIMARY KEY,
+    usado_pct INTEGER CHECK (usado_pct IS NULL OR (usado_pct >= 0 AND usado_pct <= 100)),
+    ventana TEXT,
+    reinicio INTEGER,
+    agotada INTEGER NOT NULL CHECK (agotada IN (0, 1)),
+    costo_usd REAL CHECK (costo_usd IS NULL OR costo_usd >= 0.0),
+    actualizado INTEGER NOT NULL
+);
+";
+
+const COLUMNAS_CUOTA: &str =
+    "proveedor, usado_pct, ventana, reinicio, agotada, costo_usd, actualizado";
+
+/// v3: sesion del CLI por hilo y ajustes por proyecto. No son hechos de
+/// dominio: no pasan por el log de eventos.
+const ESQUEMA_V3: &str = "
+CREATE TABLE sesiones_hilo (
+    hilo TEXT PRIMARY KEY REFERENCES hilos(id),
+    tipo TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    actualizado INTEGER NOT NULL
+);
+CREATE TABLE ajustes_proyecto (
+    proyecto TEXT NOT NULL REFERENCES proyectos(id),
+    clave TEXT NOT NULL,
+    valor TEXT NOT NULL,
+    PRIMARY KEY (proyecto, clave)
+);
+";
+
+/// Clave del ajuste de proyecto con el proveedor preferido.
+pub const AJUSTE_PROVEEDOR: &str = "proveedor";
+/// Clave del ajuste de proyecto con el modelo preferido.
+pub const AJUSTE_MODELO: &str = "modelo";
+/// Clave del ajuste de proyecto con el modo de permisos preferido.
+pub const AJUSTE_MODO_PERMISOS: &str = "modo_permisos";
+
+/// Longitud maxima en bytes del tipo de sesion guardado.
+const MAX_TIPO_SESION: usize = 32;
+/// Longitud maxima en bytes del identificador de sesion guardado.
+const MAX_SESSION_ID: usize = 128;
+/// Longitud maxima en bytes de la clave de un ajuste.
+const MAX_CLAVE_AJUSTE: usize = 64;
+/// Longitud maxima en bytes del valor de un ajuste.
+const MAX_VALOR_AJUSTE: usize = 4096;
+
+/// Estados terminales de un turno, como lista SQL para `NOT IN (...)`.
+const TERMINALES_SQL: &str = "('completado', 'fallido', 'cancelado', 'interrumpido')";
+
 /// Errores del almacen.
 #[derive(Debug, thiserror::Error)]
 pub enum ErrorAlmacen {
@@ -95,6 +148,14 @@ pub enum ErrorAlmacen {
     DatoInvalido(String),
     #[error("proyeccion inconsistente: {0}")]
     Inconsistente(String),
+}
+
+/// Sesion del CLI asociada a un hilo para poder reanudarla.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SesionGuardada {
+    /// Tipo de proveedor que emitio la sesion (`"claude"`, `"acp"`, ...).
+    pub tipo: String,
+    pub session_id: String,
 }
 
 /// Evento ya persistido, con su posicion en el log.
@@ -434,11 +495,11 @@ impl Almacen {
 
     /// Turno no terminal del hilo, leido de la tabla proyectada.
     pub fn turno_activo(&self, hilo: HiloId) -> Result<Option<Turno>, ErrorAlmacen> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, hilo, estado, inicio, fin FROM turnos
-             WHERE hilo = ?1 AND estado NOT IN ('completado', 'fallido', 'cancelado')
-             ORDER BY rowid LIMIT 1",
-        )?;
+             WHERE hilo = ?1 AND estado NOT IN {TERMINALES_SQL}
+             ORDER BY rowid LIMIT 1"
+        ))?;
         let fila = stmt
             .query_map(params![hilo.to_string()], fila_turno)?
             .next()
@@ -468,6 +529,184 @@ impl Almacen {
             .query_map(params![turno.to_string()], fila_aprobacion)?
             .collect::<Result<Vec<_>, _>>()?;
         filas.into_iter().map(aprobacion_desde_fila).collect()
+    }
+
+    /// Cierra como `Interrumpido` todos los turnos que quedaron activos (por
+    /// ejemplo tras un cierre inesperado de la app), rechaza sus aprobaciones
+    /// pendientes y deja sus hilos inactivos, en una sola transaccion.
+    ///
+    /// Decide sobre el estado leido dentro de la transaccion de escritura, asi
+    /// que tambien cierra los turnos abiertos por otras conexiones. Devuelve
+    /// los turnos cerrados; sin turnos activos no escribe eventos.
+    pub fn recuperar_turnos_colgados(
+        &mut self,
+        ahora: Instante,
+    ) -> Result<Vec<TurnoId>, ErrorAlmacen> {
+        let mut cerrados = Vec::new();
+        self.escribir(
+            1,
+            |_, _, estado| {
+                cerrados.clear();
+                let mut eventos = Vec::new();
+                // Cada turno solo toca sus propias aprobaciones: decidir todos
+                // sobre el mismo estado da el mismo resultado que en serie.
+                for turno in estado.turnos_activos() {
+                    eventos.extend(decidir_con_historico(
+                        estado,
+                        &HistoricoDecision::default(),
+                        &Comando::InterrumpirTurno { turno: turno.id },
+                        ahora,
+                    )?);
+                    cerrados.push(turno.id);
+                }
+                Ok(eventos)
+            },
+            ahora,
+        )?;
+        Ok(cerrados)
+    }
+
+    /// Guarda (o sobrescribe) la sesion del CLI asociada a `hilo`.
+    ///
+    /// `tipo` admite 1..=32 bytes `[a-z0-9_]`; `session_id`, 1..=128 bytes
+    /// `[A-Za-z0-9_-]` sin empezar por `-`. No agrega eventos al log.
+    pub fn guardar_sesion_hilo(
+        &mut self,
+        hilo: HiloId,
+        tipo: &str,
+        session_id: &str,
+        ahora: Instante,
+    ) -> Result<(), ErrorAlmacen> {
+        validar_tipo_sesion(tipo)?;
+        validar_session_id(session_id)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        exigir_hilo(&tx, hilo)?;
+        tx.execute(
+            "INSERT INTO sesiones_hilo (hilo, tipo, session_id, actualizado)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (hilo) DO UPDATE SET
+                 tipo = excluded.tipo,
+                 session_id = excluded.session_id,
+                 actualizado = excluded.actualizado",
+            params![hilo.to_string(), tipo, session_id, ahora.0],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sesion del CLI guardada para `hilo`, si la hay.
+    pub fn sesion_de_hilo(&self, hilo: HiloId) -> Result<Option<SesionGuardada>, ErrorAlmacen> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT tipo, session_id FROM sesiones_hilo WHERE hilo = ?1",
+                params![hilo.to_string()],
+                |f| {
+                    Ok(SesionGuardada {
+                        tipo: f.get(0)?,
+                        session_id: f.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Fija (o sobrescribe) un ajuste del proyecto.
+    ///
+    /// `clave` admite 1..=64 bytes `[a-z0-9_.]`; `valor`, 1..=4096 bytes sin
+    /// `\0`. No agrega eventos al log.
+    pub fn fijar_ajuste_proyecto(
+        &mut self,
+        proyecto: ProyectoId,
+        clave: &str,
+        valor: &str,
+    ) -> Result<(), ErrorAlmacen> {
+        validar_clave_ajuste(clave)?;
+        validar_valor_ajuste(valor)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        exigir_proyecto(&tx, proyecto)?;
+        tx.execute(
+            "INSERT INTO ajustes_proyecto (proyecto, clave, valor) VALUES (?1, ?2, ?3)
+             ON CONFLICT (proyecto, clave) DO UPDATE SET valor = excluded.valor",
+            params![proyecto.to_string(), clave, valor],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Valor de un ajuste del proyecto, si esta fijado.
+    pub fn ajuste_proyecto(
+        &self,
+        proyecto: ProyectoId,
+        clave: &str,
+    ) -> Result<Option<String>, ErrorAlmacen> {
+        validar_clave_ajuste(clave)?;
+        exigir_proyecto(&self.conn, proyecto)?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT valor FROM ajustes_proyecto WHERE proyecto = ?1 AND clave = ?2",
+                params![proyecto.to_string(), clave],
+                |f| f.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Borra un ajuste del proyecto; devuelve `true` si existia.
+    pub fn borrar_ajuste_proyecto(
+        &mut self,
+        proyecto: ProyectoId,
+        clave: &str,
+    ) -> Result<bool, ErrorAlmacen> {
+        validar_clave_ajuste(clave)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        exigir_proyecto(&tx, proyecto)?;
+        let n = tx.execute(
+            "DELETE FROM ajustes_proyecto WHERE proyecto = ?1 AND clave = ?2",
+            params![proyecto.to_string(), clave],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Todos los ajustes del proyecto, ordenados por clave.
+    pub fn ajustes_de_proyecto(
+        &self,
+        proyecto: ProyectoId,
+    ) -> Result<Vec<(String, String)>, ErrorAlmacen> {
+        exigir_proyecto(&self.conn, proyecto)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT clave, valor FROM ajustes_proyecto WHERE proyecto = ?1 ORDER BY clave",
+        )?;
+        let filas = stmt
+            .query_map(params![proyecto.to_string()], |f| {
+                Ok((f.get(0)?, f.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(filas)
+    }
+
+    /// Ultima lectura de cuota del proveedor, leida desde SQLite.
+    pub fn cuota(&self, proveedor: &str) -> Result<Option<EstadoCuota>, ErrorAlmacen> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNAS_CUOTA} FROM cuotas WHERE proveedor = ?1"
+        ))?;
+        let fila = stmt
+            .query_map(params![normalizar_proveedor(proveedor)], fila_cuota)?
+            .next()
+            .transpose()?;
+        fila.map(cuota_desde_fila).transpose()
+    }
+
+    /// Ultimas lecturas de cuota de todos los proveedores, ordenadas por proveedor.
+    pub fn listar_cuotas(&self) -> Result<Vec<EstadoCuota>, ErrorAlmacen> {
+        leer_cuotas(&self.conn)
     }
 
     pub fn version_esquema(&self) -> Result<i64, ErrorAlmacen> {
@@ -503,8 +742,95 @@ fn migrar(conn: &mut Connection) -> Result<(), ErrorAlmacen> {
         tx.execute_batch(ESQUEMA_V1)?;
         tx.pragma_update(None, "user_version", 1)?;
     }
+    if version < 2 {
+        tx.execute_batch(ESQUEMA_V2)?;
+        tx.pragma_update(None, "user_version", 2)?;
+    }
+    if version < 3 {
+        tx.execute_batch(ESQUEMA_V3)?;
+        tx.pragma_update(None, "user_version", 3)?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+/// Error `HiloNoExiste` si el hilo no esta en la tabla proyectada.
+fn exigir_hilo(conn: &Connection, hilo: HiloId) -> Result<(), ErrorAlmacen> {
+    let existe = conn
+        .query_row(
+            "SELECT 1 FROM hilos WHERE id = ?1",
+            params![hilo.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if existe {
+        Ok(())
+    } else {
+        Err(ErrorDecision::HiloNoExiste(hilo).into())
+    }
+}
+
+/// Error `ProyectoNoExiste` si el proyecto no esta en la tabla proyectada.
+fn exigir_proyecto(conn: &Connection, proyecto: ProyectoId) -> Result<(), ErrorAlmacen> {
+    let existe = conn
+        .query_row(
+            "SELECT 1 FROM proyectos WHERE id = ?1",
+            params![proyecto.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if existe {
+        Ok(())
+    } else {
+        Err(ErrorDecision::ProyectoNoExiste(proyecto).into())
+    }
+}
+
+/// Exige 1..=`maximo` bytes, todos aceptados por `permitido`.
+fn validar_texto(
+    campo: &str,
+    valor: &str,
+    maximo: usize,
+    permitido: impl Fn(u8) -> bool,
+) -> Result<(), ErrorAlmacen> {
+    if valor.is_empty() || valor.len() > maximo || !valor.bytes().all(permitido) {
+        return Err(ErrorAlmacen::DatoInvalido(format!(
+            "{campo}: se esperan 1..={maximo} bytes con caracteres permitidos"
+        )));
+    }
+    Ok(())
+}
+
+fn validar_tipo_sesion(tipo: &str) -> Result<(), ErrorAlmacen> {
+    validar_texto("tipo de sesion", tipo, MAX_TIPO_SESION, |b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
+    })
+}
+
+/// Mismas reglas que `--resume` en la configuracion de Claude: el id acaba
+/// como argumento de un proceso.
+fn validar_session_id(id: &str) -> Result<(), ErrorAlmacen> {
+    validar_texto("id de sesion", id, MAX_SESSION_ID, |b| {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+    })?;
+    if id.starts_with('-') {
+        return Err(ErrorAlmacen::DatoInvalido(
+            "id de sesion: no puede empezar por '-'".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validar_clave_ajuste(clave: &str) -> Result<(), ErrorAlmacen> {
+    validar_texto("clave de ajuste", clave, MAX_CLAVE_AJUSTE, |b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.'
+    })
+}
+
+fn validar_valor_ajuste(valor: &str) -> Result<(), ErrorAlmacen> {
+    validar_texto("valor de ajuste", valor, MAX_VALOR_AJUSTE, |b| b != 0)
 }
 
 fn version_nueva(version: i64) -> ErrorAlmacen {
@@ -522,6 +848,59 @@ fn parsear<T: FromStr>(texto: &str) -> Result<T, ErrorAlmacen> {
 type FilaHilo = (String, String, String, String, String);
 type FilaTurno = (String, String, String, i64, Option<i64>);
 type FilaAprobacion = (String, String, String, String);
+type FilaCuota = (
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    i64,
+    Option<f64>,
+    i64,
+);
+
+fn fila_cuota(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaCuota> {
+    Ok((
+        f.get(0)?,
+        f.get(1)?,
+        f.get(2)?,
+        f.get(3)?,
+        f.get(4)?,
+        f.get(5)?,
+        f.get(6)?,
+    ))
+}
+
+fn cuota_desde_fila(
+    (proveedor, usado_pct, ventana, reinicio, agotada, costo_usd, actualizado): FilaCuota,
+) -> Result<EstadoCuota, ErrorAlmacen> {
+    let usado_pct = usado_pct
+        .map(|p| {
+            u8::try_from(p)
+                .ok()
+                .filter(|p| *p <= 100)
+                .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("porcentaje de cuota {p}")))
+        })
+        .transpose()?;
+    Ok(EstadoCuota {
+        proveedor,
+        usado_pct,
+        ventana,
+        reinicio: reinicio.map(Instante),
+        agotada: agotada != 0,
+        costo_usd,
+        actualizado: Instante(actualizado),
+    })
+}
+
+fn leer_cuotas(conn: &Connection) -> Result<Vec<EstadoCuota>, ErrorAlmacen> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNAS_CUOTA} FROM cuotas ORDER BY proveedor"
+    ))?;
+    let filas = stmt
+        .query_map([], fila_cuota)?
+        .collect::<Result<Vec<_>, _>>()?;
+    filas.into_iter().map(cuota_desde_fila).collect()
+}
 
 fn fila_hilo(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaHilo> {
     Ok((f.get(0)?, f.get(1)?, f.get(2)?, f.get(3)?, f.get(4)?))
@@ -613,10 +992,10 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .map(hilo_desde_fila)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, hilo, estado, inicio, fin FROM turnos
-         WHERE estado NOT IN ('completado', 'fallido', 'cancelado')",
-    )?;
+         WHERE estado NOT IN {TERMINALES_SQL}"
+    ))?;
     let turnos = stmt
         .query_map([], fila_turno)?
         .collect::<Result<Vec<_>, _>>()?
@@ -634,7 +1013,15 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .map(aprobacion_desde_fila)
         .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(Estado::cargar(proyectos, hilos, turnos, aprobaciones))
+    let cuotas = leer_cuotas(conn)?;
+
+    Ok(Estado::cargar(
+        proyectos,
+        hilos,
+        turnos,
+        aprobaciones,
+        cuotas,
+    ))
 }
 
 /// Estado persistido de los turnos y aprobaciones que refiere `comando` y que
@@ -649,12 +1036,14 @@ fn historico_de(
         Comando::IniciarTurno { id, .. } => (Some(*id), None),
         Comando::AgregarSalidaAsistente { turno, .. }
         | Comando::TerminarTurno { turno, .. }
-        | Comando::CancelarTurno { turno } => (Some(*turno), None),
+        | Comando::CancelarTurno { turno }
+        | Comando::InterrumpirTurno { turno } => (Some(*turno), None),
         Comando::PedirAprobacion { id, turno, .. } => (Some(*turno), Some(*id)),
         Comando::ResolverAprobacion { id, .. } => (None, Some(*id)),
         Comando::CrearProyecto { .. }
         | Comando::CrearHilo { .. }
-        | Comando::EnviarMensajeUsuario { .. } => (None, None),
+        | Comando::EnviarMensajeUsuario { .. }
+        | Comando::ActualizarCuota { .. } => (None, None),
     };
     let turno = match turno.filter(|t| estado.turno(*t).is_none()) {
         Some(t) => conn
@@ -896,6 +1285,53 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             )?;
             una_fila(n, "hilo del turno terminado")?;
         }
+        Evento::CuotaActualizada { cuota } => {
+            validar_cuota(cuota)?;
+            tx.execute(
+                "INSERT INTO cuotas (proveedor, usado_pct, ventana, reinicio, agotada, costo_usd, actualizado)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(proveedor) DO UPDATE SET
+                     usado_pct = excluded.usado_pct,
+                     ventana = excluded.ventana,
+                     reinicio = excluded.reinicio,
+                     agotada = excluded.agotada,
+                     costo_usd = excluded.costo_usd,
+                     actualizado = excluded.actualizado",
+                params![
+                    cuota.proveedor,
+                    cuota.usado_pct,
+                    cuota.ventana,
+                    cuota.reinicio.map(|i| i.0),
+                    cuota.agotada,
+                    cuota.costo_usd,
+                    cuota.actualizado.0
+                ],
+            )?;
+        }
+        // El aviso solo vive en el log y en las suscripciones.
+        Evento::AvisoCuota { .. } => {}
+    }
+    Ok(())
+}
+
+/// Invariantes de una lectura de cuota antes de proyectarla.
+fn validar_cuota(cuota: &EstadoCuota) -> Result<(), ErrorAlmacen> {
+    if cuota.proveedor.trim().is_empty()
+        || cuota.proveedor != normalizar_proveedor(&cuota.proveedor)
+    {
+        return Err(ErrorAlmacen::Inconsistente(
+            "la cuota requiere un proveedor normalizado no vacio".to_string(),
+        ));
+    }
+    if cuota.usado_pct.is_some_and(|p| p > 100) {
+        return Err(ErrorAlmacen::Inconsistente(
+            "el porcentaje de cuota supera 100".to_string(),
+        ));
+    }
+    if cuota.costo_usd.is_some_and(|c| !c.is_finite() || c < 0.0) {
+        return Err(ErrorAlmacen::Inconsistente(
+            "el costo de cuota debe ser finito y no negativo".to_string(),
+        ));
     }
     Ok(())
 }

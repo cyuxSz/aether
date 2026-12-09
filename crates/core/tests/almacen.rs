@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aether_core::almacen::{Almacen, ErrorAlmacen, TamanoEstado};
 use aether_core::dominio::{
-    Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje, Rol,
+    Aprobacion, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje,
+    Rol,
 };
 use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
 use aether_core::orquestador::{Comando, ErrorDecision, Estado, Evento};
@@ -123,7 +124,7 @@ fn poblar(almacen: &mut Almacen) -> Ids {
 #[test]
 fn en_memoria_aplica_migraciones() {
     let almacen = Almacen::en_memoria().unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 1);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     assert!(almacen.listar_proyectos().unwrap().is_empty());
     assert!(almacen.eventos_desde(0).unwrap().is_empty());
 }
@@ -134,10 +135,10 @@ fn archivo_usa_wal_y_migrar_dos_veces_no_falla() {
     {
         let almacen = Almacen::abrir(&bd.0).unwrap();
         assert_eq!(almacen.modo_diario().unwrap().to_lowercase(), "wal");
-        assert_eq!(almacen.version_esquema().unwrap(), 1);
+        assert_eq!(almacen.version_esquema().unwrap(), 3);
     }
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 1);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     assert_eq!(almacen.modo_diario().unwrap().to_lowercase(), "wal");
 }
 
@@ -671,7 +672,7 @@ fn abrir_bd_migrada_no_toma_lock_de_escritura() {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     let almacen = Almacen::abrir(&bd.0).expect("abrir sin esperar el lock");
-    assert_eq!(almacen.version_esquema().unwrap(), 1);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     drop(tx);
 }
 
@@ -1179,7 +1180,7 @@ fn abrir_ajusta_a_0600_una_bd_existente() {
     drop(Almacen::abrir(&bd.0).unwrap());
     std::fs::set_permissions(&bd.0, std::fs::Permissions::from_mode(0o644)).unwrap();
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 1);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     assert_eq!(modo(&bd.0), 0o600);
 }
 
@@ -1971,4 +1972,285 @@ fn refrescar_desde_otra_conexion_solo_carga_activos_y_pendientes() {
         }
     );
     assert_eq!(b.estado(), a.estado());
+}
+
+// ---------- cuotas por proveedor ----------
+
+/// Esquema v1 tal como lo creaban las versiones anteriores del almacen.
+const ESQUEMA_V1_ANTERIOR: &str = "
+CREATE TABLE eventos (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    tipo TEXT NOT NULL,
+    json TEXT NOT NULL,
+    creado INTEGER NOT NULL
+);
+CREATE TRIGGER eventos_sin_update BEFORE UPDATE ON eventos
+BEGIN SELECT RAISE(ABORT, 'eventos es append-only'); END;
+CREATE TRIGGER eventos_sin_delete BEFORE DELETE ON eventos
+BEGIN SELECT RAISE(ABORT, 'eventos es append-only'); END;
+CREATE TABLE proyectos (
+    id TEXT PRIMARY KEY,
+    nombre TEXT NOT NULL,
+    ruta TEXT NOT NULL
+);
+CREATE TABLE hilos (
+    id TEXT PRIMARY KEY,
+    proyecto TEXT NOT NULL REFERENCES proyectos(id),
+    titulo TEXT NOT NULL,
+    proveedor TEXT NOT NULL,
+    estado TEXT NOT NULL
+);
+CREATE TABLE turnos (
+    id TEXT PRIMARY KEY,
+    hilo TEXT NOT NULL REFERENCES hilos(id),
+    estado TEXT NOT NULL,
+    inicio INTEGER NOT NULL,
+    fin INTEGER
+);
+CREATE TABLE mensajes (
+    id TEXT PRIMARY KEY,
+    hilo TEXT NOT NULL REFERENCES hilos(id),
+    turno TEXT REFERENCES turnos(id),
+    rol TEXT NOT NULL,
+    contenido TEXT NOT NULL,
+    creado INTEGER NOT NULL
+);
+CREATE TABLE aprobaciones (
+    id TEXT PRIMARY KEY,
+    turno TEXT NOT NULL REFERENCES turnos(id),
+    descripcion TEXT NOT NULL,
+    estado TEXT NOT NULL
+);
+CREATE INDEX idx_hilos_proyecto ON hilos(proyecto);
+CREATE INDEX idx_turnos_hilo ON turnos(hilo);
+CREATE UNIQUE INDEX idx_turnos_hilo_activo ON turnos(hilo)
+    WHERE estado IN ('corriendo', 'esperando_aprobacion');
+CREATE INDEX idx_mensajes_hilo ON mensajes(hilo);
+CREATE INDEX idx_aprobaciones_turno ON aprobaciones(turno);
+PRAGMA user_version = 1;
+";
+
+fn comando_cuota(proveedor: &str, usado_pct: Option<u8>, agotada: bool) -> Comando {
+    Comando::ActualizarCuota {
+        proveedor: proveedor.into(),
+        usado_pct,
+        ventana: Some("five_hour".into()),
+        reinicio: Some(Instante(1_796_400_000_000)),
+        agotada,
+        costo_usd: None,
+    }
+}
+
+#[test]
+fn migracion_v1_a_v2_conserva_datos_y_crea_tabla_cuotas() {
+    let bd = BdTemporal::nueva("migracion-v1");
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
+    {
+        let conn = rusqlite::Connection::open(&bd.0).unwrap();
+        conn.execute_batch(ESQUEMA_V1_ANTERIOR).unwrap();
+        conn.execute(
+            "INSERT INTO proyectos (id, nombre, ruta) VALUES (?1, 'aether', 'C:/repo')",
+            [proyecto.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hilos (id, proyecto, titulo, proveedor, estado)
+             VALUES (?1, ?2, 'Hilo previo', 'claude', 'inactivo')",
+            [hilo.to_string(), proyecto.to_string()],
+        )
+        .unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |f| f.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    {
+        let mut almacen = Almacen::abrir(&bd.0).unwrap();
+        assert_eq!(almacen.version_esquema().unwrap(), 3);
+        let proyectos = almacen.listar_proyectos().unwrap();
+        assert_eq!(proyectos.len(), 1);
+        assert_eq!(proyectos[0].id, proyecto);
+        let hilos = almacen.hilos_de_proyecto(proyecto).unwrap();
+        assert_eq!(hilos.len(), 1);
+        assert_eq!(hilos[0].id, hilo);
+        assert_eq!(hilos[0].proveedor, "claude");
+        assert!(almacen.listar_cuotas().unwrap().is_empty());
+        almacen
+            .ejecutar(comando_cuota("claude", Some(42), false), T1)
+            .unwrap();
+    }
+
+    let almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
+    let cuota = almacen.cuota("claude").unwrap().expect("cuota persistida");
+    assert_eq!(cuota.usado_pct, Some(42));
+    assert_eq!(cuota.actualizado, T1);
+    assert_eq!(almacen.estado().cuota("claude"), Some(&cuota));
+    assert!(almacen.estado().hilo(hilo).is_some());
+}
+
+#[test]
+fn cuotas_persisten_ultima_lectura_por_proveedor_y_notifican_suscriptores() {
+    let bd = BdTemporal::nueva("cuotas");
+    {
+        let mut almacen = Almacen::abrir(&bd.0).unwrap();
+        let sub = almacen.suscribir();
+        almacen
+            .ejecutar(comando_cuota("opencode", Some(30), false), T0)
+            .unwrap();
+        almacen
+            .ejecutar(comando_cuota("Claude", Some(50), false), T0)
+            .unwrap();
+        let confirmados = almacen
+            .ejecutar(comando_cuota("claude", Some(85), false), T1)
+            .unwrap();
+        assert_eq!(confirmados.len(), 2);
+        almacen
+            .ejecutar(comando_cuota("antigravity", None, true), T2)
+            .unwrap();
+
+        let recibidos: Vec<Evento> = std::iter::from_fn(|| sub.try_recv().ok())
+            .map(|c| c.evento)
+            .collect();
+        let tipos: Vec<&str> = recibidos.iter().map(Evento::tipo).collect();
+        assert_eq!(
+            tipos,
+            vec![
+                "cuota_actualizada",
+                "cuota_actualizada",
+                "cuota_actualizada",
+                "aviso_cuota",
+                "cuota_actualizada",
+                "aviso_cuota",
+            ]
+        );
+        match &recibidos[3] {
+            Evento::AvisoCuota { cuota, umbral_pct } => {
+                assert_eq!(*umbral_pct, 80);
+                assert_eq!(cuota.proveedor, "claude");
+                assert_eq!(cuota.usado_pct, Some(85));
+            }
+            otro => panic!("se esperaba AvisoCuota, llego {otro:?}"),
+        }
+
+        let lista = almacen.listar_cuotas().unwrap();
+        let nombres: Vec<&str> = lista.iter().map(|c| c.proveedor.as_str()).collect();
+        assert_eq!(nombres, vec!["antigravity", "claude", "opencode"]);
+        assert_eq!(lista[1].usado_pct, Some(85));
+        assert_eq!(lista[1].actualizado, T1);
+        assert!(lista[0].agotada);
+        assert_eq!(lista[0].usado_pct, None);
+    }
+
+    let almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(almacen.estado().cuotas().len(), 3);
+    assert_eq!(
+        almacen.estado().cuota("claude").and_then(|c| c.usado_pct),
+        Some(85)
+    );
+    assert_eq!(
+        almacen.cuota(" CLAUDE ").unwrap().and_then(|c| c.usado_pct),
+        Some(85)
+    );
+    // Ya estaba sobre el umbral al reabrir: una lectura al 90 % no repite el aviso.
+    let mut almacen = almacen;
+    let confirmados = almacen
+        .ejecutar(comando_cuota("claude", Some(90), false), T2)
+        .unwrap();
+    assert_eq!(confirmados.len(), 1);
+}
+
+#[test]
+fn proyectar_rechaza_cuota_inconsistente_y_hace_rollback() {
+    let mut almacen = Almacen::en_memoria().unwrap();
+    almacen
+        .ejecutar(comando_cuota("claude", Some(10), false), T0)
+        .unwrap();
+    let antes = almacen.eventos_desde(0).unwrap().len();
+    let valida = EstadoCuota {
+        proveedor: "claude".into(),
+        usado_pct: Some(20),
+        ventana: None,
+        reinicio: None,
+        agotada: false,
+        costo_usd: None,
+        actualizado: T1,
+    };
+    let invalidas = [
+        EstadoCuota {
+            usado_pct: Some(150),
+            ..valida.clone()
+        },
+        EstadoCuota {
+            proveedor: String::new(),
+            ..valida.clone()
+        },
+        EstadoCuota {
+            costo_usd: Some(f64::NAN),
+            ..valida.clone()
+        },
+    ];
+    for cuota in invalidas {
+        let err = almacen
+            .commit(
+                vec![
+                    Evento::CuotaActualizada {
+                        cuota: valida.clone(),
+                    },
+                    Evento::CuotaActualizada { cuota },
+                ],
+                T1,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ErrorAlmacen::Inconsistente(_)), "{err:?}");
+    }
+    assert_eq!(almacen.eventos_desde(0).unwrap().len(), antes);
+    assert_eq!(
+        almacen.cuota("claude").unwrap().and_then(|c| c.usado_pct),
+        Some(10)
+    );
+    assert_eq!(
+        almacen.estado().cuota("claude").and_then(|c| c.usado_pct),
+        Some(10)
+    );
+}
+
+#[test]
+fn cuota_escrita_por_otra_conexion_se_ve_al_refrescar_y_fusiona_sobre_ella() {
+    let bd = BdTemporal::nueva("cuotas-concurrencia");
+    let mut a = Almacen::abrir(&bd.0).unwrap();
+    let mut b = Almacen::abrir(&bd.0).unwrap();
+    a.ejecutar(comando_cuota("claude", Some(82), false), T0)
+        .unwrap();
+    assert!(b.estado().cuota("claude").is_none());
+    assert!(b.refrescar().unwrap());
+    assert_eq!(
+        b.estado().cuota("claude").and_then(|c| c.usado_pct),
+        Some(82)
+    );
+    // `b` decide sobre la lectura de `a`: seguir sobre el umbral no repite el aviso.
+    let confirmados = b
+        .ejecutar(comando_cuota("claude", Some(84), false), T1)
+        .unwrap();
+    assert_eq!(confirmados.len(), 1);
+    // `a` recarga dentro de su escritura y ve la lectura de `b`.
+    let confirmados = a
+        .ejecutar(
+            Comando::ActualizarCuota {
+                proveedor: "claude".into(),
+                usado_pct: None,
+                ventana: None,
+                reinicio: None,
+                agotada: false,
+                costo_usd: Some(1.5),
+            },
+            T2,
+        )
+        .unwrap();
+    assert_eq!(confirmados.len(), 1);
+    let cuota = a.cuota("claude").unwrap().unwrap();
+    assert_eq!(cuota.usado_pct, Some(84));
+    assert_eq!(cuota.costo_usd, Some(1.5));
 }
