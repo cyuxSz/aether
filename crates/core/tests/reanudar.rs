@@ -1,4 +1,4 @@
-//! Tests de esquema v2: sesion por hilo, turnos interrumpidos y ajustes por proyecto.
+//! Tests de esquema v3: sesion por hilo, turnos interrumpidos y ajustes por proyecto.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,7 @@ impl BdTemporal {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "aether-core-v2-{}-{}-{nanos}-{nombre}",
+            "aether-core-v3-{}-{}-{nanos}-{nombre}",
             std::process::id(),
             CONTADOR.fetch_add(1, Ordering::Relaxed),
         ));
@@ -143,7 +143,7 @@ fn ultimo_seq(almacen: &Almacen) -> i64 {
         .unwrap_or(0)
 }
 
-// ---------- 1. migracion v2 ----------
+// ---------- 1. migracion v3 ----------
 
 /// Esquema v1 tal como lo dejaban las versiones anteriores.
 const ESQUEMA_V1: &str = "
@@ -163,13 +163,13 @@ CREATE INDEX idx_aprobaciones_turno ON aprobaciones(turno);
 ";
 
 #[test]
-fn bd_nueva_queda_en_esquema_v2() {
+fn bd_nueva_queda_en_esquema_v3() {
     let almacen = Almacen::en_memoria().unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
 }
 
 #[test]
-fn bd_v1_con_datos_migra_a_v2_sin_perderlos() {
+fn bd_v1_con_datos_migra_a_v3_sin_perderlos() {
     let bd = BdTemporal::nueva("migrar-v1");
     let proyecto = ProyectoId::nuevo();
     let hilo = HiloId::nuevo();
@@ -195,7 +195,7 @@ fn bd_v1_con_datos_migra_a_v2_sin_perderlos() {
     }
 
     let mut almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
     assert!(almacen.estado().hilo(hilo).is_some());
     almacen
@@ -206,9 +206,9 @@ fn bd_v1_con_datos_migra_a_v2_sin_perderlos() {
         .unwrap();
     drop(almacen);
 
-    // Reabrir una BD ya en v2 no vuelve a migrar ni pierde lo nuevo.
+    // Reabrir una BD ya en v3 no vuelve a migrar ni pierde lo nuevo.
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     assert_eq!(
         almacen.sesion_de_hilo(hilo).unwrap(),
         Some(SesionGuardada {
@@ -223,11 +223,74 @@ fn bd_v1_con_datos_migra_a_v2_sin_perderlos() {
 }
 
 #[test]
-fn bd_con_esquema_mas_nuevo_se_rechaza() {
-    let bd = BdTemporal::nueva("v3");
+fn bd_v2_con_cuotas_migra_a_v3_sin_perderlas() {
+    let bd = BdTemporal::nueva("migrar-v2");
+    let proyecto = ProyectoId::nuevo();
+    let hilo = HiloId::nuevo();
     {
         let conn = rusqlite::Connection::open(&bd.0).unwrap();
-        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.execute_batch(ESQUEMA_V1).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cuotas (
+                proveedor TEXT PRIMARY KEY,
+                usado_pct INTEGER CHECK (usado_pct IS NULL OR (usado_pct >= 0 AND usado_pct <= 100)),
+                ventana TEXT,
+                reinicio INTEGER,
+                agotada INTEGER NOT NULL CHECK (agotada IN (0, 1)),
+                costo_usd REAL CHECK (costo_usd IS NULL OR costo_usd >= 0.0),
+                actualizado INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO proyectos (id, nombre, ruta) VALUES (?1, 'demo', 'C:/proyectos/demo')",
+            [proyecto.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hilos (id, proyecto, titulo, proveedor, estado)
+             VALUES (?1, ?2, 'Principal', 'claude', 'inactivo')",
+            [hilo.to_string(), proyecto.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cuotas (proveedor, usado_pct, agotada, actualizado)
+             VALUES ('claude', 40, 0, 7)",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+
+    let mut almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
+    assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
+    assert_eq!(
+        almacen
+            .cuota("claude")
+            .unwrap()
+            .expect("cuota previa")
+            .usado_pct,
+        Some(40)
+    );
+    almacen
+        .guardar_sesion_hilo(hilo, "claude", "sesion-2", T1)
+        .unwrap();
+    assert_eq!(
+        almacen.sesion_de_hilo(hilo).unwrap(),
+        Some(SesionGuardada {
+            tipo: "claude".into(),
+            session_id: "sesion-2".into(),
+        })
+    );
+}
+
+#[test]
+fn bd_con_esquema_mas_nuevo_se_rechaza() {
+    let bd = BdTemporal::nueva("v4");
+    {
+        let conn = rusqlite::Connection::open(&bd.0).unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
     }
     assert!(matches!(
         Almacen::abrir(&bd.0),

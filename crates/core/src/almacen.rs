@@ -12,16 +12,17 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::dominio::{
-    Aprobacion, EstadoAprobacion, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje, Proyecto, Rol,
-    Turno,
+    Aprobacion, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo, Instante, Mensaje,
+    Proyecto, Rol, Turno,
 };
 use crate::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
 pub use crate::orquestador::TamanoEstado;
 use crate::orquestador::{
     Comando, ErrorDecision, Estado, Evento, HistoricoDecision, aplicar, decidir_con_historico,
+    normalizar_proveedor,
 };
 
-const VERSION_ESQUEMA: i64 = 2;
+const VERSION_ESQUEMA: i64 = 3;
 
 /// Espera maxima por un lock de escritura ajeno al abrir/migrar.
 const ESPERA_BLOQUEO: std::time::Duration = std::time::Duration::from_secs(5);
@@ -82,9 +83,25 @@ CREATE INDEX idx_mensajes_hilo ON mensajes(hilo);
 CREATE INDEX idx_aprobaciones_turno ON aprobaciones(turno);
 ";
 
-/// v2: sesion del CLI por hilo y ajustes por proyecto. No son hechos de
-/// dominio: no pasan por el log de eventos.
+/// v2: ultima lectura de cuota por proveedor de agentes.
 const ESQUEMA_V2: &str = "
+CREATE TABLE cuotas (
+    proveedor TEXT PRIMARY KEY,
+    usado_pct INTEGER CHECK (usado_pct IS NULL OR (usado_pct >= 0 AND usado_pct <= 100)),
+    ventana TEXT,
+    reinicio INTEGER,
+    agotada INTEGER NOT NULL CHECK (agotada IN (0, 1)),
+    costo_usd REAL CHECK (costo_usd IS NULL OR costo_usd >= 0.0),
+    actualizado INTEGER NOT NULL
+);
+";
+
+const COLUMNAS_CUOTA: &str =
+    "proveedor, usado_pct, ventana, reinicio, agotada, costo_usd, actualizado";
+
+/// v3: sesion del CLI por hilo y ajustes por proyecto. No son hechos de
+/// dominio: no pasan por el log de eventos.
+const ESQUEMA_V3: &str = "
 CREATE TABLE sesiones_hilo (
     hilo TEXT PRIMARY KEY REFERENCES hilos(id),
     tipo TEXT NOT NULL,
@@ -675,6 +692,23 @@ impl Almacen {
         Ok(filas)
     }
 
+    /// Ultima lectura de cuota del proveedor, leida desde SQLite.
+    pub fn cuota(&self, proveedor: &str) -> Result<Option<EstadoCuota>, ErrorAlmacen> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNAS_CUOTA} FROM cuotas WHERE proveedor = ?1"
+        ))?;
+        let fila = stmt
+            .query_map(params![normalizar_proveedor(proveedor)], fila_cuota)?
+            .next()
+            .transpose()?;
+        fila.map(cuota_desde_fila).transpose()
+    }
+
+    /// Ultimas lecturas de cuota de todos los proveedores, ordenadas por proveedor.
+    pub fn listar_cuotas(&self) -> Result<Vec<EstadoCuota>, ErrorAlmacen> {
+        leer_cuotas(&self.conn)
+    }
+
     pub fn version_esquema(&self) -> Result<i64, ErrorAlmacen> {
         Ok(self
             .conn
@@ -711,6 +745,10 @@ fn migrar(conn: &mut Connection) -> Result<(), ErrorAlmacen> {
     if version < 2 {
         tx.execute_batch(ESQUEMA_V2)?;
         tx.pragma_update(None, "user_version", 2)?;
+    }
+    if version < 3 {
+        tx.execute_batch(ESQUEMA_V3)?;
+        tx.pragma_update(None, "user_version", 3)?;
     }
     tx.commit()?;
     Ok(())
@@ -810,6 +848,59 @@ fn parsear<T: FromStr>(texto: &str) -> Result<T, ErrorAlmacen> {
 type FilaHilo = (String, String, String, String, String);
 type FilaTurno = (String, String, String, i64, Option<i64>);
 type FilaAprobacion = (String, String, String, String);
+type FilaCuota = (
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    i64,
+    Option<f64>,
+    i64,
+);
+
+fn fila_cuota(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaCuota> {
+    Ok((
+        f.get(0)?,
+        f.get(1)?,
+        f.get(2)?,
+        f.get(3)?,
+        f.get(4)?,
+        f.get(5)?,
+        f.get(6)?,
+    ))
+}
+
+fn cuota_desde_fila(
+    (proveedor, usado_pct, ventana, reinicio, agotada, costo_usd, actualizado): FilaCuota,
+) -> Result<EstadoCuota, ErrorAlmacen> {
+    let usado_pct = usado_pct
+        .map(|p| {
+            u8::try_from(p)
+                .ok()
+                .filter(|p| *p <= 100)
+                .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("porcentaje de cuota {p}")))
+        })
+        .transpose()?;
+    Ok(EstadoCuota {
+        proveedor,
+        usado_pct,
+        ventana,
+        reinicio: reinicio.map(Instante),
+        agotada: agotada != 0,
+        costo_usd,
+        actualizado: Instante(actualizado),
+    })
+}
+
+fn leer_cuotas(conn: &Connection) -> Result<Vec<EstadoCuota>, ErrorAlmacen> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNAS_CUOTA} FROM cuotas ORDER BY proveedor"
+    ))?;
+    let filas = stmt
+        .query_map([], fila_cuota)?
+        .collect::<Result<Vec<_>, _>>()?;
+    filas.into_iter().map(cuota_desde_fila).collect()
+}
 
 fn fila_hilo(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaHilo> {
     Ok((f.get(0)?, f.get(1)?, f.get(2)?, f.get(3)?, f.get(4)?))
@@ -922,7 +1013,15 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .map(aprobacion_desde_fila)
         .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(Estado::cargar(proyectos, hilos, turnos, aprobaciones))
+    let cuotas = leer_cuotas(conn)?;
+
+    Ok(Estado::cargar(
+        proyectos,
+        hilos,
+        turnos,
+        aprobaciones,
+        cuotas,
+    ))
 }
 
 /// Estado persistido de los turnos y aprobaciones que refiere `comando` y que
@@ -943,7 +1042,8 @@ fn historico_de(
         Comando::ResolverAprobacion { id, .. } => (None, Some(*id)),
         Comando::CrearProyecto { .. }
         | Comando::CrearHilo { .. }
-        | Comando::EnviarMensajeUsuario { .. } => (None, None),
+        | Comando::EnviarMensajeUsuario { .. }
+        | Comando::ActualizarCuota { .. } => (None, None),
     };
     let turno = match turno.filter(|t| estado.turno(*t).is_none()) {
         Some(t) => conn
@@ -1185,6 +1285,53 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
             )?;
             una_fila(n, "hilo del turno terminado")?;
         }
+        Evento::CuotaActualizada { cuota } => {
+            validar_cuota(cuota)?;
+            tx.execute(
+                "INSERT INTO cuotas (proveedor, usado_pct, ventana, reinicio, agotada, costo_usd, actualizado)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(proveedor) DO UPDATE SET
+                     usado_pct = excluded.usado_pct,
+                     ventana = excluded.ventana,
+                     reinicio = excluded.reinicio,
+                     agotada = excluded.agotada,
+                     costo_usd = excluded.costo_usd,
+                     actualizado = excluded.actualizado",
+                params![
+                    cuota.proveedor,
+                    cuota.usado_pct,
+                    cuota.ventana,
+                    cuota.reinicio.map(|i| i.0),
+                    cuota.agotada,
+                    cuota.costo_usd,
+                    cuota.actualizado.0
+                ],
+            )?;
+        }
+        // El aviso solo vive en el log y en las suscripciones.
+        Evento::AvisoCuota { .. } => {}
+    }
+    Ok(())
+}
+
+/// Invariantes de una lectura de cuota antes de proyectarla.
+fn validar_cuota(cuota: &EstadoCuota) -> Result<(), ErrorAlmacen> {
+    if cuota.proveedor.trim().is_empty()
+        || cuota.proveedor != normalizar_proveedor(&cuota.proveedor)
+    {
+        return Err(ErrorAlmacen::Inconsistente(
+            "la cuota requiere un proveedor normalizado no vacio".to_string(),
+        ));
+    }
+    if cuota.usado_pct.is_some_and(|p| p > 100) {
+        return Err(ErrorAlmacen::Inconsistente(
+            "el porcentaje de cuota supera 100".to_string(),
+        ));
+    }
+    if cuota.costo_usd.is_some_and(|c| !c.is_finite() || c < 0.0) {
+        return Err(ErrorAlmacen::Inconsistente(
+            "el costo de cuota debe ser finito y no negativo".to_string(),
+        ));
     }
     Ok(())
 }

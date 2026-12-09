@@ -121,6 +121,33 @@ pub struct Aprobacion {
     pub estado: EstadoAprobacion,
 }
 
+/// Porcentaje de uso de cuota a partir del cual se avisa al usuario.
+pub const UMBRAL_AVISO_CUOTA_PCT: u8 = 80;
+
+/// Última lectura conocida de la cuota de un proveedor de agentes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EstadoCuota {
+    /// Nombre normalizado del proveedor (minúsculas, sin espacios externos).
+    pub proveedor: String,
+    /// Porcentaje usado de la ventana vigente (`0..=100`).
+    #[serde(default)]
+    pub usado_pct: Option<u8>,
+    /// Ventana a la que se refiere el porcentaje (p. ej. `five_hour`).
+    #[serde(default)]
+    pub ventana: Option<String>,
+    /// Instante en que la ventana se reinicia, si se conoce.
+    #[serde(default)]
+    pub reinicio: Option<Instante>,
+    /// La cuota está agotada hasta `reinicio`.
+    #[serde(default)]
+    pub agotada: bool,
+    /// Costo acumulado reportado por el proveedor, en dólares.
+    #[serde(default)]
+    pub costo_usd: Option<f64>,
+    /// Instante de la última lectura.
+    pub actualizado: Instante,
+}
+
 /// Convierte un enum de estado a su texto `snake_case` (el mismo que usa serde).
 macro_rules! texto_de_enum {
     ($tipo:ident { $($variante:ident => $texto:literal),+ $(,)? }) => {
