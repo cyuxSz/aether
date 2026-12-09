@@ -124,7 +124,7 @@ fn poblar(almacen: &mut Almacen) -> Ids {
 #[test]
 fn en_memoria_aplica_migraciones() {
     let almacen = Almacen::en_memoria().unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     assert!(almacen.listar_proyectos().unwrap().is_empty());
     assert!(almacen.eventos_desde(0).unwrap().is_empty());
 }
@@ -135,10 +135,10 @@ fn archivo_usa_wal_y_migrar_dos_veces_no_falla() {
     {
         let almacen = Almacen::abrir(&bd.0).unwrap();
         assert_eq!(almacen.modo_diario().unwrap().to_lowercase(), "wal");
-        assert_eq!(almacen.version_esquema().unwrap(), 2);
+        assert_eq!(almacen.version_esquema().unwrap(), 3);
     }
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     assert_eq!(almacen.modo_diario().unwrap().to_lowercase(), "wal");
 }
 
@@ -672,7 +672,7 @@ fn abrir_bd_migrada_no_toma_lock_de_escritura() {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     let almacen = Almacen::abrir(&bd.0).expect("abrir sin esperar el lock");
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     drop(tx);
 }
 
@@ -1180,7 +1180,7 @@ fn abrir_ajusta_a_0600_una_bd_existente() {
     drop(Almacen::abrir(&bd.0).unwrap());
     std::fs::set_permissions(&bd.0, std::fs::Permissions::from_mode(0o644)).unwrap();
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     assert_eq!(modo(&bd.0), 0o600);
 }
 
@@ -2068,7 +2068,7 @@ fn migracion_v1_a_v2_conserva_datos_y_crea_tabla_cuotas() {
 
     {
         let mut almacen = Almacen::abrir(&bd.0).unwrap();
-        assert_eq!(almacen.version_esquema().unwrap(), 2);
+        assert_eq!(almacen.version_esquema().unwrap(), 3);
         let proyectos = almacen.listar_proyectos().unwrap();
         assert_eq!(proyectos.len(), 1);
         assert_eq!(proyectos[0].id, proyecto);
@@ -2083,7 +2083,7 @@ fn migracion_v1_a_v2_conserva_datos_y_crea_tabla_cuotas() {
     }
 
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 2);
+    assert_eq!(almacen.version_esquema().unwrap(), 3);
     let cuota = almacen.cuota("claude").unwrap().expect("cuota persistida");
     assert_eq!(cuota.usado_pct, Some(42));
     assert_eq!(cuota.actualizado, T1);

@@ -54,6 +54,11 @@ pub enum Comando {
     CancelarTurno {
         turno: TurnoId,
     },
+    /// Cierra un turno que quedo sin respuesta del agente; igual que
+    /// `CancelarTurno`, pero termina en `EstadoTurno::Interrumpido`.
+    InterrumpirTurno {
+        turno: TurnoId,
+    },
     /// Registra una lectura de cuota de un proveedor de agentes.
     ActualizarCuota {
         proveedor: String,
@@ -224,6 +229,11 @@ impl Estado {
 
     pub fn aprobacion(&self, id: AprobacionId) -> Option<&Aprobacion> {
         self.aprobaciones.get(&id)
+    }
+
+    /// Turnos no terminales retenidos en memoria, en orden de id.
+    pub fn turnos_activos(&self) -> impl Iterator<Item = &Turno> {
+        self.turnos.values().filter(|t| !t.estado.es_terminal())
     }
 
     /// Ultima lectura de cuota del proveedor (el nombre se normaliza).
@@ -533,29 +543,10 @@ pub fn decidir_con_historico(
             }])
         }
         Comando::CancelarTurno { turno } => {
-            let Some(t) = estado.turnos.get(turno) else {
-                return Err(turno_ausente(*turno, E::TurnoYaTerminado(*turno)));
-            };
-            if t.estado.es_terminal() {
-                return Err(E::TurnoYaTerminado(*turno));
-            }
-            let mut eventos: Vec<Evento> = estado
-                .aprobaciones
-                .values()
-                .filter(|a| a.turno == *turno && a.estado == EstadoAprobacion::Pendiente)
-                .map(|a| Evento::AprobacionResuelta {
-                    aprobacion: a.id,
-                    turno: *turno,
-                    estado: EstadoAprobacion::Rechazada,
-                })
-                .collect();
-            eventos.push(Evento::TurnoTerminado {
-                turno: *turno,
-                hilo: t.hilo,
-                estado: EstadoTurno::Cancelado,
-                fin: ahora,
-            });
-            Ok(eventos)
+            cerrar_turno_activo(estado, historico, *turno, EstadoTurno::Cancelado, ahora)
+        }
+        Comando::InterrumpirTurno { turno } => {
+            cerrar_turno_activo(estado, historico, *turno, EstadoTurno::Interrumpido, ahora)
         }
         Comando::ActualizarCuota {
             proveedor,
@@ -607,6 +598,43 @@ pub fn decidir_con_historico(
             Ok(eventos)
         }
     }
+}
+
+/// Rechaza las aprobaciones pendientes del turno y lo termina en el estado `cierre`.
+fn cerrar_turno_activo(
+    estado: &Estado,
+    historico: &HistoricoDecision,
+    turno: TurnoId,
+    cierre: EstadoTurno,
+    ahora: Instante,
+) -> Result<Vec<Evento>, ErrorDecision> {
+    let Some(t) = estado.turnos.get(&turno) else {
+        return Err(if historico.turno.is_some() {
+            ErrorDecision::TurnoYaTerminado(turno)
+        } else {
+            ErrorDecision::TurnoNoExiste(turno)
+        });
+    };
+    if t.estado.es_terminal() {
+        return Err(ErrorDecision::TurnoYaTerminado(turno));
+    }
+    let mut eventos: Vec<Evento> = estado
+        .aprobaciones
+        .values()
+        .filter(|a| a.turno == turno && a.estado == EstadoAprobacion::Pendiente)
+        .map(|a| Evento::AprobacionResuelta {
+            aprobacion: a.id,
+            turno,
+            estado: EstadoAprobacion::Rechazada,
+        })
+        .collect();
+    eventos.push(Evento::TurnoTerminado {
+        turno,
+        hilo: t.hilo,
+        estado: cierre,
+        fin: ahora,
+    });
+    Ok(eventos)
 }
 
 /// Turno existente y en `Corriendo`; si esta terminal devuelve `si_terminal`.

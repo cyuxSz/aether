@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aether_core::almacen::Almacen;
+use aether_core::almacen::{Almacen, SesionGuardada};
 use aether_core::dominio::{EstadoAprobacion, EstadoCuota, EstadoTurno, Instante};
 use aether_core::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
 use aether_core::orquestador::{Comando, ErrorDecision, Evento, decidir};
@@ -33,6 +33,11 @@ pub const MAX_APROBACIONES_EN_ESPERA: usize =
 
 /// Tamaño máximo en bytes del texto parcial acumulado antes de volcarlo al almacén.
 pub const MAX_BYTES_BUFER_TEXTO: usize = 8 * 1024 * 1024;
+
+/// Tipo con el que se guarda en el almacén la sesión de Claude Code.
+const TIPO_SESION_CLAUDE: &str = "claude";
+/// Tipo con el que se guarda en el almacén la sesión de un agente ACP.
+const TIPO_SESION_ACP: &str = "acp";
 
 /// Evento emitido por `MotorHilo` tras sincronizar la sesión del agente con el almacén.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +110,12 @@ pub struct MotorHilo {
     config_base: Option<ConfigAgente>,
     /// Último identificador de sesión conocido, conservado durante la pausa.
     ultimo_session_id: Option<String>,
+    /// Tipo con el que se guarda la sesión del hilo en el almacén.
+    tipo_sesion: &'static str,
+    /// Identificador de sesión que el almacén ya tiene guardado para el hilo.
+    sesion_guardada: Option<String>,
+    /// Ya se avisó de un fallo al guardar la sesión (se avisa una sola vez).
+    fallo_guardado_avisado: bool,
     ultima_actividad: Instant,
     turno: Option<TurnoId>,
     /// Texto parcial del asistente aún no persistido.
@@ -175,6 +186,34 @@ fn estado_aprobacion_persistida(
     Ok(None)
 }
 
+/// Tipo de sesión guardada que corresponde a una configuración.
+fn tipo_de_config(config: &ConfigAgente) -> &'static str {
+    match config {
+        ConfigAgente::Claude(_) => TIPO_SESION_CLAUDE,
+        ConfigAgente::Acp(_) => TIPO_SESION_ACP,
+    }
+}
+
+/// Completa `config` con la sesión guardada del hilo cuando puede reanudarse.
+///
+/// Solo Claude reanuda (`--resume`), solo con una sesión guardada del mismo
+/// tipo y solo si la configuración no trae ya un `reanudar` explícito. ACP
+/// siempre arranca una sesión nueva.
+fn config_con_sesion_guardada(
+    config: ConfigAgente,
+    guardada: Option<SesionGuardada>,
+) -> ConfigAgente {
+    match (config, guardada) {
+        (ConfigAgente::Claude(mut c), Some(g))
+            if c.reanudar.is_none() && g.tipo == TIPO_SESION_CLAUDE =>
+        {
+            c.reanudar = Some(g.session_id);
+            ConfigAgente::Claude(c)
+        }
+        (config, _) => config,
+    }
+}
+
 /// Comprueba que el hilo exista y no tenga un turno activo; devuelve su proveedor.
 fn validar_hilo(almacen: &Mutex<Almacen>, hilo: HiloId) -> Result<String, ErrorMotor> {
     con_almacen(almacen, |a| {
@@ -211,13 +250,29 @@ impl MotorHilo {
         sesion: SesionAgente,
         config_base: Option<ConfigAgente>,
     ) -> Self {
-        Self {
+        let tipo_sesion = match &config_base {
+            Some(config) => tipo_de_config(config),
+            // Sin configuración, el tipo lo da la propia sesión.
+            None if sesion.es_claude() => TIPO_SESION_CLAUDE,
+            None => TIPO_SESION_ACP,
+        };
+        // Lo ya guardado evita reescribir el mismo id; un fallo al leer solo
+        // provoca una escritura de más.
+        let sesion_guardada = con_almacen(&almacen, |a| Ok(a.sesion_de_hilo(hilo)?))
+            .ok()
+            .flatten()
+            .filter(|g| g.tipo == tipo_sesion)
+            .map(|g| g.session_id);
+        let mut motor = Self {
             almacen,
             hilo,
             proveedor,
             sesion: EstadoSesion::Activa(Box::new(sesion)),
             config_base,
             ultimo_session_id: None,
+            tipo_sesion,
+            sesion_guardada,
+            fallo_guardado_avisado: false,
             ultima_actividad: Instant::now(),
             turno: None,
             bufer_texto: String::new(),
@@ -226,6 +281,33 @@ impl MotorHilo {
             aprobaciones_en_espera: VecDeque::new(),
             max_en_espera: MAX_APROBACIONES_EN_ESPERA,
             salida: VecDeque::new(),
+        };
+        motor.guardar_sesion();
+        motor
+    }
+
+    /// Guarda en el almacén el identificador de la sesión activa si es nuevo
+    /// o cambió. Un fallo al guardar se ignora: no debe romper el turno y se
+    /// reintenta en la siguiente ocasión.
+    fn guardar_sesion(&mut self) {
+        let Some(id) = self.sesion_ref().and_then(|s| s.session_id()) else {
+            return;
+        };
+        if self.sesion_guardada.as_deref() == Some(id) {
+            return;
+        }
+        let id = id.to_owned();
+        let (hilo, tipo) = (self.hilo, self.tipo_sesion);
+        let guardado = con_almacen(&self.almacen, |a| {
+            Ok(a.guardar_sesion_hilo(hilo, tipo, &id, Instante::ahora())?)
+        });
+        match guardado {
+            Ok(()) => self.sesion_guardada = Some(id),
+            Err(e) if !self.fallo_guardado_avisado => {
+                self.fallo_guardado_avisado = true;
+                eprintln!("no se pudo guardar la sesión del hilo {hilo}: {e}");
+            }
+            Err(_) => {}
         }
     }
 
@@ -283,12 +365,17 @@ impl MotorHilo {
     }
 
     /// Inicia una sesión de agente vinculada a un hilo ya existente en el almacén.
+    ///
+    /// Con Claude y sin `reanudar` explícito, continúa la sesión del CLI
+    /// guardada para el hilo (`--resume`); ACP siempre arranca una nueva.
     pub async fn iniciar(
         almacen: Arc<Mutex<Almacen>>,
         hilo: HiloId,
         config: ConfigAgente,
     ) -> Result<Self, ErrorMotor> {
         validar_hilo(&almacen, hilo)?;
+        let guardada = con_almacen(&almacen, |a| Ok(a.sesion_de_hilo(hilo)?))?;
+        let config = config_con_sesion_guardada(config, guardada);
         let mut sesion = SesionAgente::iniciar(config.clone()).await?;
         // El hilo pudo cambiar mientras arrancaba el subproceso.
         let proveedor = match validar_hilo(&almacen, hilo) {
@@ -412,6 +499,7 @@ impl MotorHilo {
         let sesion = SesionAgente::iniciar(config).await?;
         self.sesion = EstadoSesion::Activa(Box::new(sesion));
         self.ultima_actividad = Instant::now();
+        self.guardar_sesion();
         Ok(())
     }
 
@@ -485,6 +573,7 @@ impl MotorHilo {
         match sesion.siguiente_evento().await {
             Ok(Some(ev)) => {
                 self.ultima_actividad = Instant::now();
+                self.guardar_sesion();
                 self.procesar(ev).await.map(Some)
             }
             Ok(None) => match self.turno {
@@ -842,6 +931,7 @@ impl MotorHilo {
         self.aprobaciones_en_espera.clear();
         self.salida
             .retain(|ev| !matches!(ev, EventoMotor::AprobacionSolicitada { .. }));
+        self.guardar_sesion();
         Ok(estado)
     }
 
