@@ -10,14 +10,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use aether_proveedores::acp::{
-    AgenteAcp, BloqueContenido, CODIGO_METODO_NO_ENCONTRADO, ConfigAcp, DecisionPermiso,
-    DetalleActualizacion, ErrorAcp, EventoAcp, IdRpc, MAX_APROBACIONES_PENDIENTES,
-    MAX_BYTES_PROMPT, MAX_COLA_SEGUIMIENTO, MensajeRpc, RazonParada, SesionAcp, TipoOpcionPermiso,
-    capacidades, codificar_cancelacion, codificar_error_metodo_no_encontrado,
-    codificar_inicializacion, codificar_nueva_sesion, codificar_prompt,
-    codificar_respuesta_permiso, construir_spec, decodificar_respuesta_inicializacion,
-    decodificar_respuesta_nueva_sesion, decodificar_respuesta_prompt, decodificar_str,
-    decodificar_valor,
+    AgenteAcp, BloqueContenido, CODIGO_ERROR_TRANSPORTE, CODIGO_METODO_NO_ENCONTRADO, ConfigAcp,
+    DecisionPermiso, DetalleActualizacion, ErrorAcp, ErrorRpc, EventoAcp, IdRpc,
+    MAX_APROBACIONES_PENDIENTES, MAX_BYTES_PROMPT, MAX_COLA_SEGUIMIENTO, MENSAJE_TRANSPORTE_RED,
+    MENSAJE_TRANSPORTE_TIEMPO_AGOTADO, MensajeRpc, PROMPT_CONTINUACION, RazonParada, SesionAcp,
+    TipoErrorTransporte, TipoOpcionPermiso, capacidades, clasificar_error_transporte,
+    codificar_cancelacion, codificar_error_metodo_no_encontrado, codificar_inicializacion,
+    codificar_nueva_sesion, codificar_prompt, codificar_respuesta_permiso, construir_spec,
+    decodificar_respuesta_inicializacion, decodificar_respuesta_nueva_sesion,
+    decodificar_respuesta_prompt, decodificar_str, decodificar_valor, sanear_urls,
 };
 use aether_proveedores::{Capacidades, EstadoEnvio, ModoEnvio};
 use serde_json::{Value, json};
@@ -807,6 +808,12 @@ fn fixtures_acp_no_contienen_datos_sensibles() {
         "agy-cmdallow.log",
         "agy-cmddeny.log",
         "agy-cancel.log",
+        "agy-transporte-continua.log",
+        "agy-transporte-continua-falla.log",
+        "agy-transporte-continua-error-rpc.log",
+        "agy-transporte-sin-modelo.log",
+        "agy-transporte-recuperado.log",
+        "agy-transporte-interrumpido.log",
     ] {
         let texto = leer_fixture(nombre);
         let minus = texto.to_ascii_lowercase();
@@ -2267,4 +2274,441 @@ async fn e2e_acp_node_options_opcional_y_preserva_valor_existente() {
         node_options_recibido_acp(Some(2048), Some(("NODE_OPTIONS", "--enable-source-maps"))).await,
         json!("--enable-source-maps --max-old-space-size=2048")
     );
+}
+
+// Errores de transporte de Antigravity (corte de red sin estado HTTP).
+
+const ERROR_BANNER_RED: &str = "There was a network issue connecting to the server, please try again.\nagent executor error: generating and executing: request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": EOF";
+const ERROR_POST_EOF: &str = "API error (attempt 1): request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": EOF";
+const ERROR_LECTURA_EOF: &str = "API error (attempt 1): stream reading error: unexpected EOF";
+const ERROR_IDLE: &str =
+    "API error (attempt 1): request failed: stream idle timeout (5m0s): context deadline exceeded";
+
+#[test]
+fn clasifica_errores_de_transporte_de_antigravity() {
+    for texto in [
+        ERROR_BANNER_RED,
+        ERROR_POST_EOF,
+        ERROR_LECTURA_EOF,
+        "stream reading error: unexpected EOF",
+        "API error (attempt 2): request failed: Get \"https://ejemplo.invalid/v1\": read tcp: connection reset by peer",
+        "API error (attempt 1): request failed: Post \"https://ejemplo.invalid/v1\": dial tcp: lookup ejemplo.invalid: no such host",
+        "  There was a network issue connecting to the server, please try again.  ",
+    ] {
+        assert_eq!(
+            clasificar_error_transporte(texto),
+            Some(TipoErrorTransporte::Red),
+            "debió clasificarse como red: {texto:?}"
+        );
+    }
+    for texto in [
+        ERROR_IDLE,
+        "request failed: stream idle timeout (5m0s): context deadline exceeded",
+    ] {
+        assert_eq!(
+            clasificar_error_transporte(texto),
+            Some(TipoErrorTransporte::TiempoAgotado),
+            "debió clasificarse como tiempo agotado: {texto:?}"
+        );
+    }
+}
+
+#[test]
+fn no_clasifica_como_transporte_respuestas_normales_ni_errores_http() {
+    for texto in [
+        "",
+        "listo",
+        // El modelo cita el error dentro de una respuesta normal.
+        "El log muestra `stream reading error: unexpected EOF`; revisa la conexión.",
+        "Para depurar: There was a network issue connecting to the server, please try again.",
+        // Errores con estado HTTP o de otra clase.
+        "RESOURCE_EXHAUSTED (code 429): Quota exhausted for test model.\nHTTP 429 Too Many Requests",
+        "API error (attempt 1): Error 503, Message: backend unavailable, Status: UNAVAILABLE",
+        "API error (attempt 1): unexpected planner state transition",
+        "API error (attempt 1): request failed: Post \"https://ejemplo.invalid/v1\": 502 Bad Gateway",
+        // `EOF` como parte de otra palabra no es un corte de red.
+        "API error (attempt 1): request failed: Post \"https://ejemplo.invalid/v1\": EOFError",
+    ] {
+        assert_eq!(
+            clasificar_error_transporte(texto),
+            None,
+            "no debió clasificarse como transporte: {texto:?}"
+        );
+    }
+}
+
+#[test]
+fn mensajes_de_transporte_son_limpios() {
+    assert_eq!(TipoErrorTransporte::Red.mensaje(), MENSAJE_TRANSPORTE_RED);
+    assert_eq!(
+        TipoErrorTransporte::TiempoAgotado.mensaje(),
+        MENSAJE_TRANSPORTE_TIEMPO_AGOTADO
+    );
+    for mensaje in [MENSAJE_TRANSPORTE_RED, MENSAJE_TRANSPORTE_TIEMPO_AGOTADO] {
+        assert!(!mensaje.is_empty());
+        let minus = mensaje.to_ascii_lowercase();
+        for prohibido in ["http", "://", "googleapis", "eof", "attempt"] {
+            assert!(
+                !minus.contains(prohibido),
+                "{mensaje:?} contiene {prohibido}"
+            );
+        }
+    }
+    assert_eq!(PROMPT_CONTINUACION, "continue");
+}
+
+#[test]
+fn sanear_urls_sustituye_cada_url() {
+    assert_eq!(
+        sanear_urls(ERROR_POST_EOF),
+        "API error (attempt 1): request failed: Post \"[url]\": EOF"
+    );
+    assert_eq!(
+        sanear_urls("ver https://a.invalid/x?y=1 y HTTP://b.invalid/z, fin"),
+        "ver [url] y [url], fin"
+    );
+    assert_eq!(sanear_urls("sin enlaces"), "sin enlaces");
+    let saneado = sanear_urls(ERROR_BANNER_RED).to_ascii_lowercase();
+    assert!(!saneado.contains("http") && !saneado.contains("googleapis"));
+}
+
+#[test]
+fn error_rpc_reconoce_solo_errores_de_transporte_propios() {
+    let propio = ErrorRpc {
+        codigo: CODIGO_ERROR_TRANSPORTE,
+        mensaje: MENSAJE_TRANSPORTE_RED.to_owned(),
+        datos: Some(json!({"categoria": "transporte", "tipo": "red", "reintentable": true})),
+    };
+    assert_eq!(propio.tipo_transporte(), Some(TipoErrorTransporte::Red));
+    let tiempo = ErrorRpc {
+        codigo: CODIGO_ERROR_TRANSPORTE,
+        mensaje: MENSAJE_TRANSPORTE_TIEMPO_AGOTADO.to_owned(),
+        datos: Some(
+            json!({"categoria": "transporte", "tipo": "tiempo_agotado", "reintentable": true}),
+        ),
+    };
+    assert_eq!(
+        tiempo.tipo_transporte(),
+        Some(TipoErrorTransporte::TiempoAgotado)
+    );
+    for ajeno in [
+        ErrorRpc {
+            codigo: -32001,
+            mensaje: "fallo de turno".to_owned(),
+            datos: None,
+        },
+        ErrorRpc {
+            codigo: CODIGO_ERROR_TRANSPORTE,
+            mensaje: "mismo código sin categoría".to_owned(),
+            datos: None,
+        },
+    ] {
+        assert_eq!(ajeno.tipo_transporte(), None, "{ajeno:?}");
+    }
+}
+
+/// Eventos recogidos durante un turno reproducido.
+struct TurnoReproducido {
+    eventos: Vec<EventoAcp>,
+}
+
+impl TurnoReproducido {
+    fn textos_mensaje(&self) -> String {
+        let mut texto = String::new();
+        for ev in &self.eventos {
+            if let EventoAcp::Actualizacion(a) = ev
+                && let DetalleActualizacion::FragmentoMensaje {
+                    contenido: BloqueContenido::Texto { texto: t },
+                    ..
+                } = &a.detalle
+            {
+                texto.push_str(t);
+            }
+        }
+        texto
+    }
+
+    fn resultados(&self) -> Vec<&RazonParada> {
+        self.eventos
+            .iter()
+            .filter_map(|e| match e {
+                EventoAcp::Resultado(r) => Some(&r.stop_reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errores(&self) -> Vec<&ErrorRpc> {
+        self.eventos
+            .iter()
+            .filter_map(|e| match e {
+                EventoAcp::ErrorTurno(err) => Some(err),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sin_texto_crudo_del_error(&self) {
+        let todo = format!("{:?}", self.eventos).to_ascii_lowercase();
+        for prohibido in [
+            "http",
+            "googleapis",
+            "stream reading error",
+            "network issue",
+            "idle timeout",
+        ] {
+            assert!(
+                !todo.contains(prohibido),
+                "un evento expone texto crudo del error ({prohibido}): {todo}"
+            );
+        }
+    }
+}
+
+/// Envía un prompt y recoge eventos hasta el primer `Resultado` o `ErrorTurno`
+/// con el turno ya cerrado (o hasta EOF).
+async fn reproducir_turno(sesion: &mut SesionAcp, prompt: &str) -> TurnoReproducido {
+    con_limite(sesion.enviar_mensaje(prompt, ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    let mut eventos = Vec::new();
+    while let Some(ev) = con_limite(sesion.siguiente_evento()).await.expect("evento") {
+        let fin = matches!(ev, EventoAcp::Resultado(_) | EventoAcp::ErrorTurno(_));
+        eventos.push(ev);
+        if fin && !sesion.turno_activo() {
+            break;
+        }
+    }
+    TurnoReproducido { eventos }
+}
+
+fn datos_transporte(err: &ErrorRpc) -> &Value {
+    err.datos.as_ref().expect("datos del error de transporte")
+}
+
+#[tokio::test]
+async fn e2e_transporte_con_actividad_continua_una_vez_y_completa() {
+    let mut cfg = config_reproducir(AgenteAcp::Antigravity, "agy-transporte-continua.log");
+    // Tras el fixture, el binario de prueba acepta exactamente un prompt más y
+    // responde `seguimiento: <texto>` con `end_turn`.
+    cfg.env.push((
+        OsString::from("AETHER_PRUEBA_SEGUIMIENTO"),
+        OsString::from("1"),
+    ));
+    let mut sesion = con_limite(SesionAcp::iniciar(cfg)).await.expect("iniciar");
+    let turno = reproducir_turno(&mut sesion, "revisa main.rs y responde: listo").await;
+
+    assert_eq!(
+        turno.resultados(),
+        vec![&RazonParada::EndTurn],
+        "un solo Resultado, el de la continuación: {:?}",
+        turno.eventos
+    );
+    assert!(turno.errores().is_empty(), "{:?}", turno.eventos);
+    assert!(
+        matches!(turno.eventos.last(), Some(EventoAcp::Resultado(_))),
+        "el Resultado debe llegar tras la continuación: {:?}",
+        turno.eventos
+    );
+    let texto = turno.textos_mensaje();
+    assert!(texto.contains("Voy a revisar main.rs."), "{texto:?}");
+    assert!(
+        texto.ends_with(&format!("seguimiento: {PROMPT_CONTINUACION}")),
+        "la continuación debe enviar exactamente `continue`: {texto:?}"
+    );
+    turno.sin_texto_crudo_del_error();
+    assert!(!sesion.turno_activo());
+    // Un segundo `continue` haría fallar la reproducción.
+    assert!(con_limite(sesion.cerrar()).await.expect("cerrar").exito());
+}
+
+#[tokio::test]
+async fn e2e_transporte_continuacion_que_vuelve_a_cortarse_falla_sin_reintentar() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_reproducir(
+        AgenteAcp::Antigravity,
+        "agy-transporte-continua-falla.log",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("revisa main.rs y responde: listo", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    let mut eventos = Vec::new();
+    let mut encolado = false;
+    while let Some(ev) = con_limite(sesion.siguiente_evento()).await.expect("evento") {
+        if !encolado {
+            let est = con_limite(sesion.enviar_mensaje("seguimiento obsoleto", ModoEnvio::Seguir))
+                .await
+                .expect("encolar");
+            assert_eq!(est, EstadoEnvio::Encolado { posicion: 1 });
+            encolado = true;
+        }
+        let fin = matches!(ev, EventoAcp::Resultado(_) | EventoAcp::ErrorTurno(_));
+        eventos.push(ev);
+        if fin && !sesion.turno_activo() {
+            break;
+        }
+    }
+    let turno = TurnoReproducido { eventos };
+
+    assert!(
+        turno.resultados().is_empty(),
+        "nunca se reporta como completado: {:?}",
+        turno.eventos
+    );
+    let errores = turno.errores();
+    assert_eq!(errores.len(), 1, "{:?}", turno.eventos);
+    let err = errores[0];
+    assert_eq!(err.codigo, CODIGO_ERROR_TRANSPORTE);
+    assert_eq!(
+        err.tipo_transporte(),
+        Some(TipoErrorTransporte::TiempoAgotado)
+    );
+    assert_eq!(err.mensaje, MENSAJE_TRANSPORTE_TIEMPO_AGOTADO);
+    let datos = datos_transporte(err);
+    assert_eq!(datos["categoria"], "transporte");
+    assert_eq!(datos["tipo"], "tiempo_agotado");
+    assert_eq!(datos["reintentable"], true);
+    assert_eq!(datos["llegoAlModelo"], true);
+    assert_eq!(datos["continuacionIntentada"], true);
+    turno.sin_texto_crudo_del_error();
+    assert!(!sesion.turno_activo());
+    assert_eq!(
+        sesion.pendientes_seguimiento(),
+        0,
+        "el seguimiento queda obsoleto"
+    );
+    // Ni un tercer prompt ni el seguimiento obsoleto.
+    assert!(con_limite(sesion.cerrar()).await.expect("cerrar").exito());
+}
+
+#[tokio::test]
+async fn e2e_transporte_continuacion_con_error_rpc_falla_con_mensaje_limpio() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_reproducir(
+        AgenteAcp::Antigravity,
+        "agy-transporte-continua-error-rpc.log",
+    )))
+    .await
+    .expect("iniciar");
+    let turno = reproducir_turno(&mut sesion, "revisa main.rs y responde: listo").await;
+
+    assert!(turno.resultados().is_empty(), "{:?}", turno.eventos);
+    let errores = turno.errores();
+    assert_eq!(errores.len(), 1, "{:?}", turno.eventos);
+    let err = errores[0];
+    assert_eq!(err.codigo, CODIGO_ERROR_TRANSPORTE);
+    assert_eq!(err.tipo_transporte(), Some(TipoErrorTransporte::Red));
+    assert_eq!(err.mensaje, MENSAJE_TRANSPORTE_RED);
+    let datos = datos_transporte(err);
+    assert_eq!(datos["reintentable"], true);
+    assert_eq!(datos["llegoAlModelo"], true);
+    assert_eq!(datos["continuacionIntentada"], true);
+    turno.sin_texto_crudo_del_error();
+    assert!(!sesion.turno_activo());
+    assert!(con_limite(sesion.cerrar()).await.expect("cerrar").exito());
+}
+
+#[tokio::test]
+async fn e2e_transporte_sin_actividad_del_modelo_falla_sin_continuar() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_reproducir(
+        AgenteAcp::Antigravity,
+        "agy-transporte-sin-modelo.log",
+    )))
+    .await
+    .expect("iniciar");
+    let turno = reproducir_turno(&mut sesion, "responde solo: listo").await;
+
+    assert!(turno.resultados().is_empty(), "{:?}", turno.eventos);
+    let errores = turno.errores();
+    assert_eq!(errores.len(), 1, "{:?}", turno.eventos);
+    let err = errores[0];
+    assert_eq!(err.codigo, CODIGO_ERROR_TRANSPORTE);
+    assert_eq!(err.tipo_transporte(), Some(TipoErrorTransporte::Red));
+    assert_eq!(err.mensaje, MENSAJE_TRANSPORTE_RED);
+    let datos = datos_transporte(err);
+    assert_eq!(datos["reintentable"], true);
+    assert_eq!(datos["llegoAlModelo"], false);
+    assert_eq!(datos["continuacionIntentada"], false);
+    if let Some(detalle) = datos.get("detalle").and_then(Value::as_str) {
+        assert!(
+            !detalle.to_ascii_lowercase().contains("http"),
+            "{detalle:?}"
+        );
+    }
+    turno.sin_texto_crudo_del_error();
+    assert!(turno.textos_mensaje().is_empty());
+    assert!(!sesion.turno_activo());
+    // Un `continue` haría fallar la reproducción.
+    assert!(con_limite(sesion.cerrar()).await.expect("cerrar").exito());
+}
+
+#[tokio::test]
+async fn e2e_transporte_recuperado_por_el_agente_completa_sin_continuar() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_reproducir(
+        AgenteAcp::Antigravity,
+        "agy-transporte-recuperado.log",
+    )))
+    .await
+    .expect("iniciar");
+    let turno = reproducir_turno(&mut sesion, "responde solo: listo").await;
+
+    assert_eq!(turno.resultados(), vec![&RazonParada::EndTurn]);
+    assert!(turno.errores().is_empty(), "{:?}", turno.eventos);
+    assert_eq!(turno.textos_mensaje(), "listo");
+    turno.sin_texto_crudo_del_error();
+    assert!(con_limite(sesion.cerrar()).await.expect("cerrar").exito());
+}
+
+#[tokio::test]
+async fn e2e_transporte_con_turno_interrumpido_no_continua_ni_completa() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_reproducir(
+        AgenteAcp::Antigravity,
+        "agy-transporte-interrumpido.log",
+    )))
+    .await
+    .expect("iniciar");
+    con_limite(sesion.enviar_mensaje("escribe un poema", ModoEnvio::Seguir))
+        .await
+        .expect("enviar");
+    let mut eventos = Vec::new();
+    let mut interrumpido = false;
+    while let Some(ev) = con_limite(sesion.siguiente_evento()).await.expect("evento") {
+        if !interrumpido && matches!(ev, EventoAcp::Actualizacion(_)) {
+            con_limite(sesion.interrumpir_turno())
+                .await
+                .expect("interrumpir");
+            interrumpido = true;
+        }
+        let fin = matches!(ev, EventoAcp::Resultado(_) | EventoAcp::ErrorTurno(_));
+        eventos.push(ev);
+        if fin && !sesion.turno_activo() {
+            break;
+        }
+    }
+    let turno = TurnoReproducido { eventos };
+    assert!(interrumpido);
+    assert!(
+        !turno.resultados().contains(&&RazonParada::EndTurn),
+        "un corte de red no se reporta como turno completado: {:?}",
+        turno.eventos
+    );
+    turno.sin_texto_crudo_del_error();
+    assert!(!sesion.turno_activo());
+    // Un `continue` haría fallar la reproducción.
+    assert!(con_limite(sesion.cerrar()).await.expect("cerrar").exito());
+}
+
+#[tokio::test]
+async fn e2e_opencode_no_aplica_la_deteccion_de_transporte() {
+    let mut sesion = con_limite(SesionAcp::iniciar(config_reproducir(
+        AgenteAcp::OpenCode,
+        "agy-transporte-sin-modelo.log",
+    )))
+    .await
+    .expect("iniciar");
+    let turno = reproducir_turno(&mut sesion, "responde solo: listo").await;
+    assert_eq!(turno.resultados(), vec![&RazonParada::EndTurn]);
+    assert!(turno.errores().is_empty());
+    assert_eq!(turno.textos_mensaje(), ERROR_POST_EOF);
+    assert!(con_limite(sesion.cerrar()).await.expect("cerrar").exito());
 }

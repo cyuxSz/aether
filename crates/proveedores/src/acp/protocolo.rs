@@ -58,6 +58,59 @@ pub struct ErrorRpc {
     pub datos: Option<Value>,
 }
 
+impl ErrorRpc {
+    /// Tipo de error de transporte si este error lo generó la sesión al
+    /// detectar un corte de red del agente (`CODIGO_ERROR_TRANSPORTE` y
+    /// `datos.categoria == "transporte"`); `None` en cualquier otro caso.
+    pub fn tipo_transporte(&self) -> Option<TipoErrorTransporte> {
+        todo!("tipo_transporte no implementado")
+    }
+}
+
+/// Código JSON-RPC con el que la sesión informa un turno fallido por un error
+/// de transporte del agente (corte de red sin estado HTTP).
+pub const CODIGO_ERROR_TRANSPORTE: i64 = -32098;
+
+/// Prompt que se envía una sola vez para continuar un turno cortado por la red
+/// cuando el modelo ya había respondido algo.
+pub const PROMPT_CONTINUACION: &str = "continue";
+
+/// Mensaje para el usuario ante un corte de red del agente.
+pub const MENSAJE_TRANSPORTE_RED: &str =
+    "Antigravity perdió la conexión con el servidor. Reintenta el turno.";
+
+/// Mensaje para el usuario cuando el agente agotó la espera del servidor.
+pub const MENSAJE_TRANSPORTE_TIEMPO_AGOTADO: &str =
+    "Antigravity agotó el tiempo de espera del servidor. Reintenta el turno.";
+
+/// Clase de error de transporte reportado por el agente sin estado HTTP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TipoErrorTransporte {
+    /// Conexión cortada (`EOF`, conexión reiniciada, red inalcanzable...).
+    Red,
+    /// El flujo dejó de recibir datos (`stream idle timeout`).
+    TiempoAgotado,
+}
+
+impl TipoErrorTransporte {
+    /// Mensaje limpio, sin URLs ni detalles internos, para mostrar al usuario.
+    pub fn mensaje(self) -> &'static str {
+        todo!("TipoErrorTransporte::mensaje no implementado")
+    }
+}
+
+/// Clasifica el texto de un fragmento del agente como error de transporte.
+pub fn clasificar_error_transporte(texto: &str) -> Option<TipoErrorTransporte> {
+    let _ = texto;
+    todo!("clasificar_error_transporte no implementado")
+}
+
+/// Sustituye cada URL `http(s)://` del texto por `[url]`.
+pub fn sanear_urls(texto: &str) -> String {
+    let _ = texto;
+    todo!("sanear_urls no implementado")
+}
+
 /// Mensaje JSON-RPC 2.0 decodificado del cable antes de correlacionar respuestas.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MensajeRpc {
