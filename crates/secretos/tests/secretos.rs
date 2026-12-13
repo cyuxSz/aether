@@ -162,7 +162,7 @@ fn secreto_expone_su_valor_solo_explicitamente() {
 fn secreto_debug_redacta_el_valor() {
     let s = secreto(VALOR);
     let dbg = format!("{s:?}");
-    assert!(!dbg.contains(VALOR), "Debug filtra el valor: {dbg}");
+    assert!(!dbg.contains(VALOR), "Debug filtra el valor");
     let dbg_alt = format!("{s:#?}");
     assert!(!dbg_alt.contains(VALOR));
 }
@@ -405,7 +405,7 @@ fn el_entorno_resuelto_no_filtra_valores() {
     let e = resolver_entorno(&a, &refs).unwrap();
     let dbg = format!("{e:?}");
     assert!(dbg.contains("API_KEY"));
-    assert!(!dbg.contains(VALOR), "Debug filtra el valor: {dbg}");
+    assert!(!dbg.contains(VALOR), "Debug filtra el valor");
     assert!(!implementa!(EntornoSecreto: Clone));
     assert!(!implementa!(EntornoSecreto: serde::Serialize));
     assert!(!implementa!(EntornoSecreto: std::fmt::Display));
