@@ -16,6 +16,8 @@ nix = { version = "0.30", default-features = false }
 sysinfo = { version = "0.31", default-features = false }
 keepawake = "0.6"
 pulldown-cmark = { version = "0.13", default-features = false }
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
+zeroize = "1"
 
 [workspace.package]
 version = "0.1.0"
