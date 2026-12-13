@@ -193,13 +193,13 @@ PRAGMA user_version = 1;
 ";
 
 #[test]
-fn bd_nueva_queda_en_v4() {
+fn bd_nueva_queda_en_la_version_actual() {
     let almacen = Almacen::en_memoria().unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 4);
+    assert_eq!(almacen.version_esquema().unwrap(), 5);
 }
 
 #[test]
-fn bd_v1_con_datos_migra_a_v4_y_los_conserva() {
+fn bd_v1_con_datos_migra_a_la_version_actual_y_los_conserva() {
     let bd = BdTemporal::nueva("v1");
     let proyecto = ProyectoId::nuevo();
     let hilo = HiloId::nuevo();
@@ -245,7 +245,7 @@ fn bd_v1_con_datos_migra_a_v4_y_los_conserva() {
         .unwrap();
     }
     let mut almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 4);
+    assert_eq!(almacen.version_esquema().unwrap(), 5);
     let eventos = almacen.eventos_desde(0).unwrap();
     assert_eq!(eventos.len(), 1);
     assert_eq!(eventos[0].evento.tipo(), "proyecto_creado");
@@ -262,12 +262,12 @@ fn bd_v1_con_datos_migra_a_v4_y_los_conserva() {
     drop(almacen);
     // Reabrir una BD ya migrada no vuelve a migrar ni falla.
     let almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 4);
+    assert_eq!(almacen.version_esquema().unwrap(), 5);
     assert!(almacen.worktree_de_hilo(hilo).unwrap().is_some());
 }
 
 #[test]
-fn bd_v3_con_datos_migra_a_v4_y_los_conserva() {
+fn bd_v3_con_datos_migra_a_la_version_actual_y_los_conserva() {
     let bd = BdTemporal::nueva("v3-a-v4");
     let proyecto = ProyectoId::nuevo();
     let hilo = HiloId::nuevo();
@@ -329,7 +329,7 @@ fn bd_v3_con_datos_migra_a_v4_y_los_conserva() {
         conn.pragma_update(None, "user_version", 3).unwrap();
     }
     let mut almacen = Almacen::abrir(&bd.0).unwrap();
-    assert_eq!(almacen.version_esquema().unwrap(), 4);
+    assert_eq!(almacen.version_esquema().unwrap(), 5);
     assert_eq!(almacen.listar_proyectos().unwrap().len(), 1);
     assert_eq!(almacen.hilos_de_proyecto(proyecto).unwrap().len(), 1);
     assert_eq!(
@@ -360,10 +360,10 @@ fn bd_v3_con_datos_migra_a_v4_y_los_conserva() {
 
 #[test]
 fn bd_con_version_mas_nueva_se_rechaza() {
-    let bd = BdTemporal::nueva("v5");
+    let bd = BdTemporal::nueva("v6");
     {
         let conn = rusqlite::Connection::open(&bd.0).unwrap();
-        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 6;").unwrap();
     }
     let r = Almacen::abrir(&bd.0);
     assert!(
