@@ -5,9 +5,9 @@ use std::time::Duration;
 use aether_procesos::{Linea, Spec, lanzar};
 use aether_secretos::{
     AlmacenMemoria, AlmacenSecretos, Ambito, ClaveSecreto, ConfirmacionLocal, EntornoSecreto,
-    ErrorSecretos, IdProyecto, MAX_BYTES_VALOR, MAX_SECRETOS_POR_AMBITO, MetadatoSecreto,
-    NombreSecreto, ReferenciaEnv, SERVICIO, Secreto, SolicitudEscritura, TokensDispositivo,
-    VistaRemota, resolver_entorno,
+    ErrorSecretos, IdProyecto, MAX_BYTES_VALOR, MAX_SECRETOS_POR_AMBITO, MIN_BYTES_TOKEN,
+    MetadatoSecreto, NombreSecreto, ReferenciaEnv, SERVICIO, Secreto, SolicitudEscritura,
+    TokensDispositivo, VistaRemota, resolver_entorno,
 };
 
 const VALOR: &str = "v4lor-muy-s3creto-de-prueba";
@@ -610,4 +610,54 @@ fn varios_dispositivos_se_distinguen() {
     assert!(t.revocar(&nombre("tableta")).unwrap());
     assert_eq!(t.verificar(TOKEN).unwrap(), Some(nombre("telefono")));
     assert_eq!(t.verificar(otro).unwrap(), None);
+}
+
+#[test]
+fn crear_no_sobrescribe_un_secreto_existente() {
+    let a = AlmacenMemoria::new();
+    let c = global("API_KEY");
+    a.crear(&c, &secreto("original")).unwrap();
+    assert_eq!(a.leer_valor(&c).unwrap().exponer(), "original");
+
+    match a.crear(&c, &secreto(VALOR)) {
+        Err(ErrorSecretos::YaExiste(texto)) => assert_eq!(texto, "global/API_KEY"),
+        otro => panic!("se esperaba YaExiste: {otro:?}"),
+    }
+    assert_eq!(a.leer_valor(&c).unwrap().exponer(), "original");
+    assert_eq!(a.listar(&Ambito::Global).unwrap(), vec![nombre("API_KEY")]);
+}
+
+#[test]
+fn verificar_rechaza_candidatos_cortos_o_demasiado_largos() {
+    let a = AlmacenMemoria::new();
+    let t = TokensDispositivo::new(&a);
+    t.registrar(&nombre("telefono"), &secreto(TOKEN)).unwrap();
+    assert_eq!(t.verificar("corto").unwrap(), None);
+    assert_eq!(t.verificar(&TOKEN[..MIN_BYTES_TOKEN - 1]).unwrap(), None);
+    assert_eq!(t.verificar(&"x".repeat(MAX_BYTES_VALOR + 1)).unwrap(), None);
+    assert_eq!(t.verificar(TOKEN).unwrap(), Some(nombre("telefono")));
+}
+
+#[test]
+fn un_token_corto_guardado_a_mano_nunca_verifica() {
+    let a = AlmacenMemoria::new();
+    let corto = "abc";
+    a.guardar(
+        &ClaveSecreto::new(Ambito::Dispositivos, nombre("intruso")),
+        &secreto(corto),
+    )
+    .unwrap();
+    let t = TokensDispositivo::new(&a);
+    t.registrar(&nombre("telefono"), &secreto(TOKEN)).unwrap();
+    assert_eq!(t.verificar(corto).unwrap(), None);
+
+    // Tampoco justo por debajo del mínimo.
+    let corto_largo = "a".repeat(MIN_BYTES_TOKEN - 1);
+    a.guardar(
+        &ClaveSecreto::new(Ambito::Dispositivos, nombre("intruso2")),
+        &secreto(&corto_largo),
+    )
+    .unwrap();
+    assert_eq!(t.verificar(&corto_largo).unwrap(), None);
+    assert_eq!(t.verificar(TOKEN).unwrap(), Some(nombre("telefono")));
 }

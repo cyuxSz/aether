@@ -13,6 +13,12 @@ pub trait AlmacenSecretos: Send + Sync {
     /// [`MAX_SECRETOS_POR_AMBITO`] secretos y la clave es nueva.
     fn guardar(&self, clave: &ClaveSecreto, valor: &Secreto) -> Resultado<()>;
 
+    /// Crea un secreto solo si no existe; nunca sobrescribe. Falla con
+    /// [`ErrorSecretos::YaExiste`] (con la clave en texto) si ya existe y
+    /// con [`ErrorSecretos::AmbitoLleno`] si no cabe. La comprobación y la
+    /// escritura son atómicas respecto a las demás operaciones del almacén.
+    fn crear(&self, clave: &ClaveSecreto, valor: &Secreto) -> Resultado<()>;
+
     /// Lee el valor. Solo para uso local (nunca desde el control remoto).
     fn leer_valor(&self, clave: &ClaveSecreto) -> Resultado<Secreto>;
 
@@ -62,6 +68,19 @@ impl AlmacenSecretos for AlmacenMemoria {
         let mut t = self.tabla();
         let ambito = t.entry(clave.ambito().clone()).or_default();
         if !ambito.contains_key(clave.nombre()) && ambito.len() >= MAX_SECRETOS_POR_AMBITO {
+            return Err(ErrorSecretos::AmbitoLleno);
+        }
+        ambito.insert(clave.nombre().clone(), valor.duplicar());
+        Ok(())
+    }
+
+    fn crear(&self, clave: &ClaveSecreto, valor: &Secreto) -> Resultado<()> {
+        let mut t = self.tabla();
+        let ambito = t.entry(clave.ambito().clone()).or_default();
+        if ambito.contains_key(clave.nombre()) {
+            return Err(ErrorSecretos::YaExiste(clave.como_texto()));
+        }
+        if ambito.len() >= MAX_SECRETOS_POR_AMBITO {
             return Err(ErrorSecretos::AmbitoLleno);
         }
         ambito.insert(clave.nombre().clone(), valor.duplicar());

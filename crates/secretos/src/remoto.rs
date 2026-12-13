@@ -9,7 +9,7 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::almacen::AlmacenSecretos;
-use crate::clave::{Ambito, ClaveSecreto, NombreSecreto};
+use crate::clave::{Ambito, ClaveSecreto, MAX_BYTES_VALOR, NombreSecreto};
 use crate::secreto::{ErrorSecretos, Resultado, Secreto};
 
 /// Longitud mínima de un token de dispositivo, en bytes.
@@ -85,8 +85,9 @@ impl SolicitudEscritura {
         &self.clave
     }
 
-    /// Aplica la solicitud. Vuelve a comprobar que la clave no existe para
-    /// no pisar un secreto creado entre la solicitud y la confirmación.
+    /// Aplica la solicitud. Crea el secreto solo si sigue sin existir, de
+    /// forma atómica, para no pisar un secreto creado entre la solicitud y
+    /// la confirmación.
     pub fn confirmar(
         self,
         almacen: &dyn AlmacenSecretos,
@@ -95,10 +96,7 @@ impl SolicitudEscritura {
         if matches!(self.clave.ambito(), Ambito::Dispositivos) {
             return Err(ErrorSecretos::Prohibido(PROHIBIDO_DISPOSITIVOS));
         }
-        if almacen.existe(&self.clave)? {
-            return Err(ErrorSecretos::YaExiste(self.clave.como_texto()));
-        }
-        almacen.guardar(&self.clave, &self.valor)
+        almacen.crear(&self.clave, &self.valor)
     }
 }
 
@@ -146,7 +144,15 @@ impl<'a> TokensDispositivo<'a> {
     /// Devuelve el dispositivo cuyo token coincide. Compara en tiempo
     /// constante y recorre todos los dispositivos sin cortar al primer
     /// acierto.
+    ///
+    /// Un candidato con menos de [`MIN_BYTES_TOKEN`] o más de
+    /// [`MAX_BYTES_VALOR`] bytes se rechaza sin consultar el almacén. Los
+    /// tokens guardados con menos de [`MIN_BYTES_TOKEN`] bytes (escritos por
+    /// otra vía que no sea [`TokensDispositivo::registrar`]) nunca verifican.
     pub fn verificar(&self, candidato: &str) -> Resultado<Option<NombreSecreto>> {
+        if !(MIN_BYTES_TOKEN..=MAX_BYTES_VALOR).contains(&candidato.len()) {
+            return Ok(None);
+        }
         let mut encontrado = None;
         for id in self.almacen.listar(&Ambito::Dispositivos)? {
             let guardado = match self.almacen.leer_valor(&Self::clave(&id)) {
@@ -154,8 +160,10 @@ impl<'a> TokensDispositivo<'a> {
                 Err(ErrorSecretos::NoEncontrado(_)) => continue,
                 Err(e) => return Err(e),
             };
-            let coincide =
-                iguales_tiempo_constante(guardado.exponer().as_bytes(), candidato.as_bytes());
+            let bytes = guardado.exponer().as_bytes();
+            // Sin cortocircuito: la comparación se hace siempre.
+            let coincide = iguales_tiempo_constante(bytes, candidato.as_bytes())
+                & (bytes.len() >= MIN_BYTES_TOKEN);
             if coincide && encontrado.is_none() {
                 encontrado = Some(id);
             }
