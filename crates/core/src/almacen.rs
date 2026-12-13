@@ -9,13 +9,13 @@ use std::sync::mpsc::{
 };
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
 
 use crate::dominio::{
     Aprobacion, CheckpointTurno, EstadoAprobacion, EstadoCuota, EstadoHilo, EstadoTurno, Hilo,
     Instante, Mensaje, Proyecto, Rol, Turno, WorktreeHilo,
 };
-use crate::ids::{AprobacionId, HiloId, ProyectoId, TurnoId};
+use crate::ids::{AprobacionId, HiloId, MensajeId, ProyectoId, TurnoId};
 pub use crate::orquestador::TamanoEstado;
 use crate::orquestador::{
     Comando, ErrorDecision, Estado, Evento, HistoricoDecision, aplicar, clave_ruta,
@@ -23,13 +23,19 @@ use crate::orquestador::{
     ruta_worktree_valida,
 };
 
-const VERSION_ESQUEMA: i64 = 4;
+const VERSION_ESQUEMA: i64 = 5;
 
 /// Espera maxima por un lock de escritura ajeno al abrir/migrar.
 const ESPERA_BLOQUEO: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Capacidad de la cola de cada suscriptor; si se llena, el suscriptor se desconecta.
 pub const CAPACIDAD_SUSCRIPTOR: usize = 1024;
+
+/// Maximo de mensajes devueltos por una pagina del historial.
+pub const MAX_PAGINA_MENSAJES: usize = 200;
+
+/// Maximo en bytes de una salida de herramienta incluida directamente en una pagina.
+pub const MAX_RESUMEN_HERRAMIENTA: usize = 512;
 
 const ESQUEMA_V1: &str = "
 CREATE TABLE eventos (
@@ -134,7 +140,13 @@ const MAX_CLAVE_AJUSTE: usize = 64;
 const MAX_VALOR_AJUSTE: usize = 4096;
 
 /// Estados terminales de un turno, como lista SQL para `NOT IN (...)`.
-const TERMINALES_SQL: &str = "('completado', 'fallido', 'cancelado', 'interrumpido')";
+/// Compartida entre el indice parcial de v5 y las consultas para que el
+/// planificador de SQLite use el indice.
+macro_rules! terminales_sql {
+    () => {
+        "('completado', 'fallido', 'cancelado', 'interrumpido')"
+    };
+}
 
 /// v4: worktree propio de cada hilo y checkpoint tomado antes de cada turno.
 const ESQUEMA_V4: &str = "
@@ -154,6 +166,101 @@ CREATE TABLE checkpoints_turno (
 CREATE INDEX idx_checkpoints_turno_hilo ON checkpoints_turno(hilo);
 CREATE UNIQUE INDEX idx_checkpoints_turno_referencia ON checkpoints_turno(hilo, numero);
 ";
+
+/// v5: tabla aparte para el cuerpo de salidas grandes de herramientas, indices
+/// parciales para turnos activos y aprobaciones pendientes, y limpieza del
+/// indice redundante en checkpoints.
+const ESQUEMA_V5: &str = concat!(
+    "DROP INDEX IF EXISTS idx_checkpoints_turno_hilo;
+CREATE INDEX idx_turnos_no_terminales ON turnos(hilo)
+    WHERE estado NOT IN ",
+    terminales_sql!(),
+    ";
+CREATE INDEX idx_aprobaciones_pendientes ON aprobaciones(turno)
+    WHERE estado = 'pendiente';
+CREATE TABLE salidas_herramienta (
+    mensaje TEXT PRIMARY KEY REFERENCES mensajes(id),
+    bytes INTEGER NOT NULL,
+    contenido TEXT NOT NULL
+);
+"
+);
+
+const SQL_HILOS_DE_PROYECTO: &str = "SELECT id, proyecto, titulo, proveedor, estado FROM hilos
+ WHERE proyecto = ?1 ORDER BY rowid";
+
+const SQL_MENSAJES_DE_HILO: &str =
+    "SELECT m.id, m.hilo, m.turno, m.rol, COALESCE(s.contenido, m.contenido), m.creado
+ FROM mensajes m
+ LEFT JOIN salidas_herramienta s ON s.mensaje = m.id
+ WHERE m.hilo = ?1 ORDER BY m.rowid";
+
+const SQL_PAGINA_MENSAJES: &str =
+    "SELECT m.rowid, m.id, m.hilo, m.turno, m.rol, m.contenido, m.creado, s.bytes
+ FROM mensajes m
+ LEFT JOIN salidas_herramienta s ON s.mensaje = m.id
+ WHERE m.hilo = ?1 ORDER BY m.rowid DESC LIMIT ?2";
+
+const SQL_PAGINA_MENSAJES_ANTES_DE: &str =
+    "SELECT m.rowid, m.id, m.hilo, m.turno, m.rol, m.contenido, m.creado, s.bytes
+ FROM mensajes m
+ LEFT JOIN salidas_herramienta s ON s.mensaje = m.id
+ WHERE m.hilo = ?1 AND m.rowid < ?2 ORDER BY m.rowid DESC LIMIT ?3";
+
+const SQL_CONTENIDO_MENSAJE: &str = "SELECT COALESCE(s.contenido, m.contenido)
+ FROM mensajes m
+ LEFT JOIN salidas_herramienta s ON s.mensaje = m.id
+ WHERE m.id = ?1";
+
+const SQL_TURNOS_DE_HILO: &str = "SELECT id, hilo, estado, inicio, fin FROM turnos
+ WHERE hilo = ?1 ORDER BY rowid";
+
+const SQL_TURNO_ACTIVO: &str = concat!(
+    "SELECT id, hilo, estado, inicio, fin FROM turnos
+ WHERE hilo = ?1 AND estado NOT IN ",
+    terminales_sql!(),
+    " ORDER BY rowid LIMIT 1"
+);
+
+const SQL_APROBACIONES_DE_TURNO: &str = "SELECT id, turno, descripcion, estado FROM aprobaciones
+ WHERE turno = ?1 ORDER BY rowid";
+
+const SQL_WORKTREE_DE_HILO: &str = "SELECT hilo, ruta, rama FROM worktrees_hilo WHERE hilo = ?1";
+
+const SQL_CHECKPOINT_DE_TURNO: &str =
+    "SELECT turno, hilo, numero, referencia, hash_commit FROM checkpoints_turno
+ WHERE turno = ?1";
+
+const SQL_CHECKPOINTS_DE_HILO: &str =
+    "SELECT c.turno, c.hilo, c.numero, c.referencia, c.hash_commit
+ FROM checkpoints_turno c JOIN turnos t ON t.id = c.turno
+ WHERE c.hilo = ?1 ORDER BY t.rowid";
+
+const SQL_SESION_DE_HILO: &str = "SELECT tipo, session_id FROM sesiones_hilo WHERE hilo = ?1";
+
+const SQL_CARGAR_TURNOS_ACTIVOS: &str = concat!(
+    "SELECT id, hilo, estado, inicio, fin FROM turnos
+ WHERE estado NOT IN ",
+    terminales_sql!()
+);
+
+const SQL_CARGAR_APROBACIONES_PENDIENTES: &str =
+    "SELECT id, turno, descripcion, estado FROM aprobaciones WHERE estado = 'pendiente'";
+
+const SQL_CARGAR_CHECKPOINTS_ACTIVOS: &str = concat!(
+    "SELECT c.turno FROM checkpoints_turno c JOIN turnos t ON t.id = c.turno
+ WHERE t.estado NOT IN ",
+    terminales_sql!()
+);
+
+const SQL_HISTORICO_TURNO: &str = "SELECT estado FROM turnos WHERE id = ?1";
+
+const SQL_HISTORICO_APROBACION: &str = "SELECT estado FROM aprobaciones WHERE id = ?1";
+
+const SQL_HILO_DE_TURNO: &str = "SELECT hilo FROM turnos WHERE id = ?1";
+
+const SQL_TURNOS_ACTIVOS_DE_HILO: &str =
+    "SELECT COUNT(*) FROM turnos WHERE hilo = ?1 AND estado IN (?2, ?3)";
 
 /// Errores del almacen.
 #[derive(Debug, thiserror::Error)]
@@ -176,6 +283,34 @@ pub struct SesionGuardada {
     /// Tipo de proveedor que emitio la sesion (`"claude"`, `"acp"`, ...).
     pub tipo: String,
     pub session_id: String,
+}
+
+/// Cursor opaco para pedir mensajes mas antiguos de un hilo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorMensajes(i64);
+
+/// Mensaje dentro de una pagina del historial. Si `completo` es `false`,
+/// `mensaje.contenido` trae solo el resumen y el cuerpo completo se lee bajo
+/// demanda con `Almacen::contenido_mensaje`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MensajeHistorial {
+    pub mensaje: Mensaje,
+    pub completo: bool,
+    pub bytes_contenido: u64,
+}
+
+/// Pagina del historial de mensajes en orden cronologico ascendente.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaginaMensajes {
+    pub mensajes: Vec<MensajeHistorial>,
+    pub anteriores: Option<CursorMensajes>,
+}
+
+/// Resultado de `EXPLAIN QUERY PLAN` para una consulta del almacen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanConsulta {
+    pub nombre: &'static str,
+    pub detalle: Vec<String>,
 }
 
 /// Evento ya persistido, con su posicion en el log.
@@ -470,10 +605,7 @@ impl Almacen {
     }
 
     pub fn hilos_de_proyecto(&self, proyecto: ProyectoId) -> Result<Vec<Hilo>, ErrorAlmacen> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, proyecto, titulo, proveedor, estado FROM hilos
-             WHERE proyecto = ?1 ORDER BY rowid",
-        )?;
+        let mut stmt = self.conn.prepare(SQL_HILOS_DE_PROYECTO)?;
         let filas = stmt
             .query_map(params![proyecto.to_string()], fila_hilo)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -481,10 +613,7 @@ impl Almacen {
     }
 
     pub fn mensajes_de_hilo(&self, hilo: HiloId) -> Result<Vec<Mensaje>, ErrorAlmacen> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, hilo, turno, rol, contenido, creado FROM mensajes
-             WHERE hilo = ?1 ORDER BY rowid",
-        )?;
+        let mut stmt = self.conn.prepare(SQL_MENSAJES_DE_HILO)?;
         let filas = stmt
             .query_map(params![hilo.to_string()], |f| {
                 Ok((
@@ -513,13 +642,117 @@ impl Almacen {
             .collect()
     }
 
+    /// Pagina de mensajes del hilo en orden cronologico ascendente.
+    ///
+    /// Con `antes_de = None` devuelve los `limite` mensajes mas recientes.
+    /// Pasar `PaginaMensajes::anteriores` carga la pagina inmediatamente
+    /// anterior por cursor (sin `OFFSET`). `limite` se acota a
+    /// `1..=MAX_PAGINA_MENSAJES`. Las salidas de herramientas que superan
+    /// `MAX_RESUMEN_HERRAMIENTA` bytes llegan resumidas (`completo = false`) y
+    /// su cuerpo completo se lee bajo demanda con `contenido_mensaje`.
+    pub fn pagina_mensajes(
+        &self,
+        hilo: HiloId,
+        antes_de: Option<CursorMensajes>,
+        limite: usize,
+    ) -> Result<PaginaMensajes, ErrorAlmacen> {
+        let limite = limite.clamp(1, MAX_PAGINA_MENSAJES);
+        let pedir = (limite + 1) as i64;
+        let hilo_texto = hilo.to_string();
+        let mut filas = match antes_de {
+            None => {
+                let mut stmt = self.conn.prepare(SQL_PAGINA_MENSAJES)?;
+                stmt.query_map(params![hilo_texto, pedir], fila_pagina_mensaje)?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            Some(CursorMensajes(rowid)) => {
+                let mut stmt = self.conn.prepare(SQL_PAGINA_MENSAJES_ANTES_DE)?;
+                stmt.query_map(params![hilo_texto, rowid, pedir], fila_pagina_mensaje)?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        let hay_anteriores = filas.len() > limite;
+        if hay_anteriores {
+            filas.truncate(limite);
+        }
+        filas.reverse();
+        let anteriores = if hay_anteriores {
+            filas.first().map(|f| CursorMensajes(f.0))
+        } else {
+            None
+        };
+        let mensajes = filas
+            .into_iter()
+            .map(mensaje_historial_desde_fila)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(PaginaMensajes {
+            mensajes,
+            anteriores,
+        })
+    }
+
+    /// Contenido completo de cualquier mensaje, leido bajo demanda.
+    pub fn contenido_mensaje(&self, id: MensajeId) -> Result<Option<String>, ErrorAlmacen> {
+        Ok(self
+            .conn
+            .query_row(SQL_CONTENIDO_MENSAJE, params![id.to_string()], |f| f.get(0))
+            .optional()?)
+    }
+
+    /// Planes de consulta (`EXPLAIN QUERY PLAN`) de las consultas por hilo,
+    /// turno y mensaje.
+    pub fn planes_de_consulta(&self) -> Result<Vec<PlanConsulta>, ErrorAlmacen> {
+        let id = "0";
+        let limite = 50_i64;
+        let cursor = 100_i64;
+        let corriendo = EstadoTurno::Corriendo.como_texto();
+        let esperando = EstadoTurno::EsperandoAprobacion.como_texto();
+        let consultas: &[(&'static str, &str, &[&dyn ToSql])] = &[
+            ("hilos_de_proyecto", SQL_HILOS_DE_PROYECTO, &[&id]),
+            ("mensajes_de_hilo", SQL_MENSAJES_DE_HILO, &[&id]),
+            ("pagina_mensajes", SQL_PAGINA_MENSAJES, &[&id, &limite]),
+            (
+                "pagina_mensajes_antes_de",
+                SQL_PAGINA_MENSAJES_ANTES_DE,
+                &[&id, &cursor, &limite],
+            ),
+            ("contenido_mensaje", SQL_CONTENIDO_MENSAJE, &[&id]),
+            ("turnos_de_hilo", SQL_TURNOS_DE_HILO, &[&id]),
+            ("turno_activo", SQL_TURNO_ACTIVO, &[&id]),
+            ("aprobaciones_de_turno", SQL_APROBACIONES_DE_TURNO, &[&id]),
+            ("worktree_de_hilo", SQL_WORKTREE_DE_HILO, &[&id]),
+            ("checkpoint_de_turno", SQL_CHECKPOINT_DE_TURNO, &[&id]),
+            ("checkpoints_de_hilo", SQL_CHECKPOINTS_DE_HILO, &[&id]),
+            ("sesion_de_hilo", SQL_SESION_DE_HILO, &[&id]),
+            ("cargar_turnos_activos", SQL_CARGAR_TURNOS_ACTIVOS, &[]),
+            (
+                "cargar_aprobaciones_pendientes",
+                SQL_CARGAR_APROBACIONES_PENDIENTES,
+                &[],
+            ),
+            (
+                "cargar_checkpoints_activos",
+                SQL_CARGAR_CHECKPOINTS_ACTIVOS,
+                &[],
+            ),
+            ("historico_turno", SQL_HISTORICO_TURNO, &[&id]),
+            ("historico_aprobacion", SQL_HISTORICO_APROBACION, &[&id]),
+            ("hilo_de_turno", SQL_HILO_DE_TURNO, &[&id]),
+            (
+                "turnos_activos_de_hilo",
+                SQL_TURNOS_ACTIVOS_DE_HILO,
+                &[&id, &corriendo, &esperando],
+            ),
+        ];
+        consultas
+            .iter()
+            .map(|(nombre, sql, parametros)| explicar(&self.conn, nombre, sql, parametros))
+            .collect()
+    }
+
     /// Turno no terminal del hilo, leido de la tabla proyectada.
     pub fn turno_activo(&self, hilo: HiloId) -> Result<Option<Turno>, ErrorAlmacen> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT id, hilo, estado, inicio, fin FROM turnos
-             WHERE hilo = ?1 AND estado NOT IN {TERMINALES_SQL}
-             ORDER BY rowid LIMIT 1"
-        ))?;
+        let mut stmt = self.conn.prepare(SQL_TURNO_ACTIVO)?;
         let fila = stmt
             .query_map(params![hilo.to_string()], fila_turno)?
             .next()
@@ -529,10 +762,7 @@ impl Almacen {
 
     /// Todos los turnos de un hilo en orden de creacion, leidos desde SQLite.
     pub fn turnos_de_hilo(&self, hilo: HiloId) -> Result<Vec<Turno>, ErrorAlmacen> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, hilo, estado, inicio, fin FROM turnos
-             WHERE hilo = ?1 ORDER BY rowid",
-        )?;
+        let mut stmt = self.conn.prepare(SQL_TURNOS_DE_HILO)?;
         let filas = stmt
             .query_map(params![hilo.to_string()], fila_turno)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -541,10 +771,7 @@ impl Almacen {
 
     /// Todas las aprobaciones de un turno en orden de creacion, leidas desde SQLite.
     pub fn aprobaciones_de_turno(&self, turno: TurnoId) -> Result<Vec<Aprobacion>, ErrorAlmacen> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, turno, descripcion, estado FROM aprobaciones
-             WHERE turno = ?1 ORDER BY rowid",
-        )?;
+        let mut stmt = self.conn.prepare(SQL_APROBACIONES_DE_TURNO)?;
         let filas = stmt
             .query_map(params![turno.to_string()], fila_aprobacion)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -555,17 +782,13 @@ impl Almacen {
     pub fn worktree_de_hilo(&self, hilo: HiloId) -> Result<Option<WorktreeHilo>, ErrorAlmacen> {
         let fila = self
             .conn
-            .query_row(
-                "SELECT hilo, ruta, rama FROM worktrees_hilo WHERE hilo = ?1",
-                params![hilo.to_string()],
-                |f| {
-                    Ok((
-                        f.get::<_, String>(0)?,
-                        f.get::<_, String>(1)?,
-                        f.get::<_, String>(2)?,
-                    ))
-                },
-            )
+            .query_row(SQL_WORKTREE_DE_HILO, params![hilo.to_string()], |f| {
+                Ok((
+                    f.get::<_, String>(0)?,
+                    f.get::<_, String>(1)?,
+                    f.get::<_, String>(2)?,
+                ))
+            })
             .optional()?;
         fila.map(|(hilo, ruta, rama)| {
             Ok(WorktreeHilo {
@@ -585,8 +808,7 @@ impl Almacen {
         let fila = self
             .conn
             .query_row(
-                "SELECT turno, hilo, numero, referencia, hash_commit FROM checkpoints_turno
-                 WHERE turno = ?1",
+                SQL_CHECKPOINT_DE_TURNO,
                 params![turno.to_string()],
                 fila_checkpoint,
             )
@@ -596,11 +818,7 @@ impl Almacen {
 
     /// Checkpoints de un hilo en orden de creacion de su turno.
     pub fn checkpoints_de_hilo(&self, hilo: HiloId) -> Result<Vec<CheckpointTurno>, ErrorAlmacen> {
-        let mut stmt = self.conn.prepare(
-            "SELECT c.turno, c.hilo, c.numero, c.referencia, c.hash_commit
-             FROM checkpoints_turno c JOIN turnos t ON t.id = c.turno
-             WHERE c.hilo = ?1 ORDER BY t.rowid",
-        )?;
+        let mut stmt = self.conn.prepare(SQL_CHECKPOINTS_DE_HILO)?;
         let filas = stmt
             .query_map(params![hilo.to_string()], fila_checkpoint)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -676,16 +894,12 @@ impl Almacen {
     pub fn sesion_de_hilo(&self, hilo: HiloId) -> Result<Option<SesionGuardada>, ErrorAlmacen> {
         Ok(self
             .conn
-            .query_row(
-                "SELECT tipo, session_id FROM sesiones_hilo WHERE hilo = ?1",
-                params![hilo.to_string()],
-                |f| {
-                    Ok(SesionGuardada {
-                        tipo: f.get(0)?,
-                        session_id: f.get(1)?,
-                    })
-                },
-            )
+            .query_row(SQL_SESION_DE_HILO, params![hilo.to_string()], |f| {
+                Ok(SesionGuardada {
+                    tipo: f.get(0)?,
+                    session_id: f.get(1)?,
+                })
+            })
             .optional()?)
     }
 
@@ -830,8 +1044,65 @@ fn migrar(conn: &mut Connection) -> Result<(), ErrorAlmacen> {
         tx.execute_batch(ESQUEMA_V4)?;
         tx.pragma_update(None, "user_version", 4)?;
     }
+    if version < 5 {
+        tx.execute_batch(ESQUEMA_V5)?;
+        migrar_salidas_a_v5(&tx)?;
+        tx.pragma_update(None, "user_version", 5)?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+/// Mueve a `salidas_herramienta` el cuerpo completo de las salidas grandes que
+/// ya estaban en `mensajes` y deja solo el resumen en la tabla principal.
+fn migrar_salidas_a_v5(tx: &Transaction<'_>) -> Result<(), ErrorAlmacen> {
+    let limite = MAX_RESUMEN_HERRAMIENTA as i64;
+    let pendientes: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, contenido FROM mensajes
+             WHERE rol = 'herramienta' AND length(CAST(contenido AS BLOB)) > ?1",
+        )?;
+        stmt.query_map(params![limite], |f| Ok((f.get(0)?, f.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut insertar = tx.prepare(
+        "INSERT INTO salidas_herramienta (mensaje, bytes, contenido) VALUES (?1, ?2, ?3)",
+    )?;
+    let mut actualizar = tx.prepare("UPDATE mensajes SET contenido = ?1 WHERE id = ?2")?;
+    for (id, contenido) in pendientes {
+        let resumen = resumir_herramienta(&contenido);
+        let bytes = i64::try_from(contenido.len()).map_err(|_| {
+            ErrorAlmacen::DatoInvalido(
+                "longitud de salida de herramienta fuera de rango".to_string(),
+            )
+        })?;
+        insertar.execute(params![id, bytes, contenido])?;
+        let n = actualizar.execute(params![resumen, id])?;
+        una_fila(n, "resumen de salida de herramienta")?;
+    }
+    Ok(())
+}
+
+/// Prefijo UTF-8 valido de como maximo `MAX_RESUMEN_HERRAMIENTA` bytes.
+fn resumir_herramienta(contenido: &str) -> &str {
+    let mut fin = MAX_RESUMEN_HERRAMIENTA.min(contenido.len());
+    while fin > 0 && !contenido.is_char_boundary(fin) {
+        fin -= 1;
+    }
+    &contenido[..fin]
+}
+
+fn explicar(
+    conn: &Connection,
+    nombre: &'static str,
+    sql: &str,
+    parametros: &[&dyn ToSql],
+) -> Result<PlanConsulta, ErrorAlmacen> {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let detalle = stmt
+        .query_map(parametros, |f| f.get::<_, String>(3))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(PlanConsulta { nombre, detalle })
 }
 
 /// Error `HiloNoExiste` si el hilo no esta en la tabla proyectada.
@@ -929,6 +1200,56 @@ type FilaHilo = (String, String, String, String, String);
 type FilaTurno = (String, String, String, i64, Option<i64>);
 type FilaAprobacion = (String, String, String, String);
 type FilaCheckpoint = (String, String, i64, String, String);
+type FilaPaginaMensaje = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    i64,
+    Option<i64>,
+);
+
+fn fila_pagina_mensaje(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaPaginaMensaje> {
+    Ok((
+        f.get(0)?,
+        f.get(1)?,
+        f.get(2)?,
+        f.get(3)?,
+        f.get(4)?,
+        f.get(5)?,
+        f.get(6)?,
+        f.get(7)?,
+    ))
+}
+
+fn mensaje_historial_desde_fila(
+    (_rowid, id, hilo, turno, rol, contenido, creado, bytes_salida): FilaPaginaMensaje,
+) -> Result<MensajeHistorial, ErrorAlmacen> {
+    let (completo, bytes_contenido) = match bytes_salida {
+        Some(b) => (
+            false,
+            u64::try_from(b)
+                .map_err(|_| ErrorAlmacen::DatoInvalido(format!("bytes de salida {b}")))?,
+        ),
+        None => (true, contenido.len() as u64),
+    };
+    let mensaje = Mensaje {
+        id: parsear(&id)?,
+        hilo: parsear(&hilo)?,
+        turno: turno.as_deref().map(parsear).transpose()?,
+        rol: Rol::desde_texto(&rol)
+            .ok_or_else(|| ErrorAlmacen::DatoInvalido(format!("rol {rol}")))?,
+        contenido,
+        creado: Instante(creado),
+    };
+    Ok(MensajeHistorial {
+        mensaje,
+        completo,
+        bytes_contenido,
+    })
+}
 
 fn fila_checkpoint(f: &rusqlite::Row<'_>) -> rusqlite::Result<FilaCheckpoint> {
     Ok((f.get(0)?, f.get(1)?, f.get(2)?, f.get(3)?, f.get(4)?))
@@ -1091,10 +1412,7 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .map(hilo_desde_fila)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, hilo, estado, inicio, fin FROM turnos
-         WHERE estado NOT IN {TERMINALES_SQL}"
-    ))?;
+    let mut stmt = conn.prepare(SQL_CARGAR_TURNOS_ACTIVOS)?;
     let turnos = stmt
         .query_map([], fila_turno)?
         .collect::<Result<Vec<_>, _>>()?
@@ -1102,9 +1420,7 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .map(turno_desde_fila)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut stmt = conn.prepare(
-        "SELECT id, turno, descripcion, estado FROM aprobaciones WHERE estado = 'pendiente'",
-    )?;
+    let mut stmt = conn.prepare(SQL_CARGAR_APROBACIONES_PENDIENTES)?;
     let aprobaciones = stmt
         .query_map([], fila_aprobacion)?
         .collect::<Result<Vec<_>, _>>()?
@@ -1133,10 +1449,7 @@ fn cargar_estado(conn: &Connection) -> Result<Estado, ErrorAlmacen> {
         .collect::<Result<Vec<_>, ErrorAlmacen>>()?;
 
     // Solo los checkpoints de turnos activos: los demas no se consultan al decidir.
-    let mut stmt = conn.prepare(&format!(
-        "SELECT c.turno FROM checkpoints_turno c JOIN turnos t ON t.id = c.turno
-         WHERE t.estado NOT IN {TERMINALES_SQL}"
-    ))?;
+    let mut stmt = conn.prepare(SQL_CARGAR_CHECKPOINTS_ACTIVOS)?;
     let turnos_con_checkpoint = stmt
         .query_map([], |f| f.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?
@@ -1182,11 +1495,9 @@ fn historico_de(
     };
     let turno = match turno.filter(|t| estado.turno(*t).is_none()) {
         Some(t) => conn
-            .query_row(
-                "SELECT estado FROM turnos WHERE id = ?1",
-                params![t.to_string()],
-                |f| f.get::<_, String>(0),
-            )
+            .query_row(SQL_HISTORICO_TURNO, params![t.to_string()], |f| {
+                f.get::<_, String>(0)
+            })
             .optional()?
             .map(|e| {
                 EstadoTurno::desde_texto(&e)
@@ -1197,11 +1508,9 @@ fn historico_de(
     };
     let aprobacion = match aprobacion.filter(|a| estado.aprobacion(*a).is_none()) {
         Some(a) => conn
-            .query_row(
-                "SELECT estado FROM aprobaciones WHERE id = ?1",
-                params![a.to_string()],
-                |f| f.get::<_, String>(0),
-            )
+            .query_row(SQL_HISTORICO_APROBACION, params![a.to_string()], |f| {
+                f.get::<_, String>(0)
+            })
             .optional()?
             .map(|e| {
                 EstadoAprobacion::desde_texto(&e)
@@ -1276,11 +1585,7 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
         Evento::MensajeAgregado { mensaje } => {
             if let Some(turno) = mensaje.turno {
                 let hilo_turno: Option<String> = tx
-                    .query_row(
-                        "SELECT hilo FROM turnos WHERE id = ?1",
-                        params![turno.to_string()],
-                        |f| f.get(0),
-                    )
+                    .query_row(SQL_HILO_DE_TURNO, params![turno.to_string()], |f| f.get(0))
                     .optional()?;
                 if hilo_turno.as_deref() != Some(mensaje.hilo.to_string().as_str()) {
                     return Err(ErrorAlmacen::Inconsistente(format!(
@@ -1289,22 +1594,42 @@ fn proyectar(tx: &Transaction<'_>, evento: &Evento) -> Result<(), ErrorAlmacen> 
                     )));
                 }
             }
+            let separar = mensaje.rol == Rol::Herramienta
+                && mensaje.contenido.len() > MAX_RESUMEN_HERRAMIENTA;
+            let contenido_tabla = if separar {
+                resumir_herramienta(&mensaje.contenido)
+            } else {
+                mensaje.contenido.as_str()
+            };
+            let id_texto = mensaje.id.to_string();
             tx.execute(
                 "INSERT INTO mensajes (id, hilo, turno, rol, contenido, creado)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
-                    mensaje.id.to_string(),
+                    id_texto,
                     mensaje.hilo.to_string(),
                     mensaje.turno.map(|t| t.to_string()),
                     mensaje.rol.como_texto(),
-                    mensaje.contenido,
+                    contenido_tabla,
                     mensaje.creado.0
                 ],
             )?;
+            if separar {
+                let bytes = i64::try_from(mensaje.contenido.len()).map_err(|_| {
+                    ErrorAlmacen::DatoInvalido(
+                        "longitud de salida de herramienta fuera de rango".to_string(),
+                    )
+                })?;
+                tx.execute(
+                    "INSERT INTO salidas_herramienta (mensaje, bytes, contenido)
+                     VALUES (?1, ?2, ?3)",
+                    params![id_texto, bytes, mensaje.contenido],
+                )?;
+            }
         }
         Evento::TurnoIniciado { turno } => {
             let activos: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM turnos WHERE hilo = ?1 AND estado IN (?2, ?3)",
+                SQL_TURNOS_ACTIVOS_DE_HILO,
                 params![
                     turno.hilo.to_string(),
                     EstadoTurno::Corriendo.como_texto(),
