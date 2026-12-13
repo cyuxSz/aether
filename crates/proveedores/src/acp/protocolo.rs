@@ -58,6 +58,223 @@ pub struct ErrorRpc {
     pub datos: Option<Value>,
 }
 
+impl ErrorRpc {
+    /// Tipo de error de transporte si este error lo generó la sesión al
+    /// detectar un corte de red del agente (`CODIGO_ERROR_TRANSPORTE` y
+    /// `datos.categoria == "transporte"`); `None` en cualquier otro caso.
+    pub fn tipo_transporte(&self) -> Option<TipoErrorTransporte> {
+        if self.codigo != CODIGO_ERROR_TRANSPORTE {
+            return None;
+        }
+        let datos = self.datos.as_ref()?.as_object()?;
+        if datos.get("categoria").and_then(Value::as_str) != Some("transporte") {
+            return None;
+        }
+        match datos.get("tipo").and_then(Value::as_str)? {
+            "red" => Some(TipoErrorTransporte::Red),
+            "tiempo_agotado" => Some(TipoErrorTransporte::TiempoAgotado),
+            _ => None,
+        }
+    }
+}
+
+/// Código JSON-RPC con el que la sesión informa un turno fallido por un error
+/// de transporte del agente (corte de red sin estado HTTP).
+pub const CODIGO_ERROR_TRANSPORTE: i64 = -32098;
+
+/// Prompt que se envía una sola vez para continuar un turno cortado por la red
+/// cuando el modelo ya había respondido algo.
+pub const PROMPT_CONTINUACION: &str = "continue";
+
+/// Mensaje para el usuario ante un corte de red del agente.
+pub const MENSAJE_TRANSPORTE_RED: &str =
+    "Antigravity perdió la conexión con el servidor. Reintenta el turno.";
+
+/// Mensaje para el usuario cuando el agente agotó la espera del servidor.
+pub const MENSAJE_TRANSPORTE_TIEMPO_AGOTADO: &str =
+    "Antigravity agotó el tiempo de espera del servidor. Reintenta el turno.";
+
+/// Tamaño máximo del texto analizado por `clasificar_error_transporte` (16 KiB).
+const MAX_BYTES_ERROR_TRANSPORTE: usize = 16 * 1024;
+
+/// Prefijos con los que debe empezar un fragmento para considerarse error de transporte.
+const PREFIJOS_ERROR_TRANSPORTE: &[&str] = &[
+    "There was a network issue connecting to the server",
+    "API error (attempt ",
+    "agent executor error:",
+    "stream reading error:",
+    "request failed:",
+];
+
+/// Marcadores de corte de red (aparte de `EOF` como token independiente).
+const MARCADORES_TRANSPORTE_RED: &[&str] = &[
+    "unexpected EOF",
+    "connection reset by peer",
+    "broken pipe",
+    "network is unreachable",
+    "no such host",
+    "TLS handshake timeout",
+    "i/o timeout",
+    "context deadline exceeded",
+    "connection refused",
+    "use of closed network connection",
+];
+
+/// Clase de error de transporte reportado por el agente sin estado HTTP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TipoErrorTransporte {
+    /// Conexión cortada (`EOF`, conexión reiniciada, red inalcanzable...).
+    Red,
+    /// El flujo dejó de recibir datos (`stream idle timeout`).
+    TiempoAgotado,
+}
+
+impl TipoErrorTransporte {
+    /// Mensaje limpio, sin URLs ni detalles internos, para mostrar al usuario.
+    pub fn mensaje(self) -> &'static str {
+        match self {
+            Self::Red => MENSAJE_TRANSPORTE_RED,
+            Self::TiempoAgotado => MENSAJE_TRANSPORTE_TIEMPO_AGOTADO,
+        }
+    }
+
+    /// Identificador estable usado en `ErrorRpc.datos.tipo`.
+    pub(crate) fn clave(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::TiempoAgotado => "tiempo_agotado",
+        }
+    }
+}
+
+fn tiene_tres_digitos_ascii(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && bytes[..3].iter().all(u8::is_ascii_digit)
+}
+
+/// Detecta si el texto incluye un código de estado HTTP o gRPC (`(code NNN)`,
+/// `HTTP NNN` o `Error NNN, Message:`), que pertenece a otra clase de error.
+fn contiene_estado_http_o_grpc(texto: &str) -> bool {
+    let bytes = texto.as_bytes();
+    for (i, _) in texto.match_indices("(code ") {
+        let resto = &bytes[i + "(code ".len()..];
+        if tiene_tres_digitos_ascii(resto) && resto.get(3) == Some(&b')') {
+            return true;
+        }
+    }
+    for (i, _) in texto.match_indices("HTTP ") {
+        let resto = &bytes[i + "HTTP ".len()..];
+        if tiene_tres_digitos_ascii(resto) && !resto.get(3).is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+    }
+    for (i, _) in texto.match_indices("Error ") {
+        let resto = &bytes[i + "Error ".len()..];
+        if tiene_tres_digitos_ascii(resto) && resto[3..].starts_with(b", Message:") {
+            return true;
+        }
+    }
+    false
+}
+
+fn es_caracter_palabra(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Indica si `EOF` aparece como token independiente (sin letras, dígitos ni `_` pegados).
+fn contiene_token_eof(texto: &str) -> bool {
+    for (inicio, _) in texto.match_indices("EOF") {
+        let antes_ok = texto[..inicio]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !es_caracter_palabra(c));
+        let despues_ok = texto[inicio + "EOF".len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !es_caracter_palabra(c));
+        if antes_ok && despues_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Clasifica el texto de un fragmento del agente como error de transporte.
+pub fn clasificar_error_transporte(texto: &str) -> Option<TipoErrorTransporte> {
+    let recortado = texto.trim();
+    if recortado.is_empty() || recortado.len() > MAX_BYTES_ERROR_TRANSPORTE {
+        return None;
+    }
+    if !PREFIJOS_ERROR_TRANSPORTE
+        .iter()
+        .any(|prefijo| recortado.starts_with(prefijo))
+    {
+        return None;
+    }
+    if contiene_estado_http_o_grpc(recortado) {
+        return None;
+    }
+    if recortado.contains("request failed: stream idle timeout") {
+        return Some(TipoErrorTransporte::TiempoAgotado);
+    }
+    if recortado.contains("There was a network issue connecting to the server") {
+        return Some(TipoErrorTransporte::Red);
+    }
+    let tiene_contexto_red =
+        recortado.contains("stream reading error:") || recortado.contains("request failed: ");
+    if tiene_contexto_red
+        && (MARCADORES_TRANSPORTE_RED
+            .iter()
+            .any(|marcador| recortado.contains(marcador))
+            || contiene_token_eof(recortado))
+    {
+        return Some(TipoErrorTransporte::Red);
+    }
+    None
+}
+
+fn longitud_esquema_url(resto: &str) -> Option<usize> {
+    let bytes = resto.as_bytes();
+    if bytes
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(8)
+    } else if bytes
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+    {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+/// Sustituye cada URL `http(s)://` del texto por `[url]`.
+pub fn sanear_urls(texto: &str) -> String {
+    let mut salida = String::with_capacity(texto.len());
+    let mut i = 0;
+    while i < texto.len() {
+        let resto = &texto[i..];
+        if let Some(prefijo) = longitud_esquema_url(resto) {
+            salida.push_str("[url]");
+            let mut j = i + prefijo;
+            while let Some(c) = texto[j..].chars().next() {
+                if c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ',') {
+                    break;
+                }
+                j += c.len_utf8();
+            }
+            i = j;
+        } else if let Some(c) = resto.chars().next() {
+            salida.push(c);
+            i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    salida
+}
+
 /// Mensaje JSON-RPC 2.0 decodificado del cable antes de correlacionar respuestas.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MensajeRpc {

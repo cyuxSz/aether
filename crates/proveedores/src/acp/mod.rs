@@ -14,16 +14,18 @@ use crate::Capacidades;
 
 pub use protocolo::{
     ActualizacionHerramienta, ActualizacionSesion, ActualizacionUso, BloqueContenido,
-    CODIGO_METODO_NO_ENCONTRADO, CapacidadesAgente, ComandoDisponible, CostoAcp, DecisionPermiso,
-    DetalleActualizacion, ErrorRpc, EventoAcp, IdRpc, InfoAgente, InfoInicializacion, InfoSesion,
-    InfoSesionNueva, LlamadaHerramienta, MAX_BYTES_PROMPT, MAX_OPCIONES_PERMISO, MensajeRpc,
+    CODIGO_ERROR_TRANSPORTE, CODIGO_METODO_NO_ENCONTRADO, CapacidadesAgente, ComandoDisponible,
+    CostoAcp, DecisionPermiso, DetalleActualizacion, ErrorRpc, EventoAcp, IdRpc, InfoAgente,
+    InfoInicializacion, InfoSesion, InfoSesionNueva, LlamadaHerramienta, MAX_BYTES_PROMPT,
+    MAX_OPCIONES_PERMISO, MENSAJE_TRANSPORTE_RED, MENSAJE_TRANSPORTE_TIEMPO_AGOTADO, MensajeRpc,
     MetodoAuth, ModeloSesion, ModelosSesion, ModoSesion, ModosSesion, OpcionConfig, OpcionPermiso,
-    RazonParada, ResultadoTurno, SolicitudPermiso, TipoOpcionPermiso, UbicacionHerramienta,
-    UsoTokensAcp, VERSION_PROTOCOLO, ValorOpcionConfig, codificar_cancelacion,
-    codificar_error_metodo_no_encontrado, codificar_inicializacion, codificar_nueva_sesion,
-    codificar_prompt, codificar_respuesta_permiso, decodificar_respuesta_inicializacion,
+    PROMPT_CONTINUACION, RazonParada, ResultadoTurno, SolicitudPermiso, TipoErrorTransporte,
+    TipoOpcionPermiso, UbicacionHerramienta, UsoTokensAcp, VERSION_PROTOCOLO, ValorOpcionConfig,
+    clasificar_error_transporte, codificar_cancelacion, codificar_error_metodo_no_encontrado,
+    codificar_inicializacion, codificar_nueva_sesion, codificar_prompt,
+    codificar_respuesta_permiso, decodificar_respuesta_inicializacion,
     decodificar_respuesta_nueva_sesion, decodificar_respuesta_prompt, decodificar_str,
-    decodificar_valor,
+    decodificar_valor, sanear_urls,
 };
 pub use sesion::{
     AgenteAcp, ConfigAcp, MAX_APROBACIONES_PENDIENTES, MAX_BYTES_ENTRADA_APROBACION,

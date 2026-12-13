@@ -6,18 +6,20 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use aether_procesos::{Linea, Proceso, Spec, Terminacion};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{EstadoEnvio, ModoEnvio};
 
 use super::ErrorAcp;
 use super::protocolo::{
-    DecisionPermiso, EventoAcp, IdRpc, InfoInicializacion, InfoSesionNueva, MAX_BYTES_PROMPT,
-    MensajeRpc, RazonParada, ResultadoTurno, SolicitudPermiso, VERSION_PROTOCOLO,
-    codificar_cancelacion, codificar_error_metodo_no_encontrado, codificar_inicializacion,
-    codificar_nueva_sesion, codificar_prompt, codificar_respuesta_permiso,
-    decodificar_respuesta_inicializacion, decodificar_respuesta_nueva_sesion,
-    decodificar_respuesta_prompt, decodificar_valor, id_desde_valor, texto_visible_multilinea,
+    BloqueContenido, CODIGO_ERROR_TRANSPORTE, DecisionPermiso, DetalleActualizacion, ErrorRpc,
+    EventoAcp, IdRpc, InfoInicializacion, InfoSesionNueva, MAX_BYTES_PROMPT, MensajeRpc,
+    PROMPT_CONTINUACION, RazonParada, ResultadoTurno, SolicitudPermiso, TipoErrorTransporte,
+    VERSION_PROTOCOLO, clasificar_error_transporte, codificar_cancelacion,
+    codificar_error_metodo_no_encontrado, codificar_inicializacion, codificar_nueva_sesion,
+    codificar_prompt, codificar_respuesta_permiso, decodificar_respuesta_inicializacion,
+    decodificar_respuesta_nueva_sesion, decodificar_respuesta_prompt, decodificar_valor,
+    id_desde_valor, texto_visible_multilinea,
 };
 
 /// Plazo por defecto para cada respuesta del handshake.
@@ -377,6 +379,7 @@ async fn handshake(
 
 /// Sesión activa de un agente ACP sobre pipes stdio.
 pub struct SesionAcp {
+    agente: AgenteAcp,
     proceso: Proceso,
     session_id: String,
     inicializacion: InfoInicializacion,
@@ -385,6 +388,14 @@ pub struct SesionAcp {
     peticiones: HashMap<IdRpc, TipoPeticion>,
     turno_activo: bool,
     turno_interrumpido: bool,
+    /// Indica si el modelo produjo actividad (mensaje, pensamiento o herramienta) en el turno.
+    actividad_modelo: bool,
+    /// Error de transporte detectado en el intento actual, pendiente de confirmar al cerrar el turno.
+    error_transporte: Option<TipoErrorTransporte>,
+    /// Tipo del error de transporte original que motivó la continuación automática.
+    error_transporte_original: Option<TipoErrorTransporte>,
+    /// Evita enviar más de una continuación automática por turno.
+    continuacion_intentada: bool,
     terminada: bool,
     cola_seguimiento: VecDeque<String>,
     aprobaciones: Vec<AprobacionPendiente>,
@@ -401,11 +412,13 @@ impl SesionAcp {
     /// Si el handshake falla o excede `plazo_handshake`, el proceso hijo se
     /// cancela antes de devolver el error.
     pub async fn iniciar(config: ConfigAcp) -> Result<Self, ErrorAcp> {
+        let agente = config.agente;
         let spec = construir_spec(&config)?;
         let cwd = config.cwd_efectivo()?;
         let mut proceso = aether_procesos::lanzar(spec)?;
         match handshake(&mut proceso, &cwd, config.plazo_handshake).await {
             Ok(h) => Ok(Self {
+                agente,
                 proceso,
                 session_id: h.info_sesion.session_id.clone(),
                 inicializacion: h.inicializacion,
@@ -414,6 +427,10 @@ impl SesionAcp {
                 peticiones: HashMap::new(),
                 turno_activo: false,
                 turno_interrumpido: false,
+                actividad_modelo: false,
+                error_transporte: None,
+                error_transporte_original: None,
+                continuacion_intentada: false,
                 terminada: false,
                 cola_seguimiento: VecDeque::new(),
                 aprobaciones: Vec::new(),
@@ -495,6 +512,7 @@ impl SesionAcp {
             self.error_pendiente = None;
             self.turno_activo = true;
             self.turno_interrumpido = false;
+            self.reiniciar_estado_transporte();
             self.cola_seguimiento.push_back(contenido);
             return Ok(EstadoEnvio::Encolado {
                 posicion: self.cola_seguimiento.len(),
@@ -503,6 +521,7 @@ impl SesionAcp {
         self.enviar_prompt(&contenido).await?;
         self.turno_activo = true;
         self.turno_interrumpido = false;
+        self.reiniciar_estado_transporte();
         Ok(EstadoEnvio::Enviado)
     }
 
@@ -515,32 +534,36 @@ impl SesionAcp {
         if let Some(evento) = self.eventos_handshake.pop_front() {
             return Ok(Some(evento));
         }
-        let mensaje = match self.proceso.siguiente_linea().await {
-            None => {
-                self.marcar_terminada();
-                return Ok(None);
-            }
-            Some(Linea::Cruda(s)) => return Ok(Some(EventoAcp::LineaCruda(s))),
-            Some(Linea::Json(v)) => {
-                // El id se extrae antes para no copiar el mensaje completo.
-                let id_respuesta = id_de_respuesta(&v);
-                match decodificar_valor(v) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        if let Some(id) = id_respuesta {
-                            self.descartar_respuesta_ilegible(&id);
+        loop {
+            let mensaje = match self.proceso.siguiente_linea().await {
+                None => {
+                    self.marcar_terminada();
+                    return Ok(None);
+                }
+                Some(Linea::Cruda(s)) => return Ok(Some(EventoAcp::LineaCruda(s))),
+                Some(Linea::Json(v)) => {
+                    // El id se extrae antes para no copiar el mensaje completo.
+                    let id_respuesta = id_de_respuesta(&v);
+                    match decodificar_valor(v) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            if let Some(id) = id_respuesta {
+                                self.descartar_respuesta_ilegible(&id);
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
                     }
                 }
+                Some(Linea::Truncada { bytes }) => {
+                    return Err(ErrorAcp::Protocolo(format!(
+                        "línea de stdout descartada por exceder el tope ({bytes} bytes)"
+                    )));
+                }
+            };
+            if let Some(evento) = self.procesar(mensaje).await? {
+                return Ok(Some(evento));
             }
-            Some(Linea::Truncada { bytes }) => {
-                return Err(ErrorAcp::Protocolo(format!(
-                    "línea de stdout descartada por exceder el tope ({bytes} bytes)"
-                )));
-            }
-        };
-        self.procesar(mensaje).await.map(Some)
+        }
     }
 
     /// Si un mensaje ilegible es la respuesta a un prompt pendiente, cierra ese
@@ -552,7 +575,7 @@ impl SesionAcp {
         }
     }
 
-    async fn procesar(&mut self, mensaje: MensajeRpc) -> Result<EventoAcp, ErrorAcp> {
+    async fn procesar(&mut self, mensaje: MensajeRpc) -> Result<Option<EventoAcp>, ErrorAcp> {
         match mensaje {
             MensajeRpc::RespuestaOk { id, resultado } => {
                 match self.peticiones.remove(&id) {
@@ -565,8 +588,14 @@ impl SesionAcp {
                 }
                 match decodificar_respuesta_prompt(&resultado) {
                     Ok(res) => {
+                        if self.agente == AgenteAcp::Antigravity
+                            && res.stop_reason == RazonParada::EndTurn
+                            && let Some(tipo) = self.error_transporte.take()
+                        {
+                            return self.manejar_fin_con_error_transporte(tipo).await;
+                        }
                         self.terminar_turno(&res).await?;
-                        Ok(EventoAcp::Resultado(res))
+                        Ok(Some(EventoAcp::Resultado(res)))
                     }
                     Err(e) => {
                         self.abandonar_turno_fallido();
@@ -583,17 +612,75 @@ impl SesionAcp {
                         ));
                     }
                 }
+                if self.agente == AgenteAcp::Antigravity
+                    && self.continuacion_intentada
+                    && let Some(tipo) = self.error_transporte_original
+                {
+                    let error_limpio = error_rpc_transporte(tipo, self.actividad_modelo, true);
+                    self.abandonar_turno_fallido();
+                    return Ok(Some(EventoAcp::ErrorTurno(error_limpio)));
+                }
                 self.abandonar_turno_fallido();
-                Ok(EventoAcp::ErrorTurno(error))
+                Ok(Some(EventoAcp::ErrorTurno(error)))
             }
-            MensajeRpc::SolicitudPermiso(sol) => self.registrar_permiso(sol).await,
+            MensajeRpc::SolicitudPermiso(sol) => self.registrar_permiso(sol).await.map(Some),
             MensajeRpc::PeticionNoSoportada { id, metodo, params } => {
                 rechazar_peticion(&mut self.proceso, &id).await?;
-                Ok(EventoAcp::PeticionNoSoportada { id, metodo, params })
+                Ok(Some(EventoAcp::PeticionNoSoportada { id, metodo, params }))
             }
-            MensajeRpc::ActualizacionSesion(a) => Ok(EventoAcp::Actualizacion(a)),
-            MensajeRpc::Desconocido(v) => Ok(EventoAcp::Desconocido(v)),
+            MensajeRpc::ActualizacionSesion(a) => {
+                if self.agente == AgenteAcp::Antigravity && self.turno_activo {
+                    match &a.detalle {
+                        DetalleActualizacion::FragmentoMensaje {
+                            contenido: BloqueContenido::Texto { texto },
+                            ..
+                        } => {
+                            if let Some(tipo) = clasificar_error_transporte(texto) {
+                                // Se retiene sin emitir: si el agente se recupera solo se descarta.
+                                self.error_transporte = Some(tipo);
+                                return Ok(None);
+                            }
+                            self.actividad_modelo = true;
+                            self.error_transporte = None;
+                        }
+                        DetalleActualizacion::FragmentoMensaje { .. }
+                        | DetalleActualizacion::FragmentoPensamiento { .. }
+                        | DetalleActualizacion::LlamadaHerramienta(_)
+                        | DetalleActualizacion::ActualizacionHerramienta(_) => {
+                            self.actividad_modelo = true;
+                            self.error_transporte = None;
+                        }
+                        DetalleActualizacion::Uso(_)
+                        | DetalleActualizacion::ComandosDisponibles(_)
+                        | DetalleActualizacion::InfoSesion(_) => {}
+                    }
+                }
+                Ok(Some(EventoAcp::Actualizacion(a)))
+            }
+            MensajeRpc::Desconocido(v) => Ok(Some(EventoAcp::Desconocido(v))),
         }
+    }
+
+    /// Decide si un `end_turn` tras un error de transporte debe intentar una
+    /// única continuación o cerrar el turno con un `ErrorTurno` limpio.
+    async fn manejar_fin_con_error_transporte(
+        &mut self,
+        tipo: TipoErrorTransporte,
+    ) -> Result<Option<EventoAcp>, ErrorAcp> {
+        if self.actividad_modelo && !self.continuacion_intentada && !self.turno_interrumpido {
+            self.aprobaciones.clear();
+            self.continuacion_intentada = true;
+            self.error_transporte_original = Some(tipo);
+            if self.enviar_prompt(PROMPT_CONTINUACION).await.is_ok() {
+                return Ok(None);
+            }
+            let error = error_rpc_transporte(tipo, true, true);
+            self.abandonar_turno_fallido();
+            return Ok(Some(EventoAcp::ErrorTurno(error)));
+        }
+        let error = error_rpc_transporte(tipo, self.actividad_modelo, self.continuacion_intentada);
+        self.abandonar_turno_fallido();
+        Ok(Some(EventoAcp::ErrorTurno(error)))
     }
 
     async fn registrar_permiso(&mut self, sol: SolicitudPermiso) -> Result<EventoAcp, ErrorAcp> {
@@ -667,6 +754,7 @@ impl SesionAcp {
                     self.error_pendiente = None;
                     self.turno_activo = true;
                     self.turno_interrumpido = false;
+                    self.reiniciar_estado_transporte();
                 }
                 Err(ErrorAcp::Io(e)) => self.error_pendiente = Some(e),
                 Err(e) => return Err(e),
@@ -680,6 +768,14 @@ impl SesionAcp {
         self.aprobaciones.clear();
         self.turno_activo = false;
         self.turno_interrumpido = false;
+        self.reiniciar_estado_transporte();
+    }
+
+    fn reiniciar_estado_transporte(&mut self) {
+        self.actividad_modelo = false;
+        self.error_transporte = None;
+        self.error_transporte_original = None;
+        self.continuacion_intentada = false;
     }
 
     /// Cierra un turno fallido: los seguimientos encolados quedan obsoletos.
@@ -818,11 +914,31 @@ impl SesionAcp {
         self.terminada = true;
         self.turno_activo = false;
         self.turno_interrumpido = false;
+        self.reiniciar_estado_transporte();
         self.cola_seguimiento.clear();
         self.aprobaciones.clear();
         self.peticiones.clear();
         self.eventos_handshake.clear();
         self.error_pendiente = None;
+    }
+}
+
+/// Construye el `ErrorRpc` limpio con el que la sesión reporta un corte de transporte.
+fn error_rpc_transporte(
+    tipo: TipoErrorTransporte,
+    llego_al_modelo: bool,
+    continuacion_intentada: bool,
+) -> ErrorRpc {
+    ErrorRpc {
+        codigo: CODIGO_ERROR_TRANSPORTE,
+        mensaje: tipo.mensaje().to_owned(),
+        datos: Some(json!({
+            "categoria": "transporte",
+            "tipo": tipo.clave(),
+            "reintentable": true,
+            "llegoAlModelo": llego_al_modelo,
+            "continuacionIntentada": continuacion_intentada,
+        })),
     }
 }
 
