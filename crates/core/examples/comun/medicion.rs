@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aether_core::almacen::Almacen;
 use aether_core::dominio::{Instante, Mensaje, Rol};
@@ -229,6 +229,9 @@ pub struct BdSintetica {
 
 impl BdSintetica {
     /// Usa `ruta` si se da (sin borrarla) o crea una nueva en el temporal.
+    ///
+    /// Al pasar una BD existente con `--bd <ruta>`, `Almacen::abrir` la migra
+    /// a v5 sin pedir confirmacion: no pasar la BD real, usar una copia.
     pub fn preparar(ruta: Option<PathBuf>) -> Self {
         if let Some(ruta) = ruta {
             if !ruta.exists() {
@@ -239,8 +242,17 @@ impl BdSintetica {
                 propia: false,
             };
         }
-        let dir = std::env::temp_dir().join(format!("aether-hilo-largo-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("directorio temporal");
+        static CONTADOR: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aether-hilo-largo-{}-{}-{nanos}",
+            std::process::id(),
+            CONTADOR.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir(&dir).expect("directorio temporal nuevo");
         let ruta = dir.join("bd.db");
         crear_hilo_sintetico(&ruta);
         Self { ruta, propia: true }
@@ -304,6 +316,9 @@ pub fn imprimir_tabla(ruta: &Path, mediciones: &[Medicion]) {
 }
 
 /// Argumentos comunes: `--medir <modo> <bd>` (hijo) o `[--bd <ruta>]` (padre).
+///
+/// Aviso: `--bd <ruta>` abre la BD con `Almacen::abrir`, que la migra a v5 si
+/// estaba en una version anterior; no pasar la BD real, usar siempre una copia.
 pub enum Args {
     Hijo { modo: String, ruta: PathBuf },
     Padre { bd: Option<PathBuf> },

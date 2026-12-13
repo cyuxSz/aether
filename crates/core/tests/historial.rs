@@ -564,3 +564,59 @@ fn fixture_v4_sigue_en_esquema_v4() {
         .unwrap();
     assert_eq!(version, 4);
 }
+
+#[test]
+fn migracion_v5_procesa_mas_de_un_lote_de_salidas_grandes() {
+    const EXTRAS: usize = 300;
+    let bd = BdTemporal::desde_fixture_v4("migracion-v5-lotes");
+    let mut esperados = Vec::with_capacity(EXTRAS);
+    {
+        let mut conn = rusqlite::Connection::open(&bd.0).unwrap();
+        let hilo: String = conn
+            .query_row("SELECT id FROM hilos LIMIT 1", [], |f| f.get(0))
+            .unwrap();
+        let turno: String = conn
+            .query_row("SELECT id FROM turnos LIMIT 1", [], |f| f.get(0))
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO mensajes (id, hilo, turno, rol, contenido, creado)
+                     VALUES (?1, ?2, ?3, 'herramienta', ?4, ?5)",
+                )
+                .unwrap();
+            for i in 0..EXTRAS {
+                let id = MensajeId::nuevo();
+                let cuerpo = format!("salida-{i:03}-{}", "x".repeat(MAX_RESUMEN_HERRAMIENTA + 64));
+                stmt.execute(rusqlite::params![
+                    id.to_string(),
+                    &hilo,
+                    &turno,
+                    &cuerpo,
+                    T0.0
+                ])
+                .unwrap();
+                esperados.push((id, cuerpo));
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    let almacen = Almacen::abrir(&bd.0).unwrap();
+    assert_eq!(almacen.version_esquema().unwrap(), VERSION_ACTUAL);
+    for (id, cuerpo) in &esperados {
+        assert_eq!(
+            almacen.contenido_mensaje(*id).unwrap().as_deref(),
+            Some(cuerpo.as_str())
+        );
+    }
+    drop(almacen);
+
+    assert!(mayor_salida_en_mensajes(&bd.0) <= MAX_RESUMEN_HERRAMIENTA as i64);
+    let conn = rusqlite::Connection::open(&bd.0).unwrap();
+    let total_salidas: i64 = conn
+        .query_row("SELECT COUNT(*) FROM salidas_herramienta", [], |f| f.get(0))
+        .unwrap();
+    assert_eq!(total_salidas, (EXTRAS + 1) as i64);
+}

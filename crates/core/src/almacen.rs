@@ -1053,32 +1053,48 @@ fn migrar(conn: &mut Connection) -> Result<(), ErrorAlmacen> {
     Ok(())
 }
 
+/// Filas leidas por lote durante la migracion de salidas grandes a v5.
+const LOTE_MIGRACION_V5: i64 = 256;
+
 /// Mueve a `salidas_herramienta` el cuerpo completo de las salidas grandes que
 /// ya estaban en `mensajes` y deja solo el resumen en la tabla principal.
 fn migrar_salidas_a_v5(tx: &Transaction<'_>) -> Result<(), ErrorAlmacen> {
     let limite = MAX_RESUMEN_HERRAMIENTA as i64;
-    let pendientes: Vec<(String, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, contenido FROM mensajes
-             WHERE rol = 'herramienta' AND length(CAST(contenido AS BLOB)) > ?1",
-        )?;
-        stmt.query_map(params![limite], |f| Ok((f.get(0)?, f.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    let mut seleccionar = tx.prepare(
+        "SELECT rowid, id, contenido FROM mensajes
+         WHERE rowid > ?1 AND rol = 'herramienta' AND length(CAST(contenido AS BLOB)) > ?2
+         ORDER BY rowid LIMIT ?3",
+    )?;
     let mut insertar = tx.prepare(
         "INSERT INTO salidas_herramienta (mensaje, bytes, contenido) VALUES (?1, ?2, ?3)",
     )?;
     let mut actualizar = tx.prepare("UPDATE mensajes SET contenido = ?1 WHERE id = ?2")?;
-    for (id, contenido) in pendientes {
-        let resumen = resumir_herramienta(&contenido);
-        let bytes = i64::try_from(contenido.len()).map_err(|_| {
-            ErrorAlmacen::DatoInvalido(
-                "longitud de salida de herramienta fuera de rango".to_string(),
-            )
-        })?;
-        insertar.execute(params![id, bytes, contenido])?;
-        let n = actualizar.execute(params![resumen, id])?;
-        una_fila(n, "resumen de salida de herramienta")?;
+    let mut ultimo_rowid: i64 = 0;
+    loop {
+        let lote: Vec<(i64, String, String)> = seleccionar
+            .query_map(params![ultimo_rowid, limite, LOTE_MIGRACION_V5], |f| {
+                Ok((f.get(0)?, f.get(1)?, f.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if lote.is_empty() {
+            break;
+        }
+        let procesadas = lote.len() as i64;
+        for (rowid, id, contenido) in lote {
+            ultimo_rowid = rowid;
+            let resumen = resumir_herramienta(&contenido);
+            let bytes = i64::try_from(contenido.len()).map_err(|_| {
+                ErrorAlmacen::DatoInvalido(
+                    "longitud de salida de herramienta fuera de rango".to_string(),
+                )
+            })?;
+            insertar.execute(params![id, bytes, contenido])?;
+            let n = actualizar.execute(params![resumen, id])?;
+            una_fila(n, "resumen de salida de herramienta")?;
+        }
+        if procesadas < LOTE_MIGRACION_V5 {
+            break;
+        }
     }
     Ok(())
 }
