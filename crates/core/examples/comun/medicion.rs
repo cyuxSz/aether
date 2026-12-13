@@ -204,10 +204,21 @@ pub fn crear_hilo_sintetico(ruta: &Path) -> HiloId {
     hilo
 }
 
-/// Primer hilo del primer proyecto de la BD.
+/// Primer hilo del primer proyecto que tenga alguno (con `--bd` puede haber
+/// proyectos sin hilos).
 pub fn hilo_de(almacen: &Almacen) -> HiloId {
-    let proyecto = almacen.listar_proyectos().expect("proyectos")[0].id;
-    almacen.hilos_de_proyecto(proyecto).expect("hilos")[0].id
+    almacen
+        .listar_proyectos()
+        .expect("proyectos")
+        .iter()
+        .find_map(|p| {
+            almacen
+                .hilos_de_proyecto(p.id)
+                .expect("hilos")
+                .first()
+                .map(|h| h.id)
+        })
+        .expect("la BD no tiene ningun hilo")
 }
 
 /// Medicion de la API vieja: todos los mensajes con su contenido completo.
@@ -292,10 +303,14 @@ fn mib(bytes: u64) -> f64 {
 /// Imprime la tabla de resultados.
 pub fn imprimir_tabla(ruta: &Path, mediciones: &[Medicion]) {
     let tam = std::fs::metadata(ruta).map(|m| m.len()).unwrap_or(0);
-    println!(
-        "Hilo sintetico: {MENSAJES} mensajes, BD {:.1} MiB",
-        mib(tam)
-    );
+    // El total sale de la API vieja (lee el hilo entero), no de la constante:
+    // con `--bd` el hilo puede tener otro tamano.
+    let total = mediciones
+        .iter()
+        .find(|m| m.api == "mensajes_de_hilo")
+        .map(|m| m.mensajes.to_string())
+        .unwrap_or_else(|| "?".into());
+    println!("Hilo: {total} mensajes, BD {:.1} MiB", mib(tam));
     println!(
         "| API | mensajes | MiB leidos | ms | RSS antes MiB | RSS despues MiB | retenido MiB | pico sobre base MiB |"
     );
