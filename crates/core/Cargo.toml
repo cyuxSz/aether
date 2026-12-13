@@ -14,3 +14,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 rusqlite.workspace = true
+
+[dev-dependencies]
+sysinfo = { workspace = true, features = ["system"] }
