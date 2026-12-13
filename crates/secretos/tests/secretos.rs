@@ -197,12 +197,12 @@ fn secreto_valida_el_valor() {
 #[test]
 fn los_errores_de_valor_no_incluyen_el_valor() {
     let marca = format!("{VALOR}\0");
-    let e = Secreto::nuevo(marca).err().expect("rechaza NUL");
+    let e = Secreto::nuevo(marca).expect_err("rechaza NUL");
     assert!(!e.to_string().contains(VALOR));
     assert!(!format!("{e:?}").contains(VALOR));
 
     let largo = format!("{VALOR}{}", "x".repeat(MAX_BYTES_VALOR));
-    let e = Secreto::nuevo(largo).err().expect("rechaza largo");
+    let e = Secreto::nuevo(largo).expect_err("rechaza largo");
     assert!(!e.to_string().contains(VALOR));
     assert!(!format!("{e:?}").contains(VALOR));
 }
@@ -363,7 +363,7 @@ fn resolver_entorno_falla_si_falta_un_secreto_sin_filtrar_otros() {
         ReferenciaEnv::new("API_KEY", global("API_KEY")).unwrap(),
         ReferenciaEnv::new("FALTA", global("FALTA")).unwrap(),
     ];
-    let e = resolver_entorno(&a, &refs).err().expect("debe fallar");
+    let e = resolver_entorno(&a, &refs).expect_err("debe fallar");
     assert!(matches!(e, ErrorSecretos::NoEncontrado(_)));
     let texto = e.to_string();
     assert!(texto.contains("global/FALTA"), "nombra la clave: {texto}");
