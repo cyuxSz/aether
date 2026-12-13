@@ -116,6 +116,28 @@ impl Repo {
         )))
     }
 
+    /// Borra la ref del checkpoint solo si sigue apuntando a su commit.
+    pub fn eliminar_checkpoint(&self, cp: &Checkpoint) -> Result<(), GitError> {
+        validar_hilo(&cp.hilo)?;
+        if cp.referencia != format!("{PREFIJO}/{}/{}", cp.hilo, cp.numero) {
+            return Err(GitError::ArgumentoInvalido(format!(
+                "referencia de checkpoint {:?} no válida",
+                cp.referencia
+            )));
+        }
+        if cp.commit.is_empty() || !cp.commit.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(GitError::ArgumentoInvalido(format!(
+                "commit de checkpoint {:?} no válido",
+                cp.commit
+            )));
+        }
+        git(
+            &self.raiz,
+            &args!["update-ref", "-d", &cp.referencia, &cp.commit],
+        )?;
+        Ok(())
+    }
+
     /// Checkpoints del hilo en orden numérico.
     pub fn listar_checkpoints(&self, hilo: &str) -> Result<Vec<Checkpoint>, GitError> {
         validar_hilo(hilo)?;

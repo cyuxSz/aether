@@ -84,11 +84,10 @@ impl VistaComposer {
         }
     }
 
+    /// Con turno activo tambien se edita: lo enviado queda en la cola.
     fn editar(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ComposerEstado)) {
-        if !self.turno_activo {
-            f(&mut self.estado);
-            cx.notify();
-        }
+        f(&mut self.estado);
+        cx.notify();
     }
 
     fn mover(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ComposerEstado)) {
@@ -97,9 +96,7 @@ impl VistaComposer {
     }
 
     fn enviar(&mut self, _: &Enviar, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.turno_activo {
-            cx.emit(EventoComposer::Enviar);
-        }
+        cx.emit(EventoComposer::Enviar);
     }
 
     fn salto_linea(&mut self, _: &SaltoLinea, _: &mut Window, cx: &mut Context<Self>) {
@@ -161,9 +158,6 @@ impl VistaComposer {
     }
 
     fn cortar(&mut self, _: &Cortar, _: &mut Window, cx: &mut Context<Self>) {
-        if self.turno_activo {
-            return;
-        }
         if let Some(texto) = self.texto_seleccionado() {
             cx.write_to_clipboard(ClipboardItem::new_string(texto));
             self.editar(cx, |e| e.insertar(""));
@@ -362,13 +356,11 @@ fn contenido_visible(
     let p = &composer.paleta;
     let (texto, color): (SharedString, Rgba) = if composer.estado.esta_vacio() {
         let marcador = if composer.turno_activo {
-            "Esperando al agente…"
+            "Escribe un mensaje de seguimiento…"
         } else {
             "Escribe un mensaje…"
         };
         (marcador.into(), p.terciario)
-    } else if composer.turno_activo {
-        (composer.estado.texto().to_owned().into(), p.secundario)
     } else {
         (composer.estado.texto().to_owned().into(), p.texto)
     };
@@ -479,15 +471,13 @@ impl Element for TextoComposer {
             bounds.origin + point(p.x, *y + p.y)
         };
 
-        let cursor = (!composer.turno_activo).then(|| {
-            fill(
-                Bounds::new(
-                    posicion(composer.estado.cursor()),
-                    size(px(1.5), alto_linea),
-                ),
-                p.acento,
-            )
-        });
+        let cursor = Some(fill(
+            Bounds::new(
+                posicion(composer.estado.cursor()),
+                size(px(1.5), alto_linea),
+            ),
+            p.acento,
+        ));
 
         let rango = composer.estado.seleccion();
         let mut seleccion = Vec::new();
@@ -582,10 +572,52 @@ impl Render for VistaComposer {
         let p = self.paleta;
         let enfocado = self.foco.is_focused(window);
         let activo = self.turno_activo;
-        let (etiqueta, habilitado) = if activo {
-            ("Interrumpir", true)
+        let hay_texto = !self.estado.texto().trim().is_empty();
+        let boton = |id: &'static str, etiqueta: &'static str, habilitado: bool, evento| {
+            div()
+                .id(id)
+                .flex_none()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .border_1()
+                .border_color(p.separador)
+                .text_color(if habilitado { p.texto } else { p.terciario })
+                .when(habilitado, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(p.resaltado))
+                })
+                .child(etiqueta)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    if habilitado {
+                        cx.emit(evento);
+                    }
+                }))
+        };
+        let acciones = if activo {
+            div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .child(boton(
+                    "composer-encolar",
+                    "Encolar",
+                    hay_texto,
+                    EventoComposer::Enviar,
+                ))
+                .child(boton(
+                    "composer-interrumpir",
+                    "Interrumpir",
+                    true,
+                    EventoComposer::Interrumpir,
+                ))
         } else {
-            ("Enviar", !self.estado.texto().trim().is_empty())
+            div().child(boton(
+                "composer-enviar",
+                "Enviar",
+                hay_texto,
+                EventoComposer::Enviar,
+            ))
         };
         div()
             .key_context("Composer")
@@ -629,28 +661,6 @@ impl Render for VistaComposer {
                         composer: cx.entity(),
                     }),
             )
-            .child(
-                div()
-                    .id("composer-accion")
-                    .flex_none()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .text_xs()
-                    .border_1()
-                    .border_color(p.separador)
-                    .text_color(if habilitado { p.texto } else { p.terciario })
-                    .when(habilitado, |d| {
-                        d.cursor_pointer().hover(|s| s.bg(p.resaltado))
-                    })
-                    .child(etiqueta)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if activo {
-                            cx.emit(EventoComposer::Interrumpir);
-                        } else {
-                            cx.emit(EventoComposer::Enviar);
-                        }
-                    })),
-            )
+            .child(acciones.flex_none())
     }
 }

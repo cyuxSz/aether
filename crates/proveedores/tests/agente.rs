@@ -14,9 +14,9 @@ use aether_proveedores::acp::{
 };
 use aether_proveedores::agente::{
     ConfigAgente, DecisionAgente, ErrorAgente, EstadoHerramienta, EventoAgente, IdAprobacion,
-    MAX_BYTES_SALIDA_RESUMIDA, MENSAJE_DENEGACION_POR_DEFECTO, OpcionesAprobacion, RazonFinTurno,
-    SesionAgente, TraductorClaude, resolver_decision_acp, resolver_decision_claude,
-    sesion_lista_acp, traducir_acp, traducir_claude,
+    LecturaCuota, MAX_BYTES_SALIDA_RESUMIDA, MENSAJE_DENEGACION_POR_DEFECTO, OpcionesAprobacion,
+    RazonFinTurno, SesionAgente, TraductorClaude, detectar_cuota_agotada, resolver_decision_acp,
+    resolver_decision_claude, sesion_lista_acp, traducir_acp, traducir_claude,
 };
 use aether_proveedores::claude::{
     self, BloqueAsistente, BloqueUsuario, ConfigClaude, ContenidoHerramienta, DecisionAprobacion,
@@ -1600,4 +1600,419 @@ async fn e2e_solicitudes_rechazadas_no_se_emiten_como_pendientes() {
     }
     assert_eq!(rechazadas, 2);
     let _ = con_limite(sesion.cerrar()).await;
+}
+
+// ---------- lecturas de cuota ----------
+
+fn cuotas(eventos: &[EventoAgente]) -> Vec<&LecturaCuota> {
+    eventos
+        .iter()
+        .filter_map(|e| match e {
+            EventoAgente::Cuota(l) => Some(l),
+            _ => None,
+        })
+        .collect()
+}
+
+fn traducir_linea_claude(linea: &serde_json::Value) -> Vec<EventoAgente> {
+    let ev = claude::decodificar_str(&linea.to_string()).expect("decodificar línea Claude");
+    TraductorClaude::new().traducir(ev)
+}
+
+fn limite_claude(info: serde_json::Value) -> Vec<EventoAgente> {
+    traducir_linea_claude(&json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": info,
+        "session_id": "00000000-0000-4000-8000-000000000003"
+    }))
+}
+
+fn actualizacion_acp(update: serde_json::Value) -> Vec<EventoAgente> {
+    let linea = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "ses_000000000000000000000001", "update": update}
+    });
+    match acp::decodificar_str(&linea.to_string()).expect("decodificar línea ACP") {
+        MensajeRpc::ActualizacionSesion(act) => traducir_acp(EventoAcp::Actualizacion(act)),
+        otro => panic!("se esperaba session/update, llegó {otro:?}"),
+    }
+}
+
+fn error_turno_acp(
+    codigo: i64,
+    mensaje: &str,
+    datos: Option<serde_json::Value>,
+) -> Vec<EventoAgente> {
+    traducir_acp(EventoAcp::ErrorTurno(ErrorRpc {
+        codigo,
+        mensaje: mensaje.to_owned(),
+        datos,
+    }))
+}
+
+#[test]
+fn traducir_claude_rate_limit_normaliza_porcentaje_ventana_y_reinicio_ms() {
+    let eventos = limite_claude(json!({
+        "status": "allowed_warning",
+        "resetsAt": 1_796_400_000_i64,
+        "rateLimitType": "seven_day",
+        "utilization": 0.88,
+        "isUsingOverage": false
+    }));
+    assert_eq!(eventos.len(), 2);
+    assert!(matches!(eventos[0], EventoAgente::LimiteTasa(_)));
+    assert_eq!(
+        eventos[1],
+        EventoAgente::Cuota(LecturaCuota {
+            usado_pct: Some(88),
+            ventana: Some("seven_day".to_owned()),
+            reinicio_ms: Some(1_796_400_000_000),
+            reintentar_en_ms: None,
+            agotada: false,
+            costo_usd: None,
+        })
+    );
+
+    // La captura saneada también produce la lectura tras el límite de tasa.
+    let simple = traducir_log_claude("simple.ndjson");
+    let pos_limite = simple
+        .iter()
+        .position(|e| matches!(e, EventoAgente::LimiteTasa(_)))
+        .expect("LimiteTasa");
+    assert!(matches!(
+        &simple[pos_limite + 1],
+        EventoAgente::Cuota(l) if l.usado_pct == Some(88)
+    ));
+    // El costo del resultado llega como lectura parcial antes de FinTurno.
+    let n = simple.len();
+    assert!(matches!(
+        &simple[n - 2],
+        EventoAgente::Cuota(l) if l.usado_pct.is_none() && !l.agotada && l.costo_usd.is_some_and(|c| c > 0.0)
+    ));
+    assert!(matches!(simple[n - 1], EventoAgente::FinTurno { .. }));
+}
+
+#[test]
+fn traducir_claude_rate_limit_respaldo_unified_windows_y_rejected() {
+    let eventos = limite_claude(json!({
+        "unifiedWindows": {
+            "five_hour": {"utilization": 0.31, "resetsAt": 1_796_377_800_i64, "status": "allowed"},
+            "seven_day": {"utilization": 0.64, "resetsAt": 1_796_400_000_i64, "status": "allowed"}
+        }
+    }));
+    let l = cuotas(&eventos);
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].usado_pct, Some(64));
+    assert_eq!(l[0].ventana.as_deref(), Some("seven_day"));
+    assert_eq!(l[0].reinicio_ms, Some(1_796_400_000_000));
+    assert!(!l[0].agotada);
+
+    // Una ventana rechazada tiene prioridad aunque su uso sea menor.
+    let eventos = limite_claude(json!({
+        "unifiedWindows": {
+            "five_hour": {"utilization": 0.5, "resetsAt": 1_796_377_800_i64, "status": "rejected"},
+            "seven_day": {"utilization": 0.7, "status": "allowed"}
+        }
+    }));
+    let l = cuotas(&eventos);
+    assert_eq!(l[0].ventana.as_deref(), Some("five_hour"));
+    assert!(l[0].agotada);
+
+    let eventos = limite_claude(json!({
+        "status": "rejected",
+        "rateLimitType": "five_hour",
+        "resetsAt": 1_796_377_800_000_i64
+    }));
+    let l = cuotas(&eventos);
+    assert!(l[0].agotada);
+    assert_eq!(l[0].reinicio_ms, Some(1_796_377_800_000));
+
+    let eventos = limite_claude(json!({
+        "status": "allowed",
+        "rateLimitType": "five_hour",
+        "utilization": 1.0,
+        "isUsingOverage": true
+    }));
+    let l = cuotas(&eventos);
+    assert_eq!(l[0].usado_pct, Some(100));
+    assert!(!l[0].agotada);
+
+    let eventos = limite_claude(json!({
+        "status": "allowed",
+        "rateLimitType": "five_hour",
+        "utilization": 1.0,
+        "isUsingOverage": false
+    }));
+    assert!(cuotas(&eventos)[0].agotada);
+}
+
+#[test]
+fn traducir_claude_error_cuota_agotada_emite_cuota_antes_de_fin_turno() {
+    let eventos = traducir_linea_claude(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": true,
+        "result": "Rate limit exceeded, resets at 2026-12-05T18:00:00Z",
+        "session_id": "00000000-0000-4000-8000-000000000003"
+    }));
+    let n = eventos.len();
+    assert!(n >= 2);
+    match &eventos[n - 2] {
+        EventoAgente::Cuota(l) => {
+            assert!(l.agotada);
+            assert_eq!(l.reinicio_ms, Some(1_796_493_600_000));
+            assert_eq!(l.usado_pct, None);
+        }
+        otro => panic!("se esperaba Cuota, llegó {otro:?}"),
+    }
+    assert!(matches!(
+        &eventos[n - 1],
+        EventoAgente::FinTurno {
+            razon: RazonFinTurno::Error,
+            ..
+        }
+    ));
+
+    // Un error genérico no se interpreta como cuota agotada.
+    let eventos = traducir_linea_claude(&json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "errors": ["permiso denegado para Bash"],
+        "session_id": "00000000-0000-4000-8000-000000000003"
+    }));
+    assert!(cuotas(&eventos).is_empty());
+}
+
+#[test]
+fn traducir_acp_usage_update_calcula_porcentaje_y_conserva_costo_usd() {
+    let eventos = actualizacion_acp(json!({
+        "sessionUpdate": "usage_update",
+        "used": 850_000,
+        "size": 1_000_000,
+        "cost": {"amount": 0.42, "currency": "USD"}
+    }));
+    assert_eq!(eventos.len(), 2);
+    assert!(matches!(
+        eventos[0],
+        EventoAgente::Uso {
+            tokens_total: Some(850_000),
+            ..
+        }
+    ));
+    assert_eq!(
+        eventos[1],
+        EventoAgente::Cuota(LecturaCuota {
+            usado_pct: Some(85),
+            ventana: Some("contexto".to_owned()),
+            reinicio_ms: None,
+            reintentar_en_ms: None,
+            agotada: false,
+            costo_usd: Some(0.42),
+        })
+    );
+
+    let eventos = actualizacion_acp(json!({
+        "sessionUpdate": "usage_update",
+        "used": 500,
+        "size": 1_000,
+        "cost": {"amount": 3.0, "currency": "EUR"}
+    }));
+    let l = cuotas(&eventos);
+    assert_eq!(l[0].usado_pct, Some(50));
+    assert_eq!(l[0].costo_usd, None);
+
+    let eventos = actualizacion_acp(json!({
+        "sessionUpdate": "usage_update",
+        "used": 500,
+        "size": 0,
+        "cost": {"amount": 0.1, "currency": "usd"}
+    }));
+    let l = cuotas(&eventos);
+    assert_eq!(l[0].usado_pct, None);
+    assert_eq!(l[0].ventana, None);
+    assert_eq!(l[0].costo_usd, Some(0.1));
+
+    let eventos = actualizacion_acp(json!({"sessionUpdate": "usage_update", "used": 10}));
+    assert!(cuotas(&eventos).is_empty());
+    assert_eq!(eventos.len(), 1);
+
+    // Las capturas de OpenCode y Antigravity producen lecturas de contexto.
+    for nombre in ["opencode-simple.log", "agy-simple.log"] {
+        let eventos = traducir_log_acp(nombre);
+        for l in cuotas(&eventos) {
+            assert!(!l.agotada);
+            assert!(l.usado_pct.is_some_and(|p| p <= 100) || l.costo_usd.is_some());
+        }
+    }
+}
+
+#[test]
+fn traducir_acp_error_turno_cuota_agotada_extrae_reinicio_absoluto_y_relativo() {
+    let fin_al_final = |eventos: &[EventoAgente]| {
+        assert!(matches!(
+            eventos.last(),
+            Some(EventoAgente::FinTurno {
+                razon: RazonFinTurno::Error,
+                ..
+            })
+        ));
+    };
+
+    let eventos = error_turno_acp(429, "Too Many Requests", None);
+    assert_eq!(eventos.len(), 2);
+    assert!(matches!(&eventos[0], EventoAgente::Cuota(l) if l.agotada));
+    fin_al_final(&eventos);
+
+    let eventos = error_turno_acp(
+        -32603,
+        "error interno",
+        Some(json!({"code": "RESOURCE_EXHAUSTED", "retryAfter": 90})),
+    );
+    let l = cuotas(&eventos);
+    assert_eq!(l.len(), 1);
+    assert!(l[0].agotada);
+    assert_eq!(l[0].reintentar_en_ms, Some(90_000));
+    assert!(matches!(eventos[0], EventoAgente::Cuota(_)));
+    fin_al_final(&eventos);
+
+    let eventos = error_turno_acp(-32603, "quota exceeded, try again in 15m", None);
+    let l = cuotas(&eventos);
+    assert_eq!(l[0].reintentar_en_ms, Some(900_000));
+    fin_al_final(&eventos);
+
+    let eventos = error_turno_acp(
+        -32603,
+        "fallo del proveedor",
+        Some(
+            json!({"error": {"status": "RESOURCE_EXHAUSTED", "details": [{"resetTime": "2026-12-05T18:00:00Z"}]}}),
+        ),
+    );
+    let l = cuotas(&eventos);
+    assert_eq!(l[0].reinicio_ms, Some(1_796_493_600_000));
+
+    let eventos = error_turno_acp(
+        -32603,
+        "límite",
+        Some(json!({"status": 429, "resets_at": 1_796_400_000_i64, "retry_after_seconds": "30"})),
+    );
+    let l = cuotas(&eventos);
+    assert_eq!(l[0].reinicio_ms, Some(1_796_400_000_000));
+    assert_eq!(l[0].reintentar_en_ms, Some(30_000));
+
+    // Errores genéricos no emiten cuota.
+    let eventos = error_turno_acp(-32001, "fallo de turno", None);
+    assert!(cuotas(&eventos).is_empty());
+    assert_eq!(eventos.len(), 1);
+    for texto in [
+        "permiso denegado",
+        "max_tokens alcanzado",
+        "stop_reason: max_tokens",
+    ] {
+        assert!(
+            detectar_cuota_agotada(Some(-32001), texto, None).is_none(),
+            "{texto}"
+        );
+    }
+    assert!(
+        detectar_cuota_agotada(None, "error", Some(&json!({"code": "invalid_request"}))).is_none()
+    );
+
+    let l = detectar_cuota_agotada(None, "You've hit your limit · retry in 30 seconds", None)
+        .expect("cuota agotada");
+    assert_eq!(l.reintentar_en_ms, Some(30_000));
+    let l = detectar_cuota_agotada(None, "usage limit, resets in 2h", None).expect("agotada");
+    assert_eq!(l.reintentar_en_ms, Some(7_200_000));
+    let l = detectar_cuota_agotada(None, "Rate limit; retry after 45s", None).expect("agotada");
+    assert_eq!(l.reintentar_en_ms, Some(45_000));
+    let l = detectar_cuota_agotada(None, "cuota agotada hasta 2026-12-05T20:00:00+02:00", None)
+        .expect("agotada");
+    assert_eq!(l.reinicio_ms, Some(1_796_493_600_000));
+}
+
+#[test]
+fn texto_de_asistente_y_herramientas_no_dispara_cuota_agotada() {
+    const TEXTO: &str = "HTTP 429 rate limit exceeded";
+    let mut eventos = traducir_linea_claude(&json!({
+        "type": "assistant",
+        "message": {
+            "id": "msg_000000000000000000000001",
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": TEXTO},
+                {"type": "thinking", "thinking": TEXTO, "signature": "firma"}
+            ]
+        },
+        "session_id": "00000000-0000-4000-8000-000000000003"
+    }));
+    eventos.extend(traducir_linea_claude(&json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_000000000000000000000001",
+                "content": TEXTO,
+                "is_error": true
+            }]
+        },
+        "session_id": "00000000-0000-4000-8000-000000000003"
+    })));
+    assert!(
+        eventos
+            .iter()
+            .any(|e| matches!(e, EventoAgente::MensajeCompleto { .. }))
+    );
+    assert!(
+        eventos
+            .iter()
+            .any(|e| matches!(e, EventoAgente::HerramientaActualizada { .. }))
+    );
+    eventos.extend(actualizacion_acp(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": TEXTO}
+    })));
+    eventos.extend(actualizacion_acp(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_000000000000000000000001",
+        "status": "failed",
+        "content": [{"type": "content", "content": {"type": "text", "text": TEXTO}}]
+    })));
+    assert!(!eventos.is_empty());
+    assert!(cuotas(&eventos).is_empty(), "{eventos:?}");
+
+    // Un resultado exitoso cuyo texto menciona un límite tampoco es agotamiento.
+    let eventos = traducir_linea_claude(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": TEXTO,
+        "session_id": "00000000-0000-4000-8000-000000000003"
+    }));
+    assert!(cuotas(&eventos).iter().all(|l| !l.agotada));
+}
+
+#[test]
+fn ventana_con_caracteres_de_control_o_muy_larga_se_sanea() {
+    let eventos = limite_claude(json!({
+        "rateLimitType": "seven\u{202E}_day\u{1b}[31m\u{200B}",
+        "utilization": 0.5
+    }));
+    let ventana = cuotas(&eventos)[0].ventana.clone().expect("ventana");
+    assert!(
+        !ventana
+            .chars()
+            .any(|c| c.is_control() || c == '\u{202E}' || c == '\u{200B}')
+    );
+    assert!(ventana.starts_with("seven_day"));
+
+    let larga = "ñ".repeat(100);
+    let eventos = limite_claude(json!({"rateLimitType": larga, "utilization": 0.5}));
+    let ventana = cuotas(&eventos)[0].ventana.clone().expect("ventana");
+    assert!(ventana.len() <= 64);
+    assert!(ventana.chars().all(|c| c == 'ñ'));
+
+    let eventos = limite_claude(json!({"rateLimitType": "\u{1b}\u{202E}", "utilization": 0.5}));
+    assert_eq!(cuotas(&eventos)[0].ventana, None);
 }

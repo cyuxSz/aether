@@ -14,9 +14,13 @@ serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 win32job = { workspace = true }
+keepawake = { workspace = true }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sysinfo = { workspace = true, features = ["system", "disk"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["signal"] }
+nix = { workspace = true, features = ["signal", "fs"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }

@@ -143,6 +143,23 @@ async fn eco_ndjson_ida_y_vuelta() {
     assert!(con_limite(p.siguiente_linea()).await.is_none());
 }
 
+// un lanzador `.cmd` (como los que instala npm) sigue con stdin/stdout en pipe.
+#[cfg(windows)]
+#[tokio::test]
+async fn lanzador_cmd_conserva_stdin_y_stdout() {
+    let dir = dir_temporal();
+    let lanzador = dir.path().join("agente.cmd");
+    std::fs::write(&lanzador, format!("@\"{ECO}\" eco\r\n")).expect("escribir .cmd");
+    let mut p = lanzar(Spec::new(&lanzador)).expect("lanzar");
+    p.escribir_json(&json!({"hola": 1}))
+        .await
+        .expect("escribir");
+    assert_eq!(siguiente_json(&mut p).await, json!({"hola": 1}));
+    p.cerrar_stdin().await.expect("cerrar stdin");
+    let t = con_limite(p.esperar()).await.expect("esperar");
+    assert!(t.exito(), "{t:?}");
+}
+
 // líneas no JSON se conservan, en orden.
 #[tokio::test]
 async fn linea_no_json_se_conserva() {

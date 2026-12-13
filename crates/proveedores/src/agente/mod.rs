@@ -1,11 +1,13 @@
 //! Interfaz unificada de agentes sobre despacho estático por enum (Claude Code y ACP).
 
+pub mod cuota;
 pub mod evento;
 pub mod sesion;
 
 use crate::acp::ErrorAcp;
 use crate::claude::ErrorClaude;
 
+pub use cuota::{LecturaCuota, detectar_cuota_agotada};
 pub use evento::{
     DecisionAgente, EstadoHerramienta, EventoAgente, IdAprobacion, MAX_BYTES_SALIDA_RESUMIDA,
     MENSAJE_DENEGACION_POR_DEFECTO, OpcionesAprobacion, RazonFinTurno, TraductorClaude,

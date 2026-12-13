@@ -161,3 +161,32 @@ fn partir_bloques_codigo_tolera_bloque_abierto_en_streaming() {
         ]
     );
 }
+
+#[test]
+fn url_segura_solo_acepta_http_y_https_sin_caracteres_ocultos() {
+    use aether_app::formato::es_url_segura;
+    for bueno in [
+        "https://docs.rs/gpui",
+        "http://ejemplo.test",
+        "HTTPS://Ejemplo.test/a?b=c#d",
+    ] {
+        assert!(es_url_segura(bueno), "{bueno}");
+    }
+    for malo in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,x",
+        "https://",
+        "https:///ruta",
+        "https://a.test/ x",
+        "https://a.test/\u{202E}x",
+        "https://a.test/\u{200B}",
+        "https://a.test/\x1b",
+        "https://a.test/\u{FFFD}",
+        "ftp://a.test",
+        "//a.test",
+        "",
+    ] {
+        assert!(!es_url_segura(malo), "{malo:?}");
+    }
+}

@@ -185,3 +185,26 @@ pub fn sanear_linea_agente(texto: &str, max_bytes: usize) -> String {
 pub fn sanear_texto_agente(texto: &str, max_bytes: usize) -> String {
     acotar(limpiar(texto, true), max_bytes)
 }
+
+/// Indica si `url` es un destino web que se puede abrir con un clic.
+///
+/// Solo acepta `http://` y `https://` con algo detras del esquema y sin
+/// espacios, controles, formato invisible ni marcas de saneamiento.
+pub fn es_url_segura(url: &str) -> bool {
+    let minusculas = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    let resto = if minusculas.starts_with("https://") {
+        &url[8..]
+    } else if minusculas.starts_with("http://") {
+        &url[7..]
+    } else {
+        return false;
+    };
+    let host = resto.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+        && !url.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || es_formato_invisible(c)
+                || matches!(c, MARCA_ESC | MARCA_SALTO | MARCA_CONTROL)
+        })
+}

@@ -2,6 +2,7 @@
 
 pub mod acp;
 pub mod agente;
+pub mod catalogo;
 pub mod claude;
 mod saneo;
 

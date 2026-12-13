@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aether_core::almacen::{Almacen, ErrorAlmacen};
 use aether_core::dominio::{EstadoTurno, Hilo, Proyecto, Rol};
@@ -13,6 +15,7 @@ use aether_proveedores::agente::{ConfigAgente, EventoAgente, RazonFinTurno};
 use aether_proveedores::claude::ConfigClaude;
 
 use crate::formato::sanear_linea_agente;
+use crate::markdown::{DocumentoMarkdown, parsear_markdown};
 use crate::puente_motor::NotificacionHilo;
 
 /// Longitud maxima de los textos de estado y error.
@@ -21,6 +24,12 @@ const MAX_BYTES_ESTADO: usize = 300;
 const MAX_BYTES_HERRAMIENTA: usize = 120;
 /// Longitud maxima de la descripcion en una tarjeta de aprobacion.
 const MAX_BYTES_DESCRIPCION: usize = 2_000;
+/// Tiempo minimo entre dos interpretaciones del mensaje que se sigue recibiendo.
+pub const INTERVALO_REPARSEO_STREAMING: Duration = Duration::from_millis(80);
+/// Tope de bytes de un mensaje que se interpreta como Markdown.
+pub const MAX_BYTES_MARKDOWN: usize = 256 * 1024;
+/// Mensajes de seguimiento que se pueden dejar en cola a la vez.
+pub const MAX_COLA_SEGUIMIENTO_UI: usize = 8;
 
 /// Configuracion del agente a partir del proveedor del hilo y la ruta del proyecto.
 ///
@@ -84,6 +93,28 @@ pub enum DestinoFoco {
     Tarjeta(AprobacionId),
     /// Sin tarjetas pendientes, el composer.
     Composer,
+}
+
+/// Identificador de un mensaje de seguimiento en cola.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SeguimientoId(pub u64);
+
+/// Mensaje redactado durante un turno que espera a que el turno termine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MensajeEnCola {
+    pub id: SeguimientoId,
+    pub contenido: String,
+    /// El turno se corto antes de despacharlo: solo se envia a mano.
+    pub en_pausa: bool,
+}
+
+/// Resultado de pulsar Enviar en el composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccionEnvio {
+    /// Sin turno en curso: el texto se envia al agente ya.
+    EnviarAhora(String),
+    /// Con turno en curso: el texto espera en la cola.
+    Encolado(SeguimientoId),
 }
 
 /// Elemento de la lista de la conversacion.
@@ -380,18 +411,30 @@ pub struct ModeloHilo {
     en_vivo: Option<usize>,
     aviso: Option<String>,
     cambios: Vec<Empalme>,
+    /// Markdown interpretado por elemento, solo cuando se pide para dibujarlo.
+    documentos: Vec<Option<Arc<DocumentoMarkdown>>>,
+    /// Ultima vez que se interpreto el borrador en vivo.
+    ultimo_parseo_vivo: Option<Instant>,
+    /// El borrador en vivo cambio desde su ultima interpretacion.
+    vivo_sucio: bool,
+    parseos: usize,
+    cola: Vec<MensajeEnCola>,
+    siguiente_seguimiento: u64,
+    admite_inyeccion: bool,
 }
 
 impl ModeloHilo {
     /// Lee el hilo y sus mensajes del almacen; no inicia ningun agente.
     pub fn cargar(almacen: &Almacen, hilo: HiloId) -> Result<Self, ErrorAlmacen> {
-        let titulo = almacen
-            .estado()
+        let estado = almacen.estado();
+        let datos = estado
             .hilo(hilo)
-            .ok_or(ErrorAlmacen::Decision(ErrorDecision::HiloNoExiste(hilo)))?
-            .titulo
-            .clone();
-        let elementos = almacen
+            .ok_or(ErrorAlmacen::Decision(ErrorDecision::HiloNoExiste(hilo)))?;
+        let titulo = datos.titulo.clone();
+        let admite_inyeccion = config_agente_para_hilo(datos, estado.proyecto(datos.proyecto))
+            .capacidades()
+            .steering;
+        let elementos: Vec<ElementoHilo> = almacen
             .mensajes_de_hilo(hilo)?
             .into_iter()
             .map(|m| ElementoHilo::Mensaje {
@@ -403,11 +446,18 @@ impl ModeloHilo {
         Ok(Self {
             hilo,
             titulo,
+            documentos: vec![None; elementos.len()],
             elementos,
             estado: EstadoVistaTurno::Inactivo,
             en_vivo: None,
             aviso: None,
             cambios: Vec::new(),
+            ultimo_parseo_vivo: None,
+            vivo_sucio: false,
+            parseos: 0,
+            cola: Vec::new(),
+            siguiente_seguimiento: 0,
+            admite_inyeccion,
         })
     }
 
@@ -463,8 +513,120 @@ impl ModeloHilo {
         self.estado.es_activo()
     }
 
+    /// El composer siempre admite redactar; con turno activo, lo enviado se encola.
     pub fn composer_habilitado(&self) -> bool {
-        !self.tiene_turno_activo()
+        true
+    }
+
+    /// El proveedor del hilo acepta mensajes del usuario a mitad de turno.
+    pub fn admite_inyeccion_en_vivo(&self) -> bool {
+        self.admite_inyeccion
+    }
+
+    /// Indice del borrador del asistente que sigue recibiendo texto.
+    pub fn indice_en_vivo(&self) -> Option<usize> {
+        self.en_vivo
+    }
+
+    /// Veces que se interpreto Markdown desde que se cargo el hilo.
+    pub fn parseos_realizados(&self) -> usize {
+        self.parseos
+    }
+
+    /// Markdown del mensaje del asistente `i`, interpretado la primera vez que se pide.
+    ///
+    /// El borrador en vivo se reinterpreta como mucho una vez cada
+    /// [`INTERVALO_REPARSEO_STREAMING`]; entretanto se devuelve la ultima version.
+    pub fn documento_markdown(
+        &mut self,
+        i: usize,
+        ahora: Instant,
+    ) -> Option<Arc<DocumentoMarkdown>> {
+        let Some(ElementoHilo::Mensaje {
+            rol: Rol::Asistente,
+            contenido,
+            ..
+        }) = self.elementos.get(i)
+        else {
+            return None;
+        };
+        let es_vivo = self.en_vivo == Some(i);
+        let cache = self.documentos.get(i).cloned().flatten();
+        if let Some(doc) = &cache {
+            let vigente = !es_vivo
+                || !self.vivo_sucio
+                || self
+                    .ultimo_parseo_vivo
+                    .is_some_and(|t| ahora < t + INTERVALO_REPARSEO_STREAMING);
+            if vigente {
+                return Some(doc.clone());
+            }
+        }
+        let doc = Arc::new(parsear_markdown(contenido, MAX_BYTES_MARKDOWN));
+        self.parseos += 1;
+        if let Some(hueco) = self.documentos.get_mut(i) {
+            *hueco = Some(doc.clone());
+        }
+        if es_vivo {
+            self.ultimo_parseo_vivo = Some(ahora);
+            self.vivo_sucio = false;
+        }
+        Some(doc)
+    }
+
+    /// Cuanto falta para poder reinterpretar el borrador en vivo, si cambio.
+    pub fn proximo_reparseo_vivo(&self, ahora: Instant) -> Option<Duration> {
+        let i = self.en_vivo?;
+        if !self.vivo_sucio || self.documentos.get(i)?.is_none() {
+            return None;
+        }
+        let ultimo = self.ultimo_parseo_vivo?;
+        Some((ultimo + INTERVALO_REPARSEO_STREAMING).saturating_duration_since(ahora))
+    }
+
+    /// Mensajes de seguimiento que esperan, en orden de envio.
+    pub fn cola_seguimiento(&self) -> &[MensajeEnCola] {
+        &self.cola
+    }
+
+    /// Hay mensajes en cola detenidos por un turno que no termino bien.
+    pub fn cola_en_pausa(&self) -> bool {
+        self.cola.iter().any(|m| m.en_pausa)
+    }
+
+    /// Quita un mensaje de la cola sin enviarlo.
+    pub fn cancelar_seguimiento(&mut self, id: SeguimientoId) -> bool {
+        let Some(i) = self.cola.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        self.cola.remove(i);
+        if self.aviso.as_deref() == Some(aviso_cola_llena().as_str()) {
+            self.aviso = None;
+        }
+        true
+    }
+
+    /// Con el turno cerrado bien, saca el primer mensaje en cola y lo registra
+    /// como enviado. Los mensajes en pausa no salen solos.
+    pub fn despachar_siguiente_seguimiento(&mut self) -> Option<String> {
+        if self.tiene_turno_activo() {
+            return None;
+        }
+        let i = self.cola.iter().position(|m| !m.en_pausa)?;
+        let mensaje = self.cola.remove(i);
+        self.marcar_envio_iniciado(&mensaje.contenido);
+        Some(mensaje.contenido)
+    }
+
+    /// Envia a mano un mensaje de la cola cuando no hay turno en curso.
+    pub fn enviar_seguimiento_en_pausa(&mut self, id: SeguimientoId) -> Option<String> {
+        if self.tiene_turno_activo() {
+            return None;
+        }
+        let i = self.cola.iter().position(|m| m.id == id)?;
+        let mensaje = self.cola.remove(i);
+        self.marcar_envio_iniciado(&mensaje.contenido);
+        Some(mensaje.contenido)
     }
 
     /// Primera tarjeta de aprobacion visible.
@@ -491,12 +653,14 @@ impl ModeloHilo {
     fn empujar(&mut self, elemento: ElementoHilo) -> usize {
         let i = self.elementos.len();
         self.elementos.push(elemento);
+        self.documentos.push(None);
         self.anotar(i, 0, 1);
         i
     }
 
     fn quitar(&mut self, i: usize) {
         self.elementos.remove(i);
+        self.documentos.remove(i);
         self.anotar(i, 1, 0);
         self.en_vivo = match self.en_vivo {
             Some(v) if v == i => None,
@@ -516,12 +680,17 @@ impl ModeloHilo {
         {
             if contenido.trim().is_empty() {
                 self.elementos.remove(i);
+                self.documentos.remove(i);
                 self.anotar(i, 1, 0);
             } else {
                 *en_vivo = false;
+                // El texto final se interpreta de nuevo en cuanto se dibuje.
+                self.documentos[i] = None;
                 self.anotar(i, 1, 1);
             }
         }
+        self.ultimo_parseo_vivo = None;
+        self.vivo_sucio = false;
     }
 
     fn quitar_aprobaciones(&mut self) {
@@ -532,10 +701,16 @@ impl ModeloHilo {
         }
     }
 
-    fn cerrar_turno(&mut self, estado: EstadoVistaTurno) {
+    /// Cierra el turno visible. Si no termino bien, lo encolado queda en pausa.
+    fn cerrar_turno(&mut self, estado: EstadoVistaTurno, completado: bool) {
         self.consolidar_en_vivo();
         self.quitar_aprobaciones();
         self.estado = estado;
+        if !completado {
+            for m in &mut self.cola {
+                m.en_pausa = true;
+            }
+        }
     }
 
     fn error(texto: &str) -> EstadoVistaTurno {
@@ -554,16 +729,34 @@ impl ModeloHilo {
         }
     }
 
-    /// Toma el texto del composer y lo registra como mensaje enviado.
+    /// Toma el texto del composer: sin turno en curso lo registra como enviado
+    /// y, con turno en curso, lo deja en la cola de seguimiento.
     ///
-    /// Devuelve `None` si hay un turno activo o el texto no es enviable.
-    pub fn preparar_envio(&mut self, composer: &mut ComposerEstado) -> Option<String> {
-        if !self.composer_habilitado() {
+    /// Devuelve `None` si el texto no es enviable o la cola esta llena; en ese
+    /// caso el texto se queda en el composer. Mientras el motor no admita
+    /// dirigir un turno en curso, lo redactado durante el turno siempre se encola.
+    pub fn preparar_envio(&mut self, composer: &mut ComposerEstado) -> Option<AccionEnvio> {
+        if composer.texto().trim().is_empty() {
             return None;
         }
-        let texto = composer.tomar_si_enviable()?;
-        self.marcar_envio_iniciado(&texto);
-        Some(texto)
+        if !self.tiene_turno_activo() {
+            let texto = composer.tomar_si_enviable()?;
+            self.marcar_envio_iniciado(&texto);
+            return Some(AccionEnvio::EnviarAhora(texto));
+        }
+        if self.cola.len() >= MAX_COLA_SEGUIMIENTO_UI {
+            self.aviso = Some(aviso_cola_llena());
+            return None;
+        }
+        let contenido = composer.tomar_si_enviable()?;
+        let id = SeguimientoId(self.siguiente_seguimiento);
+        self.siguiente_seguimiento += 1;
+        self.cola.push(MensajeEnCola {
+            id,
+            contenido,
+            en_pausa: false,
+        });
+        Some(AccionEnvio::Encolado(id))
     }
 
     /// Agrega el mensaje del usuario y deja el turno en `Iniciando`.
@@ -595,6 +788,7 @@ impl ModeloHilo {
                     && let Some(ElementoHilo::Mensaje { contenido, .. }) = self.elementos.get_mut(i)
                 {
                     contenido.push_str(&texto);
+                    self.vivo_sucio = true;
                     self.anotar(i, 1, 1);
                     return;
                 }
@@ -604,6 +798,8 @@ impl ModeloHilo {
                     en_vivo: true,
                 });
                 self.en_vivo = Some(i);
+                self.ultimo_parseo_vivo = None;
+                self.vivo_sucio = false;
             }
             EventoMotor::Agente(EventoAgente::MensajeCompleto { texto }) => {
                 self.marcar_corriendo_si_inicia();
@@ -647,6 +843,7 @@ impl ModeloHilo {
                 mensaje_error,
                 ..
             } => {
+                let completado = estado == EstadoTurno::Completado;
                 let nuevo = match estado {
                     EstadoTurno::Completado | EstadoTurno::Cancelado => EstadoVistaTurno::Inactivo,
                     _ => {
@@ -654,12 +851,15 @@ impl ModeloHilo {
                         Self::error(&texto)
                     }
                 };
-                self.cerrar_turno(nuevo);
+                self.cerrar_turno(nuevo, completado);
             }
             EventoMotor::TurnoAbortadoPorCaida { .. } => {
-                self.cerrar_turno(Self::error("El agente terminó de forma inesperada."));
+                self.cerrar_turno(Self::error("El agente terminó de forma inesperada."), false);
             }
-            EventoMotor::Agente(_) => {}
+            // La cuota es del proveedor, no del hilo: la vista del hilo no la muestra.
+            EventoMotor::Agente(_)
+            | EventoMotor::CuotaActualizada { .. }
+            | EventoMotor::AvisoCuota { .. } => {}
         }
     }
 
@@ -711,13 +911,13 @@ impl ModeloHilo {
     /// El turno se interrumpio a pedido del usuario.
     pub fn marcar_interrumpido(&mut self) {
         if self.tiene_turno_activo() {
-            self.cerrar_turno(EstadoVistaTurno::Inactivo);
+            self.cerrar_turno(EstadoVistaTurno::Inactivo, false);
         }
     }
 
     /// Cierra el turno visible con un error saneado y acotado.
     pub fn registrar_error(&mut self, mensaje: &str) {
-        self.cerrar_turno(Self::error(mensaje));
+        self.cerrar_turno(Self::error(mensaje), false);
     }
 
     /// Aplica un aviso del puente con el motor.
@@ -745,6 +945,10 @@ impl ModeloHilo {
             }
         }
     }
+}
+
+fn aviso_cola_llena() -> String {
+    format!("La cola admite {MAX_COLA_SEGUIMIENTO_UI} mensajes; espera o cancela alguno.")
 }
 
 fn texto_razon(razon: &RazonFinTurno) -> String {

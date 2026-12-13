@@ -1,0 +1,86 @@
+{
+  "agentes": [
+    {
+      "id": "claude",
+      "nombre": "Claude Code",
+      "ejecutables": ["claude"],
+      "protocolo": "stream-json",
+      "argumentos": [],
+      "argumentos_reanudar": ["--resume", "{sesion}"],
+      "argumentos_version": ["--version"],
+      "ubicaciones": [],
+      "capacidades": {
+        "aprobaciones": true,
+        "streaming_parcial": true,
+        "interrupcion_turno": true,
+        "steering": false,
+        "follow_up": true,
+        "reanudar_sesion": true
+      }
+    },
+    {
+      "id": "codex",
+      "nombre": "Codex",
+      "ejecutables": ["codex-acp"],
+      "protocolo": "acp",
+      "argumentos": [],
+      "argumentos_version": ["--version"],
+      "capacidades": {
+        "aprobaciones": true,
+        "streaming_parcial": true,
+        "interrupcion_turno": true,
+        "steering": false,
+        "follow_up": true,
+        "reanudar_sesion": false
+      }
+    },
+    {
+      "id": "opencode",
+      "nombre": "OpenCode",
+      "ejecutables": ["opencode"],
+      "protocolo": "acp",
+      "argumentos": ["acp"],
+      "argumentos_version": ["--version"],
+      "capacidades": {
+        "aprobaciones": true,
+        "streaming_parcial": true,
+        "interrupcion_turno": true,
+        "steering": false,
+        "follow_up": true,
+        "reanudar_sesion": false
+      }
+    },
+    {
+      "id": "antigravity",
+      "nombre": "Antigravity",
+      "ejecutables": ["agy"],
+      "protocolo": "acp",
+      "argumentos": ["acp"],
+      "ubicaciones": [{ "base": "LOCALAPPDATA", "ruta": ["agy", "bin"] }],
+      "capacidades": {
+        "aprobaciones": true,
+        "streaming_parcial": true,
+        "interrupcion_turno": true,
+        "steering": false,
+        "follow_up": true,
+        "reanudar_sesion": false
+      }
+    },
+    {
+      "id": "gemini",
+      "nombre": "Gemini CLI",
+      "ejecutables": ["gemini"],
+      "protocolo": "acp",
+      "argumentos": ["--acp"],
+      "argumentos_version": ["--version"],
+      "capacidades": {
+        "aprobaciones": true,
+        "streaming_parcial": true,
+        "interrupcion_turno": true,
+        "steering": false,
+        "follow_up": true,
+        "reanudar_sesion": false
+      }
+    }
+  ]
+}

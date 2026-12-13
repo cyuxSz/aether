@@ -268,6 +268,11 @@ impl SesionAgente {
         }
     }
 
+    /// Indica si la sesión es de Claude Code (y no de un agente ACP).
+    pub fn es_claude(&self) -> bool {
+        matches!(self.interno, SesionInterna::Claude { .. })
+    }
+
     /// Capacidades declaradas por el proveedor activo.
     pub fn capacidades(&self) -> Capacidades {
         match &self.interno {

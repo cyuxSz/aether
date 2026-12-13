@@ -128,6 +128,30 @@ fn crear_listar_y_eliminar_worktree() {
 }
 
 #[test]
+fn esta_ignorada_sigue_gitignore_sin_comodines() {
+    let (_tmp, raiz) = repo_temporal();
+    let repo = Repo::abrir(&raiz).unwrap();
+    assert!(repo.esta_ignorada(Path::new("build/salida.bin")).unwrap());
+    assert!(!repo.esta_ignorada(Path::new("a.txt")).unwrap());
+    assert!(!repo.esta_ignorada(Path::new("nuevo.env")).unwrap());
+    // Un comodín no se expande: `*` no coincide con `build/...`.
+    assert!(!repo.esta_ignorada(Path::new("*")).unwrap());
+    for mala in ["", "../fuera", "./a.txt", ":(glob)build/*"] {
+        assert!(
+            matches!(
+                repo.esta_ignorada(Path::new(mala)),
+                Err(GitError::ArgumentoInvalido(_))
+            ),
+            "{mala}"
+        );
+    }
+    assert!(matches!(
+        repo.esta_ignorada(&raiz.join("a.txt")),
+        Err(GitError::ArgumentoInvalido(_))
+    ));
+}
+
+#[test]
 fn eliminar_worktree_sucio_requiere_forzar() {
     let (tmp, raiz) = repo_temporal();
     let repo = Repo::abrir(&raiz).unwrap();
